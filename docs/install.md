@@ -128,7 +128,8 @@ their conversations stay.
 
 ## macOS
 
-This is an early build for Apple Silicon. It has never run on a Mac yet; see "Known gaps" below.
+This is an early build for Apple Silicon. Its tests pass on macOS in CI, but nobody has used the
+app on a Mac yet; see "Known gaps" below.
 
 **Install.** Open the `.dmg`, Control-click `Install.command` and choose Open. It needs no
 administrator password. `Hangar.app` goes to `/Applications` (or `~/Applications` when that is
@@ -170,8 +171,8 @@ recorded in `~/.local/state/hangar/macos-app`, and only when that app is Hangar'
 - **macOS features that use Linux tools.** The code builds the Linux behavior on macOS, so these
   do not work there yet: desktop notifications (`notify-send`), opening links, files and folders
   (`xdg-open`), the "open in" lists, pasting images (`wl-paste`, `xclip`), the file picker
-  (`zenity`), dictation (`pw-record`), keeping the computer awake (`systemd-inhibit`) and the
-  account and process detection that reads `/proc`. Settings are read from
+  (`zenity`), dictation (`pw-record`) and keeping the computer awake (`systemd-inhibit`). The
+  run monitor shows no processor use on macOS. Settings are read from
   `~/Library/Application Support/hangar` while state is in `~/.local/state/hangar`.
 - **Architectures.** Only x86_64 for Windows and Linux, and arm64 for macOS.
 - **Linux AppImage.** Not offered; see `docs/decisions.md` for why the tarball and the .deb were

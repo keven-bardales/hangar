@@ -35,9 +35,11 @@ file check and one directory listing. For each command it keeps:
   minutes, or its shell was closed);
 - when it was queued, when it began and when it ended;
 - the memory its shell and every process under it take now, and the most they took. On Windows
-  that is each process's working set, on Linux its resident memory. macOS does not measure yet.
+  that is each process's working set, on Linux and macOS its resident memory.
 
-It also reads the machine's total and available memory and how busy the processor is.
+It also reads the machine's total and available memory and how busy the processor is. macOS
+gives the memory (available is `kern.memorystatus_level` percent of the total) but not the
+processor yet.
 
 The last 50 finished runs are kept in `runs.json` in the profile's state folder
 (`~/.local/state/hangar/runs.json` by default), so they survive a restart of the daemon. A run

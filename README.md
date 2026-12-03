@@ -21,8 +21,8 @@ fast while agents keep the CPU busy.
 The screenshots use made-up sample data, not a real machine: `scripts/screenshots/take.sh`
 builds it and takes them.
 
-**Status:** early. It runs on Linux and Windows. The macOS package is built by the release
-workflow but has not been run on a Mac yet. Much of the interface is still in Spanish; English
+**Status:** early. It runs on Linux and Windows. On macOS the tests pass in CI and the release
+workflow builds the package, but nobody has used the app on a Mac yet. Much of the interface is still in Spanish; English
 is in progress.
 
 ## What you get

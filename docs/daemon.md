@@ -210,7 +210,8 @@ the client reconnects as it does when the daemon goes away.
 
 ## Protocol
 
-A local socket: a Unix domain socket at `~/.local/state/hangar/hangard.sock` on Linux, a named
+A local socket: a Unix domain socket at `~/.local/state/hangar/hangard.sock` on Linux and macOS
+(in a private `/tmp/hangar-<uid>` folder when that path is too long for a socket), a named
 pipe `\\.\pipe\hangard-<user>` on Windows (a profile's daemon adds a hash of its state folder to the pipe name). Each message
 is a 4-byte little-endian length followed by the message, whose first byte says whether JSON,
 terminal output or typed input follows. Control messages are JSON (`serde_json`), so a new client in any language can speak

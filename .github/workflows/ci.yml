@@ -102,9 +102,6 @@ jobs:
   macos:
     name: macOS
     runs-on: macos-15
-    # The macOS build is new and its tests have not passed on a Mac yet; a failure here shows
-    # in the run without blocking a pull request until they do.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

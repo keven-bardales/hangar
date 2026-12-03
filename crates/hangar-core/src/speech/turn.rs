@@ -141,6 +141,14 @@ pub fn screen_reply(screen: &str, asked: &str) -> String {
         true => 0,
         false => lines.iter().rposition(|line| line.contains(&needle)).map_or(0, |at| at + 1),
     };
+    // A voice note sent with the request wraps over more rows than the request's own.
+    let start = [super::conversation::NOTE, super::script::NOTE]
+        .into_iter()
+        .map(|note| {
+            let tail = &note[note.len() - 16..];
+            lines.iter().rposition(|line| line.contains(tail)).map_or(0, |at| at + 1)
+        })
+        .fold(start, usize::max);
     let mut said = crate::context::said(&lines[start..].join("\n"));
     // The row the agent waits for the next message on is its input, not what it said.
     while said.last().is_some_and(|line| is_input_row(line)) {
@@ -175,8 +183,23 @@ fn is_input_row(line: &str) -> bool {
     matches!(line.trim(), ">" | "❯" | "›")
 }
 
-/// `text` cut to [`TEXT_MAX`] characters, at a character boundary.
+/// `text` cut to [`TEXT_MAX`] characters, at a character boundary. A spoken script at its end
+/// ([`super::script`]) is kept whole after the cut, up to [`SCRIPT_MAX`] more characters, since
+/// it is what will be said.
 pub fn clip(text: &str) -> String {
+    if let Some((rest, fence)) = super::script::split(text)
+        && fence.chars().count() <= SCRIPT_MAX
+        && text.chars().count() > TEXT_MAX
+    {
+        return format!("{}\n\n{}", cut(rest.trim_end()), fence.trim_end());
+    }
+    cut(text)
+}
+
+/// The most characters of a spoken script kept past [`TEXT_MAX`].
+pub const SCRIPT_MAX: usize = 12_000;
+
+fn cut(text: &str) -> String {
     match text.char_indices().nth(TEXT_MAX) {
         Some((at, _)) => text[..at].to_string(),
         None => text.to_string(),
@@ -243,6 +266,10 @@ mod tests {
             "a request scrolled away leaves the whole screen"
         );
         assert_eq!(screen_reply("a\nb", ""), "a\nb");
+        let note = crate::speech::script::NOTE;
+        let (head, tail) = note.split_at(note.len() / 2);
+        let wrapped = format!("> ¿y el build? {head}\n{tail}\nYa pasa.\n>");
+        assert_eq!(screen_reply(&wrapped, "¿y el build?"), "Ya pasa.", "the note is not the reply");
     }
 
     #[test]
@@ -250,6 +277,12 @@ mod tests {
         let long = "ñ".repeat(TEXT_MAX + 5);
         assert_eq!(clip(&long).chars().count(), TEXT_MAX);
         assert_eq!(clip("corto"), "corto");
+        let script = "```hangar\n{\"type\":\"voice\",\"say\":\"Te cuento.\"}\n```";
+        let scripted = format!("{}\n\n{script}", "x".repeat(TEXT_MAX + 50));
+        let clipped = clip(&scripted);
+        assert!(clipped.ends_with(script), "the script survives the cut");
+        assert_eq!(crate::speech::script::find(&clipped).unwrap().text(), "Te cuento.");
+        assert_eq!(clip(&format!("hola\n{script}")), format!("hola\n{script}"), "short stays");
     }
 
     #[test]

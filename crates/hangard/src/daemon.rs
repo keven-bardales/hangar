@@ -1931,7 +1931,8 @@ fn publish_turn(
     };
     entry.turn_watch.observe(source, before, state, now);
     let Some(ended) = entry.turn_watch.ended() else { return };
-    let asked = entry.typed.last.clone();
+    // The voice notes Hangar adds are for the agent; the request is what he wrote.
+    let asked = hangar_core::speech::conversation::strip(&entry.typed.last).to_string();
     let text = match source {
         Source::Screen => {
             let Some((visible, last_output, _)) = screen else { return };
@@ -2315,6 +2316,23 @@ mod tests {
         assert_eq!(turn.id, "1100");
         publish_turn(&mut entry, Some(State::Done), State::Done, Some(&screen), 9_000 + quiet);
         assert_eq!(entry.turn.unwrap().id, "1100", "one turn, published once");
+    }
+
+    #[test]
+    fn a_screen_turn_asked_with_the_voice_note_reports_only_his_words() {
+        let mut entry = Entry::new(record("a", &std::env::temp_dir(), None), "codex".into());
+        let sent = hangar_core::speech::script::message("¿para qué el ticket?");
+        entry.typed.feed(format!("{sent}\r").as_bytes());
+        let quiet = hangar_core::control::QUIET_READY_MS;
+        let screen = (format!("> {sent}\nPara cerrar el hueco.\n>"), 1_000, false);
+        publish_turn(&mut entry, Some(State::Done), State::Working, Some(&screen), 1_000);
+        publish_turn(&mut entry, Some(State::Working), State::Done, Some(&screen), 1_100);
+        publish_turn(&mut entry, Some(State::Done), State::Done, Some(&screen), 1_000 + quiet);
+        let turn = entry.turn.unwrap();
+        assert_eq!(
+            (turn.text.as_str(), turn.asked.as_str()),
+            ("Para cerrar el hueco.", "¿para qué el ticket?")
+        );
     }
 
     #[test]

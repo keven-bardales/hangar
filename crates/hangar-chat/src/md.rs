@@ -124,7 +124,11 @@ pub fn blocks(text: &str) -> Vec<Block> {
                 at += 1;
             }
             at += 1;
-            out.push(Block::Code { language, body: body.join("\n") });
+            let body = body.join("\n");
+            // The voice mode's spoken script is for the ears, not the page.
+            if !hangar_core::speech::script::is_script(&language, &body) {
+                out.push(Block::Code { language, body });
+            }
             continue;
         }
         if line.trim().is_empty() {
@@ -683,6 +687,22 @@ mod tests {
         assert_eq!(
             blocks(pipes),
             vec![Block::Paragraph(vec!["| esto | no |".into(), "| es una tabla |".into()])]
+        );
+    }
+
+    #[test]
+    fn the_voice_script_is_hidden_and_other_hangar_blocks_stay() {
+        let said = "Listo.\n\n```hangar\n{\"type\":\"voice\",\"say\":\"Te cuento.\"}\n```\n\n\
+                    ```hangar\n{\"type\":\"callout\",\"text\":\"voice\"}\n```";
+        assert_eq!(
+            blocks(said),
+            vec![
+                Block::Paragraph(vec!["Listo.".into()]),
+                Block::Code {
+                    language: "hangar".into(),
+                    body: "{\"type\":\"callout\",\"text\":\"voice\"}".into()
+                },
+            ]
         );
     }
 

@@ -19,6 +19,7 @@ pub mod pipeline;
 pub mod play;
 pub mod provider;
 pub mod rules;
+pub mod script;
 pub mod summary;
 pub mod text;
 pub mod turn;

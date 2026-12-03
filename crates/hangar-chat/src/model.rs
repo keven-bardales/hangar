@@ -634,6 +634,11 @@ fn entry_of(
         if human {
             text = harness::human_text(&text);
         }
+        // The note a voice conversation or the voice mode adds is for the agent.
+        let stripped = hangar_core::speech::conversation::strip(&text);
+        if stripped.len() != text.trim_end().len() {
+            text = stripped.to_string();
+        }
     }
     let turn = Turn { speaker, at: at(), text, steps };
     Some(Entry { id: offset, turn, images, harness, previews: Vec::new(), worked_ms: None })
@@ -771,6 +776,16 @@ no es json
                 line
             })
             .collect()
+    }
+
+    #[test]
+    fn the_voice_notes_are_not_shown_in_his_messages() {
+        let sent = hangar_core::speech::script::message("¿para qué el ticket?");
+        let line =
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": sent}});
+        let turns = Conversation::parse(&format!("{line}\n")).turns();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].text, "¿para qué el ticket?");
     }
 
     #[test]

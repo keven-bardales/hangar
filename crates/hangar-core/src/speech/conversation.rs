@@ -20,9 +20,14 @@ pub fn message(said: &str) -> String {
     format!("{said} {NOTE}")
 }
 
-/// A message without the note, as the chat shows it.
+/// A message without the note Hangar added, this one or the voice mode's
+/// ([`super::script::NOTE`]), as the chat shows it.
 pub fn strip(text: &str) -> &str {
-    text.strip_suffix(NOTE).map_or(text, str::trim_end)
+    let text = text.trim_end();
+    [NOTE, super::script::NOTE]
+        .into_iter()
+        .find_map(|note| text.strip_suffix(note))
+        .map_or(text, str::trim_end)
 }
 
 /// The short line said while the agent works, in `language`.
@@ -87,6 +92,8 @@ mod tests {
         assert!(!sent.contains('\n'), "one line, so it goes as one prompt");
         assert_eq!(strip(&sent), "¿corre el build?");
         assert_eq!(strip("sin nota"), "sin nota");
+        let voiced = crate::speech::script::message("¿por qué falla?");
+        assert_eq!(strip(&voiced), "¿por qué falla?", "the voice mode's note goes too");
     }
 
     #[test]

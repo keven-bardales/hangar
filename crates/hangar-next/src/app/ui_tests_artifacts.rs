@@ -331,9 +331,12 @@ fn an_artifact_with_no_copy_opens_its_claude_ai_page_inside_hangar() {
 }
 
 /// What the viewer said before the page showed inside it.
+#[cfg(windows)]
 const SEPARATE: &str = "Se abre la página de claude.ai en una ventana aparte (\"Formateado\" la trae otra vez). La primera vez iniciá sesión en claude.ai: esa ventana recuerda la sesión.";
 
 #[test]
+// The page shows inside the viewer only where the webview is embedded (`web::INSIDE`).
+#[cfg(windows)]
 fn the_claude_ai_page_shows_inside_the_viewer_and_its_own_window_only_on_request() {
     let (mut app, _) = two_tabs();
     let guide = "https://claude.ai/artifact/PWYpHXJTufHU44BDvHySQV";
@@ -381,6 +384,8 @@ fn the_claude_ai_page_shows_inside_the_viewer_and_its_own_window_only_on_request
 }
 
 #[test]
+// The page shows inside the viewer only where the webview is embedded (`web::INSIDE`).
+#[cfg(windows)]
 fn a_copy_of_an_html_page_shows_inside_the_viewer_too() {
     let dir = scratch("html");
     let page = dir.0.join("index.html");
@@ -522,6 +527,8 @@ fn a_ticket_row_shows_its_key_title_and_status() {
 }
 
 #[test]
+// The page shows inside the viewer only where the webview is embedded (`web::INSIDE`).
+#[cfg(windows)]
 fn the_page_in_a_tab_is_never_hidden_between_two_frames() {
     let (mut app, _) = two_tabs();
     let guide = "https://claude.ai/artifact/PWYpHXJTufHU44BDvHySQV";

@@ -638,7 +638,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("hangar-exec-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch folder");
-        let file = dir.join("run.txt");
+        // No document extension: a `.txt` shows as text whatever its permissions.
+        let file = dir.join("run");
         std::fs::write(&file, "#!/bin/sh\n").expect("scratch file");
         assert!(!refused(&file));
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).expect("chmod");

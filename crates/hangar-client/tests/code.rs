@@ -35,7 +35,7 @@ fn stop(daemon: &mut Option<Child>) {
 fn hangard() -> PathBuf {
     let exe = std::env::current_exe().expect("the test knows where it runs");
     let name = format!("hangard{}", std::env::consts::EXE_SUFFIX);
-    let found = exe.ancestors().skip(1).map(|dir| dir.join(&name)).find(|path| path.exists());
+    let found = exe.ancestors().skip(1).map(|dir| dir.join(&name)).find(|path| path.is_file());
     found.unwrap_or_else(|| {
         panic!("no {name} above {}: build it with cargo build -p hangard", exe.display())
     })

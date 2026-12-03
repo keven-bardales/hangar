@@ -42,6 +42,13 @@ pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     })
 }
 
+/// Whether `a` and `b` name the same file or folder: equal as written, or equal once links
+/// are resolved, as `/tmp/x` and `/private/tmp/x` are on macOS. Paths that do not exist are
+/// the same only when written the same.
+pub fn same_place(a: &Path, b: &Path) -> bool {
+    a == b || matches!((canonicalize(a), canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 pub fn without_verbatim(path: &str) -> String {
     if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{share}");
@@ -402,6 +409,20 @@ mod tests {
 
     const W: Os = Os::Windows;
     const HOME: &str = r"C:\Users\Alex Morgan";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_a_link_is_the_same_place() {
+        let root = std::env::temp_dir().join(format!("hangar-same-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("real/tree")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        assert!(same_place(&root.join("link/tree"), &root.join("real/tree")));
+        assert!(!same_place(&root.join("link"), &root.join("real/tree")));
+        assert!(same_place(Path::new("/no/such/x"), Path::new("/no/such/x")));
+        assert!(!same_place(Path::new("/no/such/x"), Path::new("/no/such/y")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn project_folders_follow_claude_code() {

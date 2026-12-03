@@ -10,7 +10,7 @@ use crate::daemon::{Daemon, Out, reply, sessions_in};
 use hangar_core::accounts::{Pin, Resolver, Rules};
 use hangar_core::config::{self, CloseRequest};
 use hangar_core::control::{self, Action, Request};
-use hangar_core::{git, logo, session_links};
+use hangar_core::{git, logo, platform, session_links};
 use hangar_proto::DaemonMessage;
 use std::collections::HashSet;
 use std::fs;
@@ -245,12 +245,20 @@ struct Removal {
 
 /// The worktree a session runs in, or why Hangar never removes it.
 fn removal_of(daemon: &Daemon, cwd: PathBuf) -> Result<Removal, String> {
-    let owner = {
+    let trees: Vec<_> = {
         let inner = daemon.lock();
-        inner.repos.iter().find_map(|repo| {
-            repo.worktrees.iter().find(|t| t.path == cwd).map(|t| (repo.path.clone(), t.clone()))
-        })
+        let pairs = inner.repos.iter().flat_map(|repo| {
+            repo.worktrees.iter().map(move |tree| (repo.path.clone(), tree.clone()))
+        });
+        pairs.collect()
     };
+    // git lists a worktree by its real path, which differs from the session's when a link
+    // leads there, as `/tmp` does to `/private/tmp` on macOS; resolved outside the lock.
+    let owner = trees
+        .iter()
+        .find(|(_, t)| t.path == cwd)
+        .or_else(|| trees.iter().find(|(_, t)| platform::same_place(&t.path, &cwd)))
+        .cloned();
     let Some((repo, tree)) = owner else {
         return Err("this folder is in no repository Hangar knows, so it cannot remove it".into());
     };

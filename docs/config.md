@@ -47,6 +47,9 @@ change, or the next time Hangar starts.
 | `speech.summarizer` | `speech.summarizer` | `none` | at once | `none`, `gemini`, `vertex` or `command` |
 | `speech.summarizer_model` | `speech.summarizer_model` | `gemini-flash-latest` | at once | the text model that summarizes |
 | `speech.summarizer_command` | `speech.summarizer_command` | none | at once | the program the `command` summarizer runs |
+| `speech.listen` | `speech.listen` | `system` | at once | `system`, `gemini`, `vertex`, `elevenlabs` or `command`: who transcribes a spoken conversation |
+| `speech.listen_model` | `speech.listen_model` | the provider's | at once | the model that transcribes |
+| `speech.listen_command` | `speech.listen_command` | none | at once | the program the `command` listener runs |
 | `speech.vertex_project` | `speech.vertex_project` | `gcloud`'s project | at once | a Google Cloud project id |
 | `speech.vertex_location` | `speech.vertex_location` | `global` | at once | a Vertex AI region |
 | `ticket_links.<PREFIX>` | `ticket_links` | none | at once | a URL with `{key}` where the ticket key goes |

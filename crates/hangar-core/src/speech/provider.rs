@@ -551,6 +551,186 @@ impl Voice for ElevenLabs {
     }
 }
 
+/// The listener the settings name. `system` is the dictation engine of `voice` when it is
+/// installed, else the Windows recognizer.
+pub fn transcriber(
+    record: &SpeechRecord,
+    dictation: &crate::config::VoiceRecord,
+    env: &Env,
+) -> Box<dyn Transcribe> {
+    let record = record.clone();
+    let env = env.clone();
+    match record.listener() {
+        "gemini" => Box::new(GeminiListen { google: Google::Studio, record, env }),
+        "vertex" => Box::new(GeminiListen { google: Google::Vertex, record, env }),
+        "elevenlabs" => Box::new(ElevenLabsListen { record, env }),
+        "command" => Box::new(CommandListen { command: record.listen_command.clone() }),
+        _ if dictation.ready() => Box::new(Whisper { dictation: dictation.clone() }),
+        _ => Box::new(SystemListen),
+    }
+}
+
+/// `command` as a listener: the recording's path in [`ENV_WAV`], the language in [`ENV_LANG`],
+/// and the words on its output.
+pub struct CommandListen {
+    pub command: String,
+}
+
+impl Transcribe for CommandListen {
+    fn transcribe(&self, wav: &Path, language: &str, stop: &Stop) -> Result<String> {
+        if self.command.trim().is_empty() {
+            bail!("speech.listen_command is empty");
+        }
+        let mut command = shell_command(&self.command);
+        command.env(ENV_LANG, language).env(ENV_WAV, wav);
+        let out = stop.run(&mut command, &[])?;
+        if !out.ok {
+            bail!("the listen command failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
+/// whisper.cpp, the engine the dictation button uses, offline.
+pub struct Whisper {
+    pub dictation: crate::config::VoiceRecord,
+}
+
+impl Transcribe for Whisper {
+    fn transcribe(&self, wav: &Path, language: &str, stop: &Stop) -> Result<String> {
+        let language = match language {
+            "" => "auto".to_string(),
+            language => language.to_string(),
+        };
+        let mut command = crate::platform::command(self.dictation.binary());
+        command
+            .arg("-m")
+            .arg(self.dictation.model())
+            .args(["-l", &language, "-t", "6", "-nt", "-np", "-f"])
+            .arg(wav);
+        let out = stop.run(&mut command, &[])?;
+        if !out.ok {
+            bail!("whisper failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "))
+    }
+}
+
+/// The PowerShell that reads a WAV with the desktop recognizer of the language asked, when one
+/// is installed.
+#[cfg(any(windows, test))]
+const SAPI_LISTEN_SCRIPT: &str = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Speech
+$info = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers() | Where-Object { $env:HANGAR_SPEECH_LANG -and $_.Culture.Name -like "$($env:HANGAR_SPEECH_LANG)*" } | Select-Object -First 1
+if ($info) { $e = New-Object System.Speech.Recognition.SpeechRecognitionEngine($info) } else { $e = New-Object System.Speech.Recognition.SpeechRecognitionEngine }
+$e.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+$e.SetInputToWaveFile($env:HANGAR_SPEECH_WAV)
+$words = @()
+while ($true) { $r = $e.Recognize(); if (-not $r) { break }; $words += $r.Text }
+$e.Dispose()
+[Console]::Out.Write(($words -join ' '))
+"#;
+
+/// The system's recognizer: Windows' desktop one. macOS and Linux have none a program can call,
+/// so there `system` needs the dictation engine of `voice`.
+pub struct SystemListen;
+
+impl Transcribe for SystemListen {
+    #[cfg(windows)]
+    fn transcribe(&self, wav: &Path, language: &str, stop: &Stop) -> Result<String> {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let ps = format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let mut command = crate::platform::command(ps);
+        command
+            .args(["-NoProfile", "-NonInteractive", "-Command", SAPI_LISTEN_SCRIPT])
+            .env(ENV_LANG, language)
+            .env(ENV_WAV, wav);
+        let out = stop.run(&mut command, &[])?;
+        if !out.ok {
+            bail!("the Windows recognizer failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    #[cfg(not(windows))]
+    fn transcribe(&self, _: &Path, _: &str, _: &Stop) -> Result<String> {
+        bail!(
+            "this system has no recognizer Hangar can call: install the dictation engine \
+             (docs/voice.md) or pick another speech.listen"
+        )
+    }
+}
+
+/// The request of a Gemini transcription: the instruction and the recording inline.
+pub fn gemini_listen_body(wav: &[u8], language: &str) -> Value {
+    let said_in = match language {
+        "" => String::new(),
+        language => format!(" It is probably in {}.", lang::english_name(language)),
+    };
+    json!({
+        "contents": [{"role": "user", "parts": [
+            {"text": format!(
+                "Transcribe exactly what is said in this recording, in the language it is \
+                 spoken.{said_in} Reply with the words only, nothing else."
+            )},
+            {"inline_data": {
+                "mime_type": "audio/wav",
+                "data": base64::engine::general_purpose::STANDARD.encode(wav),
+            }},
+        ]}],
+        "generationConfig": {"temperature": 0.0},
+    })
+}
+
+/// Gemini's text models listening, through AI Studio or Vertex AI.
+pub struct GeminiListen {
+    pub google: Google,
+    pub record: SpeechRecord,
+    pub env: Env,
+}
+
+impl Transcribe for GeminiListen {
+    fn transcribe(&self, wav: &Path, language: &str, stop: &Stop) -> Result<String> {
+        let audio = std::fs::read(wav).context("could not read the recording")?;
+        let model = or_default(&self.record.listen_model, super::DEFAULT_SUMMARY_MODEL);
+        let (url, headers) = google_call(self.google, &self.record, &self.env, model, stop)?;
+        let body = gemini_listen_body(&audio, language);
+        Ok(gemini_text(&google_post(&url, &headers, &body, &self.env, stop)?)?.trim().to_string())
+    }
+}
+
+/// The ElevenLabs model that transcribes when `speech.listen_model` is empty.
+pub const DEFAULT_ELEVENLABS_LISTEN_MODEL: &str = "scribe_v1";
+
+/// ElevenLabs' speech to text.
+pub struct ElevenLabsListen {
+    pub record: SpeechRecord,
+    pub env: Env,
+}
+
+impl Transcribe for ElevenLabsListen {
+    fn transcribe(&self, wav: &Path, language: &str, stop: &Stop) -> Result<String> {
+        let key = self.env.key(Service::ElevenLabs)?;
+        let model = or_default(&self.record.listen_model, DEFAULT_ELEVENLABS_LISTEN_MODEL);
+        let mut fields = vec![("model_id", model)];
+        if !language.is_empty() {
+            fields.push(("language_code", language));
+        }
+        let form = Payload::Form { fields: &fields, file: ("file", wav) };
+        let answer = http::post_json(
+            "https://api.elevenlabs.io/v1/speech-to-text",
+            &[("xi-api-key", &key)],
+            &form,
+            &self.env.scratch,
+            stop,
+        )?;
+        let text = answer.get("text").and_then(Value::as_str).context("the answer has no text")?;
+        Ok(text.trim().to_string())
+    }
+}
+
 fn or_default<'a>(value: &'a str, default: &'a str) -> &'a str {
     match value.trim() {
         "" => default,
@@ -607,6 +787,50 @@ mod tests {
         let (url, body) = elevenlabs_request("abc/../x", "eleven_flash_v2_5", "Hola", "es");
         assert_eq!(url, "https://api.elevenlabs.io/v1/text-to-speech/abcx?output_format=pcm_24000");
         assert_eq!(body["language_code"], "es");
+    }
+
+    #[test]
+    fn a_gemini_transcription_sends_the_recording_inline() {
+        let body = gemini_listen_body(b"RIFF", "es");
+        let parts = body.pointer("/contents/0/parts").unwrap();
+        assert!(parts[0]["text"].as_str().unwrap().contains("Spanish"));
+        assert_eq!(parts[1]["inline_data"]["mime_type"], "audio/wav");
+        assert_eq!(parts[1]["inline_data"]["data"], "UklGRg==");
+        assert!(SAPI_LISTEN_SCRIPT.contains("$env:HANGAR_SPEECH_WAV"));
+    }
+
+    #[test]
+    fn the_listener_is_picked_by_name() {
+        let env = env("listen");
+        let none = crate::config::VoiceRecord::default();
+        let command = SpeechRecord { listen: "command".into(), ..SpeechRecord::default() };
+        let error = transcriber(&command, &none, &env)
+            .transcribe(Path::new("x.wav"), "es", &Stop::default())
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("listen_command"));
+        if std::env::var(Service::ElevenLabs.env()).is_err() {
+            let eleven = SpeechRecord { listen: "elevenlabs".into(), ..SpeechRecord::default() };
+            let error = transcriber(&eleven, &none, &env)
+                .transcribe(Path::new("x.wav"), "es", &Stop::default())
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("ELEVENLABS_API_KEY"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_listener_reads_the_recording_it_is_given() {
+        let listener = CommandListen {
+            command:
+                r#"printf '%s en %s' "$(head -c 4 "$HANGAR_SPEECH_WAV")" "$HANGAR_SPEECH_LANG""#
+                    .into(),
+        };
+        let dir = std::env::temp_dir().join(format!("hangar-listen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("t.wav");
+        std::fs::write(&wav, b"RIFFdata").unwrap();
+        assert_eq!(listener.transcribe(&wav, "es", &Stop::default()).unwrap(), "RIFF en es");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

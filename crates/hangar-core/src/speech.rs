@@ -13,6 +13,7 @@ pub mod cache;
 pub mod http;
 pub mod key;
 pub mod lang;
+pub mod listen;
 pub mod pipeline;
 pub mod play;
 pub mod provider;
@@ -27,6 +28,10 @@ pub const PROVIDERS: &[&str] = &["system", "gemini", "vertex", "elevenlabs", "co
 
 /// Who turns a long answer into one or two sentences, as `speech.summarizer` names them.
 pub const SUMMARIZERS: &[&str] = &["none", "gemini", "vertex", "command"];
+
+/// Who turns the user's voice into text in a spoken conversation, as `speech.listen` names
+/// them.
+pub const LISTENERS: &[&str] = &["system", "gemini", "vertex", "elevenlabs", "command"];
 
 /// The Gemini speech model used when `speech.model` is empty.
 pub const DEFAULT_TTS_MODEL: &str = "gemini-3.8-flash-tts";
@@ -75,6 +80,15 @@ pub struct SpeechRecord {
     pub vertex_project: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vertex_location: String,
+    /// One of [`LISTENERS`]; empty is `system`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub listen: String,
+    /// The model that transcribes, for Gemini, Vertex AI or ElevenLabs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub listen_model: String,
+    /// The program the `command` listener runs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub listen_command: String,
     /// Sessions the user silenced one by one, by session id.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub muted: BTreeSet<String>,
@@ -93,6 +107,11 @@ impl SpeechRecord {
     /// The summarizer in use, `none` when the field is empty or unknown.
     pub fn summarizer(&self) -> &str {
         pick(&self.summarizer, SUMMARIZERS)
+    }
+
+    /// The listener in use, `system` when the field is empty or unknown.
+    pub fn listener(&self) -> &str {
+        pick(&self.listen, LISTENERS)
     }
 
     /// Whether a turn of `session` may be spoken: the global switch and the session's own.

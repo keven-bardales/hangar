@@ -923,12 +923,16 @@ fn legacy_pipe(name: &str, tag: &str, user: &str) -> Option<String> {
 /// Checks that the daemon at the other end of a new connection, process `pid`, runs as this
 /// user. On Windows another local user could create the pipe first and read every keystroke,
 /// so a daemon of anyone else is refused; on Unix the socket sits in the user's own folder.
-pub fn check_daemon_owner(pid: Option<u32>) -> io::Result<()> {
+///
+/// `pid` is whatever the platform's peer credentials give (`u32` on Windows, `pid_t` on Unix);
+/// one that is not a valid process id counts as unidentified, never as this user's.
+pub fn check_daemon_owner<P: TryInto<u32>>(pid: Option<P>) -> io::Result<()> {
     #[cfg(windows)]
     {
         let denied = |why: String| io::Error::new(io::ErrorKind::PermissionDenied, why);
-        let pid =
-            pid.ok_or_else(|| denied("the daemon's process could not be identified".into()))?;
+        let pid = pid
+            .and_then(|pid| pid.try_into().ok())
+            .ok_or_else(|| denied("the daemon's process could not be identified".into()))?;
         match owner::same_user(pid) {
             Ok(true) => Ok(()),
             Ok(false) => Err(denied(format!(
@@ -1439,6 +1443,7 @@ mod tests {
         // Process 4 is the kernel's System process, owned by SYSTEM.
         let err = check_daemon_owner(Some(4)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
-        assert!(check_daemon_owner(None).is_err());
+        assert!(check_daemon_owner(None::<u32>).is_err());
+        assert!(check_daemon_owner(Some(-1_i64)).is_err(), "a negative pid is not this user");
     }
 }

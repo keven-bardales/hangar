@@ -32,6 +32,7 @@ pub mod search;
 pub mod session_links;
 pub mod settings;
 pub mod shell_integration;
+pub mod speech;
 pub mod status;
 pub mod symbols;
 pub mod tailscale;

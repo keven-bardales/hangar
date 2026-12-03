@@ -344,6 +344,9 @@ pub struct Config {
     /// The local speech to text engine, if there is one.
     #[serde(default)]
     pub voice: VoiceRecord,
+    /// Spoken replies: the switches, the voice and the summarizer; see `docs/voice.md`.
+    #[serde(default, skip_serializing_if = "crate::speech::SpeechRecord::is_default")]
+    pub speech: crate::speech::SpeechRecord,
     /// Where free chats live, one folder per chat. Never a repository, so no git flow sees them.
     #[serde(default = "default_chats_dir")]
     pub chats_dir: PathBuf,
@@ -546,6 +549,7 @@ impl Config {
             ticket_links: BTreeMap::new(),
             agents: Vec::new(),
             voice: VoiceRecord::default(),
+            speech: crate::speech::SpeechRecord::default(),
             views: Vec::new(),
             pinned: BTreeSet::new(),
             filters: ViewRecord::default(),

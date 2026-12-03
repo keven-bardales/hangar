@@ -20,6 +20,8 @@ pub enum Kind {
     Path,
     /// The same, or empty for "the default place".
     OptionalPath,
+    /// One line of text, or empty for the default.
+    OptionalText,
     Flag,
     /// One of these words.
     Choice(&'static [&'static str]),
@@ -171,6 +173,71 @@ pub const KEYS: &[Key] = &[
         Applies::Restart,
         "Idioma del dictado",
     ),
+    key(
+        "speech.enabled",
+        &["speech", "enabled"],
+        Kind::Flag,
+        Applies::Now,
+        "Leer en voz alta el final de cada turno",
+    ),
+    key(
+        "speech.provider",
+        &["speech", "provider"],
+        Kind::Choice(crate::speech::PROVIDERS),
+        Applies::Now,
+        "Voz",
+    ),
+    key("speech.voice", &["speech", "voice"], Kind::OptionalText, Applies::Now, "Nombre de la voz"),
+    key("speech.model", &["speech", "model"], Kind::OptionalText, Applies::Now, "Modelo de la voz"),
+    key(
+        "speech.command",
+        &["speech", "command"],
+        Kind::OptionalText,
+        Applies::Now,
+        "Comando que habla",
+    ),
+    key(
+        "speech.language",
+        &["speech", "language"],
+        Kind::OptionalText,
+        Applies::Now,
+        "Idioma fijo de la voz",
+    ),
+    key(
+        "speech.summarizer",
+        &["speech", "summarizer"],
+        Kind::Choice(crate::speech::SUMMARIZERS),
+        Applies::Now,
+        "Resumen de las respuestas largas",
+    ),
+    key(
+        "speech.summarizer_model",
+        &["speech", "summarizer_model"],
+        Kind::OptionalText,
+        Applies::Now,
+        "Modelo del resumen",
+    ),
+    key(
+        "speech.summarizer_command",
+        &["speech", "summarizer_command"],
+        Kind::OptionalText,
+        Applies::Now,
+        "Comando que resume",
+    ),
+    key(
+        "speech.vertex_project",
+        &["speech", "vertex_project"],
+        Kind::OptionalText,
+        Applies::Now,
+        "Proyecto de Google Cloud",
+    ),
+    key(
+        "speech.vertex_location",
+        &["speech", "vertex_location"],
+        Kind::OptionalText,
+        Applies::Now,
+        "Región de Vertex AI",
+    ),
 ];
 
 const fn key(
@@ -229,6 +296,10 @@ pub fn default_value(key: &Key) -> Value {
         "behavior.chat_density" => "cómoda".into(),
         "voice.language" => "es".into(),
         "voice.binary" | "voice.model" => "".into(),
+        "speech.provider" => crate::speech::PROVIDERS[0].into(),
+        "speech.summarizer" => crate::speech::SUMMARIZERS[0].into(),
+        "speech.vertex_location" => crate::speech::DEFAULT_VERTEX_LOCATION.into(),
+        name if name.starts_with("speech.") && name != "speech.enabled" => "".into(),
         _ => Value::Bool(false),
     }
 }
@@ -372,6 +443,10 @@ pub fn parse(doc: &Value, found: &Found, raw: &str) -> Result<Value, String> {
         Kind::Path => Value::String(absolute(raw, key.name)?),
         Kind::OptionalPath if raw.is_empty() => Value::String(String::new()),
         Kind::OptionalPath => Value::String(absolute(raw, key.name)?),
+        Kind::OptionalText if raw.contains(char::is_control) => {
+            return Err(format!("{} es una sola línea", key.name));
+        }
+        Kind::OptionalText => Value::String(raw.into()),
         Kind::Flag => Value::Bool(flag(raw).ok_or_else(|| {
             format!("{} es sí o no: true, false, on, off, sí o no; no «{raw}»", key.name)
         })?),
@@ -530,7 +605,9 @@ pub fn set(doc: &mut Value, found: &Found, raw: &str) -> Result<(), String> {
                 };
                 put(doc, &["font"], font.into())?;
             }
-            Kind::OptionalPath if value.as_str() == Some("") => take(doc, key.path),
+            Kind::OptionalPath | Kind::OptionalText if value.as_str() == Some("") => {
+                take(doc, key.path)
+            }
             _ if key.name == "agents.default" && value.as_str() == Some("claude") => {
                 take(doc, key.path)
             }
@@ -667,7 +744,7 @@ fn check_value(doc: &Value, key: &Key, value: &Value) -> Result<(), String> {
                 _ => Ok(()),
             }
         }
-        Kind::OptionalPath if text.is_empty() => Ok(()),
+        Kind::OptionalPath | Kind::OptionalText if text.is_empty() => Ok(()),
         _ => parse(doc, &Found::Key(*key), &text).map(|_| ()),
     }
 }
@@ -818,6 +895,25 @@ mod tests {
         unset(&mut doc, &found("appearance.theme")).unwrap();
         assert!(doc.get("theme").is_none());
         assert_eq!(doc, base(), "nothing else was touched");
+    }
+
+    #[test]
+    fn speech_settings_are_off_by_default_and_an_empty_text_unsets() {
+        let mut doc = base();
+        assert_eq!(get(&doc, &found("speech.enabled")), json!(false));
+        assert_eq!(get(&doc, &found("speech.provider")), json!("system"));
+        assert_eq!(get(&doc, &found("speech.summarizer")), json!("none"));
+        set(&mut doc, &found("speech.enabled"), "on").unwrap();
+        set(&mut doc, &found("speech.provider"), "elevenlabs").unwrap();
+        set(&mut doc, &found("speech.voice"), "Achird").unwrap();
+        assert!(set(&mut doc, &found("speech.provider"), "polly").is_err());
+        let config = read(&doc).unwrap();
+        assert!(config.speech.enabled && config.speech.provider() == "elevenlabs");
+        set(&mut doc, &found("speech.voice"), "").unwrap();
+        assert!(doc["speech"].get("voice").is_none());
+        unset(&mut doc, &found("speech.enabled")).unwrap();
+        unset(&mut doc, &found("speech.provider")).unwrap();
+        assert_eq!(doc, base(), "the section goes with its last key");
     }
 
     #[test]

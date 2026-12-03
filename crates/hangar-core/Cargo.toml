@@ -22,13 +22,15 @@ serde.workspace = true
 serde_json.workspace = true
 # Phone tokens are kept in the config only as their SHA-256.
 sha2 = "0.10"
+# Decodes the audio Gemini returns; already in the workspace for the window.
+base64 = "0.22"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # `Win32_System_Time` gives the local time zone for `hangar snooze <id> 14:30`.
-windows-sys = { workspace = true, features = ["Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Time"] }
+windows-sys = { workspace = true, features = ["Win32_Media_Audio", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Time"] }
 
 [lints]
 workspace = true

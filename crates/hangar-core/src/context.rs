@@ -216,6 +216,17 @@ pub fn tail(text: &str, keep: usize) -> Vec<String> {
     lines
 }
 
+/// Every line of `text` that says something, whole: the frames and furniture [`tail`] drops
+/// go, but nothing is cut to the card's width.
+pub fn said(text: &str) -> Vec<String> {
+    let edge = |c: char| FRAME.contains(&c) || c == ' ';
+    text.lines()
+        .map(|line| line.trim_end().trim_start_matches(edge).trim_end_matches(edge))
+        .filter(|line| !line.is_empty() && !is_furniture(line))
+        .map(str::to_string)
+        .collect()
+}
+
 /// The same lines as one block, which is what a label takes.
 pub fn block(text: &str, keep: usize) -> String {
     tail(text, keep).join("\n")

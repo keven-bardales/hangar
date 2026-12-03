@@ -13,6 +13,10 @@ hangar-files = { path = "../hangar-files" }
 serde.workspace = true
 serde_json.workspace = true
 
+# Reads the user's id to name a short socket folder and check that it owns it.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 # Reads the user's SID to name the daemon's pipe, guard it, and check who serves it.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }

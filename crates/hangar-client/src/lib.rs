@@ -208,6 +208,7 @@ pub fn connect(endpoint: &Endpoint) -> io::Result<Stream> {
 }
 
 fn connect_to(endpoint: &Endpoint) -> io::Result<Stream> {
+    endpoint.check()?;
     let name = match endpoint {
         Endpoint::Socket(path) => path.as_os_str().to_fs_name::<GenericFilePath>()?,
         Endpoint::Pipe(pipe) => pipe.as_str().to_ns_name::<GenericNamespaced>()?,

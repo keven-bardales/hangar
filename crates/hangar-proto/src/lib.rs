@@ -7,7 +7,11 @@
 //! A local socket, one per state folder (see [`Endpoint`]):
 //!
 //! - Linux and macOS: a Unix domain socket at `<state>/hangard.sock`, where `<state>` is
-//!   `~/.local/state/hangar` (or `<profile>/state` for `hangard --profile <profile>`).
+//!   `~/.local/state/hangar` (or `<profile>/state` for `hangard --profile <profile>`). When
+//!   that path is longer than a socket address holds (103 bytes on macOS, 107 on Linux), the
+//!   socket is `/tmp/hangar-<uid>/<hash>.sock` instead, `<hash>` as for a Windows profile
+//!   below. That folder is mode 0700; daemon and client refuse it when it is a link, belongs
+//!   to another user or others can open it.
 //! - Windows: the named pipe `\\.\pipe\hangard-<sid>` for the real state folder, and
 //!   `\\.\pipe\hangard-<sid>-<hash>` for a profile, so a trial profile never answers for the
 //!   real one. [`Endpoint::for_state`] builds the name:
@@ -198,6 +202,7 @@ use std::path::{Path, PathBuf};
 pub mod code;
 #[cfg(windows)]
 mod owner;
+mod socket;
 
 pub use code::{CodeAnswer, CodeRequest};
 pub use hangar_core::config::{LinkRecord, PaneRecord as SessionRecord, QuietRecord};
@@ -891,7 +896,27 @@ impl Endpoint {
         if cfg!(windows) {
             return Endpoint::Pipe(pipe_name(&user_tag(user), state, real));
         }
-        Endpoint::Socket(state.join("hangard.sock"))
+        Endpoint::Socket(socket::for_state(state))
+    }
+
+    /// Readies a socket's folder for the daemon to listen in: the short folder a state path
+    /// too long for a socket uses is created private to this user, and refused when it is not.
+    pub fn prepare(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Endpoint::Socket(path) = self {
+            return socket::prepare(path);
+        }
+        Ok(())
+    }
+
+    /// Checks, before a client connects, that a socket in the short folder sits in a folder
+    /// only this user can reach. `NotFound` when that folder does not exist yet.
+    pub fn check(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Endpoint::Socket(path) = self {
+            return socket::check(path);
+        }
+        Ok(())
     }
 
     /// Where a daemon from before pipes were named by SID listens for the same state folder,
@@ -973,7 +998,7 @@ pub fn pipe_security() -> io::Result<String> {
     Ok(format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", owner::own_sid()?))
 }
 
-fn fnv1a(path: &Path) -> u64 {
+pub(crate) fn fnv1a(path: &Path) -> u64 {
     path.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
     })

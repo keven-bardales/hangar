@@ -39,6 +39,7 @@ fn name(endpoint: &Endpoint) -> io::Result<Name<'_>> {
 /// Connects to a daemon, which is how the daemon itself finds out another one is running. A
 /// daemon on the pipe's old name still counts, and one run by another user is refused.
 pub fn connect(endpoint: &Endpoint) -> io::Result<Stream> {
+    endpoint.check()?;
     let stream = match Stream::connect(name(endpoint)?) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             match endpoint.legacy(&hangar_proto::env_user()) {
@@ -57,6 +58,7 @@ pub fn connect(endpoint: &Endpoint) -> io::Result<Stream> {
 /// Windows the pipe must be new (a pipe another user made first is an error, not shared) and
 /// admits only this user and SYSTEM.
 pub fn listen(endpoint: &Endpoint) -> io::Result<Listener> {
+    endpoint.prepare()?;
     let options = ListenerOptions::new().name(name(endpoint)?).try_overwrite(true);
     #[cfg(windows)]
     let options = {

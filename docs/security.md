@@ -6,8 +6,12 @@ phone server, the daemon's socket, the artifact viewer or anything that types in
 ## Who can reach what
 
 **The daemon (`hangard`)** listens on a local socket and nowhere else: `<state>/hangard.sock` on
-Linux and macOS, the named pipe `\\.\pipe\hangard-<sid>` on Windows, named after the user's
-security identifier (see `hangar-proto`). Until older builds are gone it also serves the old
+Linux and macOS, or `/tmp/hangar-<uid>/<hash>.sock` when that path is longer than a socket
+address holds (103 bytes on macOS, 107 on Linux). The daemon creates that folder as `0700`, and
+both the daemon and every client refuse it when it is a symbolic link, belongs to another user
+or others can open it, so a folder another user made first in `/tmp` cannot hold a socket that
+reads what a client sends. On Windows it is the named pipe `\\.\pipe\hangard-<sid>`, named after the
+user's security identifier (see `hangar-proto`). Until older builds are gone it also serves the old
 name `hangard-<username>`, with the same descriptor, so older windows and `hangar` commands still
 reach it (see `docs/decisions.md`).
 Whoever can open it can do anything Hangar can. The windows (`hangar-next`, the GTK window), the

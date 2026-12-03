@@ -373,6 +373,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hangar-next-link-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let endpoint = Endpoint::for_state(&dir, false, "test");
+        endpoint.prepare().unwrap();
         let name = match &endpoint {
             Endpoint::Socket(path) => path.as_os_str().to_fs_name::<GenericFilePath>().unwrap(),
             Endpoint::Pipe(pipe) => pipe.as_str().to_ns_name::<GenericNamespaced>().unwrap(),

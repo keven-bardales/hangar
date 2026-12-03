@@ -34,6 +34,7 @@ fn scratch(name: &str) -> Scratch {
 }
 
 fn listen(endpoint: &Endpoint) -> Arc<Listener> {
+    endpoint.prepare().unwrap();
     let name = match endpoint {
         Endpoint::Socket(path) => path.as_os_str().to_fs_name::<GenericFilePath>().unwrap(),
         Endpoint::Pipe(pipe) => pipe.as_str().to_ns_name::<GenericNamespaced>().unwrap(),

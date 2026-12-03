@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Hangar
+GenericName=Coding agent sessions
+GenericName[es]=Sesiones de agentes de código
+Comment=Run several coding agent sessions side by side; they keep running when the window closes
+Comment[es]=Varias sesiones de agentes de código a la vez; siguen corriendo al cerrar la ventana
+Exec=hangar-open
+Icon=app.hangar.Hangar
+Terminal=false
+Categories=Development;
+Keywords=agent;claude;codex;worktree;terminal;session;
+StartupNotify=true
+StartupWMClass=hangar-next

@@ -1,0 +1,21 @@
+[package]
+name = "hangar-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The messages between hangard and its clients, and how they are framed on the socket."
+
+[dependencies]
+hangar-core.workspace = true
+# The diff model a review answer carries, so both clients and the daemon share one shape.
+hangar-files = { path = "../hangar-files" }
+serde.workspace = true
+serde_json.workspace = true
+
+# Reads the user's SID to name the daemon's pipe, guard it, and check who serves it.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+
+[lints]
+workspace = true

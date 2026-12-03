@@ -1,0 +1,17 @@
+[package]
+name = "hangar-view"
+description = "One artifact's HTML in the system webview: a window of its own, and the page loader hangar-next embeds."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The system webview (WebView2 on Windows, WebKitGTK 4.1 on Linux) and the window it lives in.
+# A separate binary, so a page that hangs takes down only this window, and hangar-next never
+# links GTK.
+tao = "0.34"
+wry = "0.53"
+
+[lints]
+workspace = true

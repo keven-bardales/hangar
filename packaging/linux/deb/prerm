@@ -1,0 +1,8 @@
+#!/bin/sh
+# Running daemons keep going until each user logs out or runs `hangard stop`; their
+# conversations stay in ~/.local/state/hangar either way.
+set -e
+if [ "$1" = remove ] && command -v systemctl >/dev/null 2>&1; then
+  systemctl --global disable hangard.service >/dev/null 2>&1 || true
+fi
+exit 0

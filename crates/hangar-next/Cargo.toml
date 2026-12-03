@@ -1,0 +1,71 @@
+[package]
+name = "hangar-next"
+description = "The GPU-drawn Hangar client."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# `benches/perf.rs` is compiled into the test binary (it reads the window's private state).
+autobenches = false
+
+[dependencies]
+alacritty_terminal.workspace = true
+hangar-chat = { path = "../hangar-chat" }
+hangar-client.workspace = true
+# The settings screen reads and installs the Claude Code hooks the way `hangar hooks` does.
+hangar-cli.workspace = true
+hangar-core.workspace = true
+# The code view: editor tabs, the review and its viewed marks.
+hangar-editor = { path = "../hangar-editor" }
+hangar-files = { path = "../hangar-files" }
+hangar-proto.workspace = true
+# Widgets, layout and text on wgpu (Vulkan, DX12, Metal or GL), with a software fallback.
+# `svg` draws project logos kept as SVG, through the resvg backend iced ships for it.
+iced = { version = "0.14", features = ["advanced", "canvas", "image-without-codecs", "svg"] }
+# The codecs iced's `image` widget decodes chat pictures with; only the formats screenshots and
+# pasted images use, since the default set pulls an AV1 encoder in.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+# Wakes a conversation's reader when its transcript changes instead of polling it; the
+# version hangar-files already builds (ReadDirectoryChangesW, inotify, FSEvents).
+notify = "8"
+serde.workspace = true
+serde_json.workspace = true
+# Writes the --screenshot picture.
+png = "0.17"
+# Reads brand/tokens.toml.
+toml = "1"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+base64 = "0.22"
+
+[build-dependencies]
+# Compiles assets/hangar.rc with windres (MSYS2) or rc.exe, so the .exe carries its icon.
+embed-resource = "3"
+
+[dev-dependencies]
+# iced's headless simulator: clicks, typing and scrolling against the real view in tests.
+iced_test = "0.14"
+# A fake daemon on a scratch endpoint, for the window's side of the protocol.
+interprocess.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# `localtime_r`, which turns a transcript's UTC times into the local zone's.
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The artifact viewer's HTML page, a WebView2 child of the window, built with the settings and
+# page server of the hangar-view window so both share a profile folder. Windows only: wry needs
+# GTK's loop on Linux, and this program never links GTK.
+hangar-view = { path = "../hangar-view" }
+# Ctrl+V of a picture: iced's clipboard reads only text. Already under iced's own clipboard.
+clipboard-win = "5"
+# Windows' own toasts for the bell, the ones the GTK window shows; already in the workspace.
+windows.workspace = true
+# `SystemTimeToTzSpecificLocalTime`, the local zone's rules for a transcript's UTC times, and
+# `AttachConsole`, which gives the window program's output the terminal that started it.
+# `MonitorFromWindow` and `EnumDisplaySettingsW`: the refresh rate output is paced to.
+# `AllowSetForegroundWindow`: a second launch lets the open window come to the front.
+# `ShellExecuteW`: a file opens in its program with no `cmd` to read its name as commands.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_Power", "Win32_System_Time", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[lints]
+workspace = true

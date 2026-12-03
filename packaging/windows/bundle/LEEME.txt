@@ -1,0 +1,67 @@
+﻿HANGAR PARA WINDOWS
+
+Hangar es una ventana para trabajar con varias sesiones de Claude Code a la vez: cada sesión
+corre en su carpeta o en su worktree de git, y la lista de la izquierda te dice cuál está
+trabajando, cuál terminó y cuál te necesita. Las sesiones siguen vivas aunque cierres la
+ventana, porque las corre un programa aparte, hangard, que arranca solo al iniciar Windows.
+
+
+ANTES DE INSTALAR
+
+1. Windows 10 u 11 de 64 bits.
+
+2. Git para Windows: https://git-scm.com/download/win
+   Con las opciones que trae el instalador está bien.
+
+3. Claude Code, con tu cuenta ya iniciada: https://docs.claude.com/claude-code
+   Abrí una terminal, escribí "claude" una vez y entrá con tu cuenta. Hangar usa esa misma.
+
+4. Opcional: Python 3 (https://www.python.org). Con él, Hangar le pone nombre a cada sesión
+   a partir de lo primero que le pedís. Sin él, les ponés nombre vos.
+
+
+INSTALAR
+
+1. Descomprimí el zip en cualquier carpeta (clic derecho, "Extraer todo").
+2. Doble clic en Instalar.cmd.
+   Si Windows avisa que el archivo viene de internet, elegí "Ejecutar" o "Más información" y
+   después "Ejecutar de todas formas".
+3. Al terminar se abre Hangar. Después lo encontrás en el menú Inicio buscando "Hangar".
+
+No pide permisos de administrador. Los programas quedan en
+%LOCALAPPDATA%\Programs\Hangar y la carpeta del zip la podés borrar.
+
+Para actualizar, instalá un zip nuevo igual: reemplaza la versión anterior y tus sesiones
+quedan.
+
+
+PRIMEROS PASOS
+
+- "+ sesión" abre Claude Code en una carpeta, o en un chat sin carpeta.
+- "+ worktree" crea una rama nueva de un repositorio en su propia carpeta y abre una sesión ahí.
+- Ctrl+K busca sesiones, archivos y acciones.
+- Cada sesión se puede ver como terminal o como conversación.
+
+
+QUÉ CAMBIA EN TU COMPUTADORA
+
+- El comando "hangar" queda disponible en las terminales nuevas.
+- En la configuración de Claude Code (~\.claude\settings.json) se agregan unos hooks que le
+  avisan a Hangar cuándo una sesión trabaja, termina o te necesita. Antes de cambiar ese
+  archivo se guarda una copia al lado, settings.json.bak-hangar-<número>. Fuera de Hangar esos
+  hooks no hacen nada.
+- hangard arranca al iniciar sesión en Windows.
+
+
+DESINSTALAR
+
+Doble clic en Desinstalar.cmd, en %LOCALAPPDATA%\Programs\Hangar. Quita los programas, los
+hooks y los accesos directos. Tu configuración y tus conversaciones quedan en
+~\.config\hangar y ~\.local\state\hangar por si lo volvés a instalar.
+
+
+SI ALGO FALLA
+
+- La ventana dice "Sin conexión con hangard": abrí el menú Inicio, escribí "shell:startup",
+  y hacé doble clic en "hangard".
+- Lo que hangard escribe queda en ~\.local\state\hangar\hangard.log.

@@ -1,0 +1,1336 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hangar preview</title>
+<!--
+  Static mock of the GPU client, built only from tokens.toml.
+  Screens: #main #options #peek #live #attention #notifs #menu #files #diff #commits #branch #palette #chat
+           #inbox #away #leader #split #context #offline
+  Add ",light" for the light theme (for example #files,light); #light alone is the main screen.
+  Add ?png to the URL to hide the screen switcher when taking screenshots.
+-->
+<style>
+:root {
+  --bg-base:#121212; --bg-panel:#171717; --bg-elevated:#1E1E1E; --bg-hover:#242424;
+  --bg-selected:#2B2B2B; --bg-attention:#2B2517;
+  --border-subtle:#1F1F1F; --border-default:#2B2B2B; --border-strong:#3D3D3D;
+  --text-1:#EDEDED; --text-2:#A8A8A8; --text-3:#969696; --text-disabled:#5C5C5C;
+  --accent:#3B82F6; --accent-hover:#60A5FA; --accent-on:#121212; --accent-soft:#3B82F624;
+  --danger:#F87171; --on-needs:#1A1306;
+  --working:#4FD18B; --needs:#F2B84B; --done:#A1A1AA; --paused:#A99BFF;
+  --pr-open:#4FD18B; --pr-draft:#969696; --pr-merged:#A99BFF; --pr-closed:#F87171;
+  --add-bg:#4FD18B1A; --add-fg:#84E6B4; --rem-bg:#F871711A; --rem-fg:#FF9A94; --hunk-bg:#3B82F614;
+  --t-fg:#E5E5E5; --t-sel:#3A404D;
+  --a1:#F87171; --a2:#4FD18B; --a3:#F2B84B; --a4:#60A5FA; --a5:#C79BFF; --a6:#5CCFD6; --a7:#D4D4D4;
+  --a8:#808080; --a9:#FF9A94; --a10:#84E6B4; --a11:#FFD27A; --a12:#93C5FD; --a15:#F5F5F5;
+  --e1:0 4px 16px #00000066; --e2:0 8px 24px #00000073; --e3:0 16px 48px #0000008C; --scrim:#00000066;
+  --outside:#0A0A0A;
+  --ui:"IBM Plex Sans","Segoe UI Variable Text","Segoe UI",Cantarell,"Noto Sans",system-ui,sans-serif;
+  --mono:"JetBrains Mono","Cascadia Mono",Consolas,"DejaVu Sans Mono","Noto Sans Mono",monospace;
+  --ease:cubic-bezier(.2,0,0,1);
+  color-scheme: dark;
+}
+:root[data-theme="light"] {
+  --bg-base:#FBFBFD; --bg-panel:#F3F4F7; --bg-elevated:#FFFFFF; --bg-hover:#E9EBF0;
+  --bg-selected:#DFE4F0; --bg-attention:#EAE6E3;
+  --border-subtle:#E6E8ED; --border-default:#D3D8E0; --border-strong:#B9C0CC;
+  --text-1:#1A1E26; --text-2:#4A5263; --text-3:#586070; --text-disabled:#A0A7B4;
+  --accent:#2563EB; --accent-hover:#1D4ED8; --accent-on:#FFFFFF; --accent-soft:#2563EB1F;
+  --danger:#BF3A3E; --on-needs:#FFFFFF;
+  --working:#0F6B41; --needs:#7F4900; --done:#4C5668; --paused:#5A3DBF;
+  --pr-open:#0F6B41; --pr-draft:#586070; --pr-merged:#5A3DBF; --pr-closed:#BF3A3E;
+  --add-bg:#0F6B411A; --add-fg:#0F6B41; --rem-bg:#BF3A3E1A; --rem-fg:#BF3A3E; --hunk-bg:#2563EB12;
+  --t-fg:#252A33; --t-sel:#D4DCF5;
+  --a1:#BF3A3E; --a2:#0F6B41; --a3:#7F4900; --a4:#2563EB; --a5:#7A36B0; --a6:#0A6577; --a7:#586070;
+  --a8:#626A7A; --a9:#C0392F; --a10:#16804F; --a11:#9A5A00; --a12:#3D5FE0; --a15:#252A33;
+  --e1:0 4px 16px #1A1E261F; --e2:0 8px 24px #1A1E2624; --e3:0 16px 48px #1A1E262E; --scrim:#1A1E2633;
+  --outside:#D9DCE3;
+  color-scheme: light;
+}
+* { box-sizing:border-box; margin:0; padding:0; }
+html, body { height:100%; }
+body { background:var(--outside); font:400 13px/18px var(--ui); color:var(--text-1);
+  -webkit-font-smoothing:antialiased; display:flex; flex-direction:column; align-items:center;
+  justify-content:center; min-height:100vh; gap:10px; }
+button { font:inherit; color:inherit; background:none; border:0; cursor:pointer; text-align:left; }
+:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+code, .mono { font-family:var(--mono); }
+svg.i { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.5; stroke-linecap:round; stroke-linejoin:round; flex:none; }
+
+/* Screen switcher, only outside the window and hidden for screenshots. */
+.switch { display:flex; flex-wrap:wrap; gap:4px; max-width:1440px; justify-content:center; }
+.switch a { font:500 12px var(--ui); color:var(--text-2); text-decoration:none; padding:4px 10px; border-radius:5px; background:var(--bg-elevated); border:1px solid var(--border-default); }
+.switch a.on { background:var(--accent); color:var(--accent-on); border-color:var(--accent); }
+body.png { gap:0; } body.png .switch { display:none; }
+
+.win { width:min(1440px,100vw); height:min(900px,100vh); display:grid; grid-template-rows:36px 1fr 24px;
+  background:var(--bg-base); overflow:hidden; border:1px solid var(--border-default); border-radius:10px; position:relative; }
+body.png .win { width:1440px; height:900px; border-radius:0; border:0; }
+
+/* Title bar */
+.titlebar { display:flex; align-items:center; gap:10px; padding-left:12px; background:var(--bg-panel); border-bottom:1px solid var(--border-subtle); }
+.titlebar img { width:18px; height:18px; }
+.crumb { color:var(--text-2); white-space:nowrap; } .crumb b { color:var(--text-1); font-weight:600; }
+.palette-btn { margin:0 auto; width:460px; height:24px; border-radius:5px; background:var(--bg-elevated); border:1px solid var(--border-default);
+  color:var(--text-3); display:flex; align-items:center; padding:0 10px; font-size:12px; gap:8px; }
+.palette-btn kbd, kbd.k { font:500 11px var(--ui); color:var(--text-3); }
+.palette-btn kbd { margin-left:auto; }
+.winctl { display:flex; height:100%; } .winctl span { width:44px; display:grid; place-items:center; color:var(--text-2); }
+
+.body { display:grid; grid-template-columns:44px 370px 1fr; min-height:0; }
+
+/* Activity bar: the views of the session on screen. */
+.activity { background:var(--bg-panel); border-right:1px solid var(--border-subtle); display:flex; flex-direction:column; align-items:center; padding:6px 0; gap:2px; }
+.activity button { width:44px; height:38px; display:grid; place-items:center; color:var(--text-3); position:relative; }
+.activity button:hover, .activity button.on { color:var(--text-1); }
+.activity button.on::before { content:""; position:absolute; left:0; top:8px; bottom:8px; width:2px; background:var(--accent); }
+.activity svg.i { width:20px; height:20px; }
+.activity .sep { width:20px; height:1px; background:var(--border-default); margin:4px 0; }
+.activity .grow { flex:1; }
+
+/* Sidebar */
+.sidebar { background:var(--bg-panel); border-right:1px solid var(--border-subtle); display:flex; flex-direction:column; min-height:0; position:relative; }
+.side-head { display:flex; align-items:center; gap:2px; padding:6px 6px 2px 14px; height:36px; }
+.side-head h2 { font:600 13px/18px var(--ui); display:flex; align-items:baseline; gap:6px; }
+.side-head h2 .n { font:500 12px var(--ui); color:var(--text-3); font-variant-numeric:tabular-nums; }
+.side-head .grow { flex:1; }
+.icon-btn { height:26px; min-width:26px; padding:0 5px; border-radius:5px; display:inline-flex; align-items:center; justify-content:center; gap:4px; color:var(--text-2); font:500 12px var(--ui); }
+.icon-btn:hover { background:var(--bg-hover); color:var(--text-1); }
+.icon-btn.on { background:var(--accent-soft); color:var(--accent); }
+.icon-btn .cnt { color:var(--needs); font-variant-numeric:tabular-nums; }
+.side-actions { display:flex; gap:6px; padding:4px 10px 8px; }
+.side-actions .grow { flex:1; }
+.btn { height:28px; padding:0 12px; border-radius:5px; font-weight:500; display:inline-flex; align-items:center; gap:6px; white-space:nowrap; }
+.btn.primary { background:var(--accent); color:var(--accent-on); }
+.btn.secondary { background:var(--bg-elevated); border:1px solid var(--border-default); color:var(--text-1); }
+.btn.secondary.on { border-color:var(--accent); color:var(--accent); background:var(--accent-soft); }
+.btn.ghost { color:var(--text-2); } .btn.ghost:hover { background:var(--bg-hover); color:var(--text-1); }
+.btn.small { height:24px; padding:0 9px; font-size:12px; }
+.btn kbd { font:400 11px var(--ui); opacity:.75; }
+
+.attention { margin:0 8px 6px; height:32px; padding:0 10px 0 12px; border-radius:5px; background:var(--bg-attention);
+  display:flex; align-items:center; gap:8px; position:relative; width:calc(100% - 16px); }
+.attention::before { content:""; position:absolute; left:0; top:0; bottom:0; width:2px; border-radius:2px 0 0 2px; background:var(--needs); }
+.attention .t { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; color:var(--text-1); }
+.attention .t b { color:var(--needs); font-weight:600; }
+.mode-chip { margin:0 8px 6px; display:flex; align-items:center; gap:8px; padding:6px 10px; border-radius:5px; border:1px solid var(--accent); background:var(--accent-soft); color:var(--text-1); font-size:12px; }
+.mode-chip .grow { flex:1; } .mode-chip kbd { color:var(--text-2); font:500 11px var(--ui); }
+
+.list { overflow:hidden; padding:0 6px 6px; flex:1; }
+.group { display:flex; align-items:center; gap:4px; height:24px; padding:0 6px; color:var(--text-3); font:500 12px/16px var(--ui); margin-top:2px; }
+.group .i { width:12px; height:12px; }
+.empty { color:var(--text-3); padding:24px 16px; text-align:center; white-space:pre-line; }
+.side-foot { border-top:1px solid var(--border-subtle); padding:6px 12px; color:var(--text-3); font-size:11px; line-height:14px; }
+
+/* Card: project icon button beside it, never inside (a button in a button swallows the click). */
+.cardwrap { display:flex; gap:6px; padding:2px 2px; align-items:flex-start; }
+.picon { width:28px; height:28px; margin-top:4px; border-radius:6px; flex:none; display:grid; place-items:center; font:600 11px var(--ui);
+  background:var(--bg-elevated); border:1px solid var(--border-default); color:var(--text-1); overflow:hidden; }
+.picon:hover { border-color:var(--border-strong); }
+.picon img { width:100%; height:100%; }
+.picon.avatar { border-radius:50%; }
+.picon.none { color:var(--text-3); border-style:dashed; }
+.card { flex:1; min-width:0; border-radius:6px; padding:6px 8px 7px 11px; position:relative; display:flex; flex-direction:column; gap:2px; transition:background-color 80ms linear; }
+.card::before { content:""; position:absolute; left:0; top:6px; bottom:6px; width:2px; border-radius:2px; background:var(--c); opacity:.75; }
+.card:hover { background:var(--bg-hover); }
+.card.st-needs { background:color-mix(in srgb, var(--needs) 7%, transparent); }
+.card.sel { background:var(--bg-selected); } .card.sel::before { opacity:1; }
+.card.peeked { background:var(--bg-hover); outline:1px solid var(--border-default); }
+.r { display:flex; align-items:center; gap:6px; min-width:0; }
+.r .grow { flex:1; min-width:0; }
+.chip { display:inline-flex; align-items:center; gap:4px; height:18px; padding:0 6px 0 3px; border-radius:4px; background:var(--bg-elevated);
+  border:1px solid var(--border-subtle); color:var(--text-2); font:500 11px var(--ui); max-width:120px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.chip .mini { width:12px; height:12px; border-radius:3px; display:grid; place-items:center; font:700 7px var(--ui); background:var(--bg-hover); color:var(--text-1); overflow:hidden; }
+.chip .mini img { width:12px; height:12px; }
+.card .unread { color:var(--needs); display:grid; place-items:center; }
+.card .unread .i { width:13px; height:13px; }
+.agent { color:var(--text-3); font-size:12px; width:14px; text-align:center; }
+.card .x { width:18px; height:18px; border-radius:4px; display:grid; place-items:center; color:var(--text-3); }
+.card .x:hover { background:var(--bg-selected); color:var(--text-1); }
+.card .x .i { width:12px; height:12px; }
+.card .x.confirm { width:auto; padding:0 6px; background:color-mix(in srgb, var(--danger) 16%, transparent); color:var(--danger); font:600 11px var(--ui); }
+.card .t { font-weight:600; line-height:17px; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.card .br { color:var(--text-2); font:400 12px/16px var(--mono); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.card .br .m { color:var(--text-3); font-family:var(--ui); margin-right:3px; }
+.card .br.isMain, .principal { color:var(--accent); }
+.principal { flex:none; font:500 11px var(--ui); padding:0 5px; border-radius:4px; background:var(--accent-soft); white-space:nowrap; }
+.peek { flex:none; color:var(--text-3); font-size:12px; white-space:nowrap; font-variant-numeric:tabular-nums; border-bottom:1px dotted transparent; cursor:default; }
+.peek:hover, .peek.hot { border-bottom-color:var(--text-3); color:var(--text-2); }
+.peek.reason { color:var(--needs); }
+.peek.reason.soft { color:var(--text-2); }
+.card.sel .peek { color:var(--text-2); }
+.need { font-size:12px; line-height:16px; color:var(--needs); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.need.no { color:var(--text-3); }
+.prs { display:flex; gap:4px; flex-wrap:wrap; margin-top:1px; }
+.pr { display:inline-flex; align-items:center; gap:5px; height:20px; padding:0 7px; border-radius:10px; border:1px solid var(--border-default);
+  font:500 11px var(--mono); color:var(--text-1); background:var(--bg-elevated); }
+.pr:hover { border-color:var(--p); }
+.pr::before { content:""; width:7px; height:7px; border-radius:50%; background:var(--p); }
+.pr.draft::before { background:transparent; border:1.5px solid var(--p); width:5px; height:5px; }
+.pr .s { font-family:var(--ui); color:var(--text-3); font-weight:400; }
+
+/* State glyphs keep today's shapes: ● trabajando, ◉ te necesita, ○ listo, ⏸ en pausa. */
+.st-working { --c:var(--working); } .st-needs { --c:var(--needs); } .st-done { --c:var(--done); } .st-paused { --c:var(--paused); }
+.g { width:12px; height:12px; flex:none; display:grid; place-items:center; color:var(--c); }
+.g::before { content:""; display:block; box-sizing:border-box; }
+.g.st-working::before { width:9px; height:9px; border-radius:50%; background:var(--c); animation:breathe 2400ms ease-in-out infinite; }
+.g.st-needs::before { width:11px; height:11px; border-radius:50%; border:1.6px solid var(--c); background:radial-gradient(circle, var(--c) 0 2.6px, transparent 3.1px);
+  animation:ask 1200ms ease-in-out 3; }
+.g.st-done::before { width:10px; height:10px; border-radius:50%; border:1.6px solid var(--c); }
+.g.st-paused::before { width:9px; height:10px; border-left:3px solid var(--c); border-right:3px solid var(--c); }
+@keyframes breathe { 50% { opacity:.55; } }
+@keyframes ask { 50% { box-shadow:0 0 0 4px color-mix(in srgb, var(--c) 25%, transparent); } }
+@media (prefers-reduced-motion: reduce) { *, *::before { animation:none !important; transition:none !important; } }
+
+/* Main column */
+.main { display:grid; grid-template-rows:40px 34px 1fr; min-width:0; min-height:0; position:relative; }
+.main.notabs { grid-template-rows:40px 1fr; }
+.shead { display:flex; align-items:center; gap:8px; padding:0 8px 0 14px; background:var(--bg-panel); border-bottom:1px solid var(--border-subtle); min-width:0; }
+.shead .name { font:600 14px var(--ui); padding:3px 6px; margin-left:-6px; border-radius:5px; white-space:nowrap; }
+.shead .name:hover { background:var(--bg-hover); }
+.shead .brl { font:400 12px var(--mono); color:var(--text-2); white-space:nowrap; }
+.shead .path { font:400 12px var(--mono); color:var(--text-3); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+.shead .grow { flex:1; }
+.tabs { display:flex; background:var(--bg-panel); border-bottom:1px solid var(--border-subtle); min-width:0; }
+.tab { display:flex; align-items:center; gap:7px; padding:0 8px 0 12px; color:var(--text-2); border-right:1px solid var(--border-subtle); position:relative; height:34px; white-space:nowrap; }
+.tab:hover { background:var(--bg-hover); }
+.tab.on { background:var(--bg-base); color:var(--text-1); font-weight:600; height:35px; margin-bottom:-1px; }
+.tab.on::before { content:""; position:absolute; left:0; right:0; top:0; height:2px; background:var(--accent); }
+.tab.icon { padding:0 10px; }
+.tab .x { width:18px; height:18px; border-radius:4px; display:grid; place-items:center; color:var(--text-3); }
+.tab .x .i { width:12px; height:12px; }
+.tab .dirty { width:8px; height:8px; border-radius:50%; background:var(--text-2); margin:0 5px; }
+.tab .agentg { color:var(--text-3); }
+.tabs .plus { width:34px; display:grid; place-items:center; color:var(--text-2); }
+.tabs .plus:hover { background:var(--bg-hover); color:var(--text-1); }
+.tabs .fill { flex:1; }
+.content { min-height:0; min-width:0; position:relative; overflow:hidden; background:var(--bg-base); }
+
+.term { padding:10px 14px; font:400 13px/18px var(--mono); color:var(--t-fg); white-space:pre; overflow:hidden; font-variant-ligatures:none; height:100%; }
+.term .dim { color:var(--a8); } .term .gr { color:var(--a2); } .term .y { color:var(--a3); } .term .m { color:var(--a5); }
+.term .bb { color:var(--a12); } .term .bw { color:var(--a15); font-weight:700; }
+.term .add { background:var(--add-bg); color:var(--add-fg); } .term .rem { background:var(--rem-bg); color:var(--rem-fg); }
+.c1 { display:inline-block; width:1ch; text-align:center; }
+
+/* Status bar */
+.status { display:flex; align-items:center; gap:14px; padding:0 10px; background:var(--bg-panel); border-top:1px solid var(--border-subtle); font:500 11px/14px var(--ui); color:var(--text-2); }
+.status .s { display:flex; align-items:center; gap:5px; white-space:nowrap; }
+.status .grow { flex:1; }
+.status code { font:400 11px var(--mono); }
+.status .g { transform:scale(.85); }
+.status .conn::before { content:""; width:6px; height:6px; border-radius:50%; background:var(--working); display:inline-block; margin-right:6px; }
+
+/* Floating layers */
+.pop { position:absolute; z-index:10; background:var(--bg-elevated); border:1px solid var(--border-default); border-radius:8px; box-shadow:var(--e1); }
+.sec { font:500 11px var(--ui); color:var(--text-3); margin:12px 0 6px; display:flex; align-items:center; gap:6px; }
+.sec:first-child { margin-top:0; }
+.toggle { display:inline-flex; align-items:center; gap:6px; height:26px; padding:0 9px; border-radius:13px; border:1px solid var(--border-default); color:var(--text-2); font-size:12px; white-space:nowrap; }
+.toggle.on { border-color:var(--c, var(--accent)); color:var(--text-1); background:color-mix(in srgb, var(--c, var(--accent)) 14%, transparent); }
+.toggle.big { height:30px; border-radius:6px; width:100%; padding:0 10px; font-size:13px; }
+.toggle.big .grow { flex:1; } .toggle.big kbd { font:500 11px var(--ui); color:var(--text-3); }
+.seg { display:flex; border:1px solid var(--border-default); border-radius:6px; overflow:hidden; }
+.seg button { flex:1; height:26px; font-size:12px; color:var(--text-2); text-align:center; border-right:1px solid var(--border-default); }
+.seg button:last-child { border-right:0; }
+.seg button.on { background:var(--accent-soft); color:var(--accent); font-weight:600; }
+.dd { height:28px; border-radius:5px; border:1px solid var(--accent); background:var(--bg-base); display:flex; align-items:center; padding:0 8px 0 10px; gap:6px; }
+.dd .grow { flex:1; }
+.menu { padding:4px; }
+.menu .mi { display:flex; align-items:center; gap:8px; height:26px; padding:0 8px; border-radius:5px; color:var(--text-1); white-space:nowrap; }
+.menu .mi:hover, .menu .mi.hl { background:var(--accent-soft); }
+.menu .mi .grow { flex:1; } .menu .mi kbd { font:500 11px var(--ui); color:var(--text-3); }
+.menu .mi .chk { width:14px; color:var(--accent); display:grid; place-items:center; }
+.menu .mh { font:500 11px var(--ui); color:var(--text-3); padding:6px 8px 2px; }
+.menu .hr { height:1px; background:var(--border-subtle); margin:4px 6px; }
+.menu .mi.danger { color:var(--danger); }
+.check { display:flex; align-items:center; gap:8px; height:24px; font-size:12px; color:var(--text-1); }
+.check .box { width:14px; height:14px; border-radius:3px; border:1px solid var(--border-strong); display:grid; place-items:center; }
+.check .box.on { background:var(--accent); border-color:var(--accent); color:var(--accent-on); }
+.check .box .i { width:10px; height:10px; stroke-width:2.4; }
+.input { height:28px; border-radius:5px; background:var(--bg-base); border:1px solid var(--border-default); display:flex; align-items:center; gap:7px; padding:0 9px; color:var(--text-3); font-size:12px; }
+.input.focus { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); color:var(--text-1); }
+.input .i { width:14px; height:14px; }
+.view-row { display:flex; align-items:center; gap:8px; height:28px; padding:0 4px 0 8px; border-radius:5px; }
+.view-row:hover { background:var(--bg-hover); }
+.view-row .grow { flex:1; } .view-row .meta { color:var(--text-3); font-size:12px; }
+.view-row .del { width:22px; height:22px; border-radius:4px; display:grid; place-items:center; color:var(--text-3); }
+.view-row .del .i { width:12px; height:12px; }
+.anchor-arrow { position:absolute; width:10px; height:10px; background:var(--bg-elevated); border-left:1px solid var(--border-default); border-top:1px solid var(--border-default); transform:rotate(45deg); }
+
+/* Hover card */
+.hover { width:440px; padding:14px 16px 12px; display:flex; flex-direction:column; gap:3px; }
+.hover .ht { font:600 15px/20px var(--ui); }
+.hover .hp { color:var(--text-2); display:flex; align-items:center; gap:6px; }
+.hover .hb { font:400 12px var(--mono); color:var(--text-2); }
+
+.hover .hf { color:var(--text-3); font-size:12px; }
+.hover .hf code { font-size:11px; }
+.hover .sec { margin:12px 0 4px; }
+.hover .said { background:var(--bg-base); border:1px solid var(--border-subtle); border-left:2px solid var(--needs); border-radius:5px; padding:8px 10px;
+  font:400 12px/17px var(--mono); color:var(--t-fg); white-space:pre; overflow:hidden; }
+.hover .last { color:var(--text-1); line-height:19px; }
+.hover .last p + p, .hover .last ul { margin-top:4px; }
+.hover .last ul { padding-left:18px; color:var(--text-2); }
+.hover .last code { font-size:12px; background:var(--bg-hover); padding:0 4px; border-radius:3px; }
+.links { display:flex; flex-wrap:wrap; gap:4px; }
+.link { height:24px; padding:0 9px; border-radius:5px; border:1px solid var(--border-default); display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--text-1); background:var(--bg-base); }
+.link:hover { border-color:var(--accent); color:var(--accent); }
+.link .i { width:13px; height:13px; color:var(--text-3); }
+.reply { display:flex; gap:6px; margin-top:12px; }
+.reply .input { flex:1; height:30px; }
+.reply .send { height:30px; width:34px; border-radius:5px; background:var(--accent); color:var(--accent-on); display:grid; place-items:center; }
+.hover .hint { color:var(--text-3); font-size:12px; margin:6px 0 6px; }
+.miniterm { background:var(--bg-base); border:1px solid var(--accent); border-radius:6px; padding:8px 10px; font:400 12px/16px var(--mono); color:var(--t-fg); white-space:pre; overflow:hidden; height:300px; position:relative; }
+.miniterm .scroll { position:absolute; right:3px; top:40px; width:4px; height:90px; border-radius:2px; background:var(--border-strong); }
+
+/* Explorer and editor */
+.split { display:grid; height:100%; min-height:0; }
+.explorer { background:var(--bg-panel); border-right:1px solid var(--border-subtle); display:flex; flex-direction:column; min-height:0; position:relative; }
+.ex-head { height:32px; display:flex; align-items:center; gap:2px; padding:0 6px 0 12px; font:600 12px var(--ui); color:var(--text-1); }
+.ex-head .grow { flex:1; }
+.ex-head .icon-btn { height:24px; min-width:24px; }
+.tree { padding:2px 4px; font-size:13px; }
+.trow { height:24px; display:flex; align-items:center; gap:6px; padding-right:8px; border-radius:4px; white-space:nowrap; color:var(--text-1); }
+.trow:hover { background:var(--bg-hover); } .trow.sel { background:var(--bg-selected); } .trow.ctx { outline:1px solid var(--accent); outline-offset:-1px; }
+.trow .chev { width:12px; height:12px; color:var(--text-3); }
+.trow .fi { width:14px; height:14px; border-radius:3px; font:700 8px/14px var(--ui); text-align:center; color:#121212; flex:none; }
+.trow .fo { width:15px; height:15px; color:var(--text-3); }
+.trow .grow { flex:1; }
+.trow .gm { font:600 11px var(--mono); width:12px; text-align:center; }
+.gm.M { color:var(--needs); } .gm.A { color:var(--working); } .gm.D { color:var(--danger); } .gm.Q { color:var(--text-3); }
+.trow.mod .nm { color:var(--needs); } .trow.add .nm { color:var(--working); } .trow.untr .nm { color:var(--text-2); }
+.inline-input { height:22px; flex:1; border:1px solid var(--accent); border-radius:4px; background:var(--bg-base); padding:0 6px; font-size:13px; color:var(--text-1); display:flex; align-items:center; }
+.inline-input .selt { background:var(--t-sel); }
+.editor { display:grid; grid-template-rows:auto 1fr 24px; min-height:0; position:relative; }
+.findbar { position:absolute; right:18px; top:6px; z-index:4; background:var(--bg-elevated); border:1px solid var(--border-default); border-radius:6px; box-shadow:var(--e1);
+  padding:6px; display:grid; grid-template-columns:240px auto; gap:6px; align-items:center; }
+.findbar .input { height:26px; background:var(--bg-base); }
+.findbar .row { display:flex; gap:4px; align-items:center; }
+.findbar .cnt { font-size:12px; color:var(--text-2); white-space:nowrap; font-variant-numeric:tabular-nums; }
+.code { font:400 13px/20px var(--mono); white-space:pre; overflow:hidden; position:relative; padding-top:6px; font-variant-ligatures:none; }
+.code .ln { display:flex; } .code .ln.cur { background:var(--bg-hover); }
+.code .no { width:52px; padding-right:16px; text-align:right; color:var(--text-3); flex:none; user-select:none; }
+.code .ln.cur .no { color:var(--text-1); }
+.code .margin { position:absolute; top:0; bottom:0; left:calc(52px + 100ch); border-left:1px solid var(--border-subtle); }
+.kw { color:var(--a5); } .st { color:var(--a2); } .fn { color:var(--a4); } .ty { color:var(--a6); } .cm { color:var(--a8); font-style:italic; } .nu { color:var(--a3); } .mac { color:var(--a12); }
+.code .match { background:color-mix(in srgb, var(--needs) 28%, transparent); border-radius:2px; } .code .match.now { outline:1px solid var(--needs); }
+.code .brk { outline:1px solid var(--border-strong); border-radius:2px; }
+.code .lnk { text-decoration:underline; text-decoration-color:var(--accent); color:var(--accent); }
+.tip { position:absolute; z-index:5; width:420px; padding:10px 12px; font-size:12px; }
+.tip pre { font:400 12px/17px var(--mono); white-space:pre-wrap; color:var(--text-1); }
+.tip p { color:var(--text-2); margin-top:6px; line-height:17px; }
+.tip .hintl { color:var(--text-3); border-top:1px solid var(--border-subtle); margin-top:8px; padding-top:6px; }
+.estatus { display:flex; align-items:center; gap:14px; padding:0 12px; border-top:1px solid var(--border-subtle); background:var(--bg-panel); font:500 11px var(--ui); color:var(--text-2); }
+.estatus .grow { flex:1; }
+
+/* Diff, commits, branch */
+.dv-head { height:38px; display:flex; align-items:center; gap:8px; padding:0 10px 0 14px; border-bottom:1px solid var(--border-subtle); background:var(--bg-base); }
+.dv-head h3 { font:600 13px var(--ui); } .dv-head .meta { color:var(--text-3); font-size:12px; white-space:nowrap; }
+.dv-head .grow { flex:1; }
+.plus-n { color:var(--add-fg); font-family:var(--mono); } .minus-n { color:var(--rem-fg); font-family:var(--mono); }
+.flist { background:var(--bg-panel); border-right:1px solid var(--border-subtle); overflow:hidden; display:flex; flex-direction:column; min-height:0; }
+.frow { height:28px; display:flex; align-items:center; gap:8px; padding:0 10px; white-space:nowrap; }
+.frow:hover { background:var(--bg-hover); } .frow.sel { background:var(--bg-selected); }
+.frow .k { width:12px; font:600 12px var(--mono); text-align:center; }
+.frow .nm { font:400 12px var(--mono); }
+.frow .dir { color:var(--text-3); font-size:11px; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+.frow .grow { flex:1; } .frow .st { font:400 11px var(--mono); white-space:nowrap; }
+.patch { font:400 12.5px/19px var(--mono); overflow:hidden; white-space:pre; min-height:0; font-variant-ligatures:none; }
+.patch .fh { background:var(--bg-elevated); border-bottom:1px solid var(--border-subtle); border-top:1px solid var(--border-subtle); padding:6px 14px; font:600 12px var(--mono); color:var(--text-1); display:flex; gap:10px; align-items:center; }
+.patch .fh .grow { flex:1; } .patch .fh .open { font:500 11px var(--ui); color:var(--text-3); }
+.patch .hh { background:var(--hunk-bg); color:var(--text-3); padding:2px 14px; }
+.patch .pl { display:flex; }
+.patch .pl .a, .patch .pl .b { width:44px; text-align:right; padding-right:8px; color:var(--text-3); flex:none; }
+.patch .pl .sg { width:16px; color:var(--text-3); flex:none; }
+.patch .pl.ad { background:var(--add-bg); } .patch .pl.ad .sg, .patch .pl.ad .tx { color:var(--add-fg); }
+.patch .pl.rm { background:var(--rem-bg); } .patch .pl.rm .sg, .patch .pl.rm .tx { color:var(--rem-fg); }
+.patch .pl.ad .tx b { background:color-mix(in srgb, var(--working) 22%, transparent); font-weight:400; border-radius:2px; }
+.patch .pl.rm .tx b { background:color-mix(in srgb, var(--danger) 22%, transparent); font-weight:400; border-radius:2px; }
+.crow { padding:7px 12px 7px 14px; border-bottom:1px solid var(--border-subtle); display:grid; grid-template-columns:1fr auto; gap:1px 10px; }
+.crow:hover { background:var(--bg-hover); } .crow.sel { background:var(--bg-selected); box-shadow:inset 2px 0 var(--accent); }
+.crow .subj { font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.crow .hash { font:400 11px var(--mono); color:var(--accent); }
+.crow .who { color:var(--text-3); font-size:12px; grid-column:1 / 3; display:flex; gap:6px; }
+.cmeta { padding:10px 14px; border-bottom:1px solid var(--border-subtle); background:var(--bg-panel); }
+.cmeta .subj { font:600 14px var(--ui); }
+.cmeta .who { color:var(--text-2); font-size:12px; margin-top:2px; }
+.cmeta .cbody { color:var(--text-2); margin-top:6px; font-size:12px; }
+
+/* Palette */
+.scrim { position:absolute; inset:0; background:var(--scrim); z-index:20; }
+.palette { position:absolute; z-index:21; left:50%; top:64px; transform:translateX(-50%); width:680px; border-radius:12px; box-shadow:var(--e3); overflow:hidden; }
+.palette .pin { height:48px; display:flex; align-items:center; gap:10px; padding:0 16px; border-bottom:1px solid var(--border-subtle); font-size:15px; color:var(--text-3); }
+.palette .pin .caret { width:1.5px; height:20px; background:var(--accent); margin-right:-6px; }
+.palette .pin .i { width:18px; height:18px; }
+.palette .res { padding:6px; max-height:620px; overflow:hidden; }
+.palette .ph { font:500 11px var(--ui); color:var(--text-3); padding:8px 10px 4px; }
+.prow { height:36px; display:flex; align-items:center; gap:10px; padding:0 10px; border-radius:6px; }
+.prow.hl { background:var(--accent-soft); }
+.prow .kind { width:86px; font:500 12px var(--ui); color:var(--text-3); white-space:nowrap; flex:none; }
+.prow .kind .gl { font-family:var(--mono); margin-right:6px; color:var(--text-2); }
+.prow .main { flex:1; min-width:0; display:flex; align-items:baseline; gap:8px; white-space:nowrap; overflow:hidden; }
+.prow .main .sub { color:var(--text-3); font-size:12px; overflow:hidden; text-overflow:ellipsis; }
+.prow .main .lk { color:var(--accent); font-size:12px; }
+.prow kbd { font:500 11px var(--ui); color:var(--text-3); }
+.prow .m { color:var(--accent); font-weight:600; }
+.palette .pfoot { border-top:1px solid var(--border-subtle); padding:8px 16px; color:var(--text-3); font-size:12px; display:flex; gap:16px; }
+
+/* Conversation */
+.chat { display:grid; grid-template-rows:1fr auto; height:100%; min-height:0; }
+.msgs { overflow:hidden; padding:18px 0 8px; }
+.msg { max-width:820px; margin:0 auto 14px; padding:0 24px; position:relative; }
+.msg .who { font:600 12px var(--ui); color:var(--text-3); margin-bottom:4px; display:flex; align-items:center; gap:8px; }
+.msg .who .grow { flex:1; }
+.msg.you .bubble { background:var(--bg-elevated); border:1px solid var(--border-subtle); border-radius:8px; padding:9px 12px; }
+.msg .md { line-height:20px; }
+.msg .md h4 { font:600 14px var(--ui); margin:2px 0 6px; }
+.msg .md p + p, .msg .md p + ul, .msg .md ul + p, .msg .md p + table, .msg .md table + p, .msg .md p + pre { margin-top:8px; }
+.msg .md ul { padding-left:20px; }
+.msg .md code { font:400 12px var(--mono); background:var(--bg-hover); padding:1px 5px; border-radius:3px; }
+.msg .md a, .msg .md .fl { color:var(--accent); text-decoration:underline; text-decoration-color:color-mix(in srgb, var(--accent) 50%, transparent); }
+.msg .md pre { font:400 12.5px/19px var(--mono); background:var(--bg-panel); border:1px solid var(--border-subtle); border-radius:6px; padding:10px 12px; white-space:pre; }
+.msg .md table { border-collapse:collapse; font-size:12px; }
+.msg .md th, .msg .md td { border:1px solid var(--border-default); padding:4px 10px; text-align:left; }
+.msg .md th { background:var(--bg-panel); font-weight:600; }
+.msg .md blockquote { border-left:2px solid var(--border-strong); padding-left:10px; color:var(--text-2); }
+.copy { height:22px; padding:0 7px; border-radius:4px; display:inline-flex; align-items:center; gap:4px; font:500 11px var(--ui); color:var(--text-3); }
+.copy:hover { background:var(--bg-hover); color:var(--text-1); } .copy.done { color:var(--working); }
+.copy .i { width:12px; height:12px; }
+.tools { display:flex; align-items:center; gap:8px; height:28px; padding:0 10px; border-radius:6px; background:var(--bg-panel); border:1px solid var(--border-subtle); color:var(--text-2); font-size:12px; margin:6px 0; }
+.tools .grow { flex:1; } .tools .bad { color:var(--danger); }
+.toolopen { border:1px solid var(--border-subtle); border-radius:6px; margin:-2px 0 6px; overflow:hidden; font-size:12px; }
+.toolopen .th { display:flex; gap:8px; align-items:center; padding:5px 10px; background:var(--bg-panel); color:var(--text-2); }
+.toolopen .th.fail { color:var(--danger); }
+.toolopen pre { font:400 11.5px/17px var(--mono); padding:6px 10px; color:var(--text-2); white-space:pre; }
+.thumbs { display:flex; gap:6px; margin-top:8px; }
+.thumbs div { width:96px; height:60px; border-radius:5px; border:1px solid var(--border-default); background:linear-gradient(135deg, var(--bg-selected), var(--bg-panel)); display:grid; place-items:center; color:var(--text-3); font-size:11px; }
+.composer { border-top:1px solid var(--border-subtle); background:var(--bg-panel); padding:10px 24px 8px; }
+.composer .box { max-width:820px; margin:0 auto; border:1px solid var(--accent); border-radius:8px; background:var(--bg-base); padding:8px 8px 6px 12px; }
+.composer .ta { min-height:40px; color:var(--text-1); line-height:20px; }
+.composer .ta .caret { display:inline-block; width:1.5px; height:16px; background:var(--accent); vertical-align:-3px; }
+.composer .bar { display:flex; align-items:center; gap:2px; margin-top:4px; }
+.composer .bar .grow { flex:1; }
+.keys { max-width:820px; margin:8px auto 0; display:flex; gap:6px; flex-wrap:wrap; }
+.key { height:24px; padding:0 8px; border-radius:5px; border:1px solid var(--border-default); background:var(--bg-elevated); display:inline-flex; gap:6px; align-items:center; font-size:12px; color:var(--text-2); }
+.key kbd { font:600 11px var(--mono); color:var(--text-1); }
+.note { color:var(--text-3); font-style:italic; font-size:12px; }
+
+/* Improvements: estado line, CI marks, server chips, keyboard focus */
+.estado { font-size:12px; line-height:16px; color:var(--text-2); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.card.sel .estado { color:var(--text-1); }
+.estado.big { font-size:13px; line-height:18px; white-space:normal; margin-top:10px; color:var(--text-1); }
+.ci { font:700 10px var(--ui); margin-left:2px; }
+.ci.ok { color:var(--working); } .ci.fail { color:var(--danger); } .ci.run { color:var(--text-3); }
+.srv { display:inline-flex; align-items:center; gap:5px; height:20px; padding:0 7px; border-radius:4px; border:1px solid var(--border-default);
+  font:400 11px var(--mono); color:var(--text-2); background:var(--bg-base); }
+.srv::before { content:""; width:6px; height:6px; border-radius:1px; background:var(--working); }
+.srv:hover { color:var(--accent); border-color:var(--accent); }
+.card.kfocus { outline:2px solid var(--accent); outline-offset:-1px; }
+.numk { position:absolute; margin:-2px 0 0 -4px; z-index:2; min-width:16px; height:16px; border-radius:4px; background:var(--accent); color:var(--accent-on);
+  font:700 10px/16px var(--ui); text-align:center; }
+.cardwrap { position:relative; }
+.kh-row { display:flex; gap:10px; }
+.kh { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--text-3); white-space:nowrap; }
+.kh kbd, .iopt kbd, .wk-i kbd, .wk-h kbd, .dictation kbd, .iactions kbd, .pv-act kbd, kbd.tabk {
+  font:600 11px var(--mono); color:var(--text-1); background:var(--bg-elevated); border:1px solid var(--border-default); border-bottom-width:2px;
+  border-radius:4px; padding:0 5px; min-width:18px; height:18px; display:inline-grid; place-items:center; }
+.sub { color:var(--text-3); font-size:12px; }
+
+/* Bandeja */
+.inbox { display:grid; grid-template-columns:300px 1fr; height:100%; }
+.iqueue { background:var(--bg-panel); border-right:1px solid var(--border-subtle); padding:10px 8px; }
+.iqueue .ph { font:500 11px var(--ui); color:var(--text-3); padding:0 6px 6px; }
+.iq { display:flex; align-items:flex-start; gap:8px; padding:8px 10px; border-radius:6px; }
+.iq .g { margin-top:3px; } .iq .i { margin-top:1px; color:var(--text-3); }
+.iq .tx { flex:1; min-width:0; } .iq .tx div:first-child { font-weight:500; }
+.iq .n { font:500 11px var(--ui); color:var(--text-3); }
+.iq.on { background:var(--bg-selected); box-shadow:inset 2px 0 var(--needs); }
+.iq.snz { opacity:.75; }
+.ibody { padding:22px 32px; max-width:860px; }
+.ihead { display:flex; align-items:center; gap:12px; }
+.ihead .ht { font:600 17px/22px var(--ui); } .ihead .hp { color:var(--text-2); display:flex; gap:6px; align-items:center; margin-top:2px; }
+.ihead .picon { width:36px; height:36px; margin:0; }
+.iask { font-size:15px; line-height:22px; color:var(--text-1); }
+.iopts { display:flex; flex-direction:column; gap:6px; margin-top:10px; }
+.iopt { display:flex; align-items:center; gap:10px; height:36px; padding:0 12px; border-radius:6px; border:1px solid var(--border-default); background:var(--bg-panel); }
+.iopt:hover { border-color:var(--border-strong); }
+.iopt.on { border-color:var(--accent); background:var(--accent-soft); }
+.iactions { display:flex; align-items:center; gap:4px; margin-top:12px; }
+.iactions .grow { flex:1; }
+
+/* Mientras no estabas */
+.away { position:absolute; z-index:21; left:50%; top:60px; transform:translateX(-50%); width:720px; border-radius:12px; box-shadow:var(--e3); overflow:hidden; }
+.aw-h { display:flex; align-items:center; gap:10px; padding:16px 20px 12px; border-bottom:1px solid var(--border-subtle); }
+.aw-h .ht { font:600 17px/22px var(--ui); } .aw-h .grow { flex:1; }
+.away .pfoot { border-top:1px solid var(--border-subtle); padding:8px 20px; color:var(--text-3); font-size:12px; display:flex; gap:16px; }
+.aw-b { padding:4px 12px 12px; }
+.aw-b .sec { padding:0 8px; margin:14px 0 4px; }
+.arow { display:flex; gap:10px; padding:7px 8px; border-radius:6px; align-items:flex-start; }
+.arow .g { margin-top:4px; }
+.arow.hl { background:var(--accent-soft); }
+.arow .tx { flex:1; min-width:0; }
+.arow .at { display:flex; gap:10px; font-weight:500; } .arow .at .when { margin-left:auto; color:var(--text-3); font-weight:400; font-size:12px; white-space:nowrap; }
+.arow .est { color:var(--text-2); font-size:12px; margin-top:1px; }
+
+/* Which-key guide */
+.whichkey { position:absolute; z-index:15; left:430px; right:16px; bottom:36px; background:var(--bg-elevated); border:1px solid var(--border-default);
+  border-radius:10px; box-shadow:var(--e2); padding:12px 16px 14px; }
+.wk-h { display:flex; align-items:center; gap:10px; margin-bottom:10px; }
+.wk-cols { display:grid; grid-template-columns:repeat(4, 1fr); gap:6px 20px; }
+.wk-t { font:500 11px var(--ui); color:var(--text-3); margin-bottom:4px; }
+.wk-i { display:flex; align-items:center; gap:8px; height:24px; }
+.wk-i kbd { min-width:22px; }
+.wk-i .more { color:var(--accent); font-weight:700; }
+
+/* Splits */
+.sgrid { display:grid; grid-template-columns:1fr 1fr; grid-template-rows:1fr 1fr; gap:6px; padding:6px; height:100%; background:var(--bg-panel); }
+.spane { background:var(--bg-base); border:1px solid var(--border-default); border-radius:6px; display:grid; grid-template-rows:28px 1fr; overflow:hidden; min-height:0; }
+.spane.focus { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
+.spane.asks { border-color:var(--needs); }
+.sp-h { display:flex; align-items:center; gap:8px; padding:0 10px; border-bottom:1px solid var(--border-subtle); font-size:12px; white-space:nowrap; overflow:hidden; }
+.sp-h b { font-weight:600; } .sp-h .brl { font:400 11px var(--mono); color:var(--text-3); } .sp-h .grow { flex:1; }
+.dictation { position:absolute; z-index:16; left:50%; transform:translateX(-50%); bottom:40px; display:flex; align-items:center; gap:10px; height:40px; padding:0 14px;
+  border-radius:20px; background:var(--bg-elevated); border:1px solid var(--border-default); box-shadow:var(--e2); white-space:nowrap; }
+.dictation .rec { width:10px; height:10px; border-radius:50%; background:var(--danger); box-shadow:0 0 0 4px color-mix(in srgb, var(--danger) 25%, transparent); }
+.dictation .bars { display:flex; gap:2px; align-items:center; height:16px; }
+.dictation .bars i { width:3px; border-radius:2px; background:var(--accent); }
+.dictation .bars i:nth-child(1){height:6px}.dictation .bars i:nth-child(2){height:12px}.dictation .bars i:nth-child(3){height:16px}.dictation .bars i:nth-child(4){height:9px}
+.dictation .bars i:nth-child(5){height:14px}.dictation .bars i:nth-child(6){height:7px}.dictation .bars i:nth-child(7){height:4px}
+.dictation .mono { font:500 12px var(--mono); color:var(--text-2); }
+.status .dnd { color:var(--paused); }
+.status .conn.off::before { background:var(--danger); }
+
+/* Contexto */
+.ctx { background:var(--bg-panel); border-left:1px solid var(--border-subtle); overflow:hidden; }
+.ctx-h { display:flex; align-items:center; gap:8px; height:38px; padding:0 8px 0 14px; border-bottom:1px solid var(--border-subtle); }
+.ctx-h .grow { flex:1; }
+.ctx-s { padding:10px 14px 12px; border-bottom:1px solid var(--border-subtle); }
+.ctx-s .sec { margin:0 0 6px; }
+.ctx-pr { display:flex; align-items:center; gap:8px; font-weight:500; margin-bottom:2px; }
+.ck { display:flex; align-items:center; gap:8px; height:24px; font-size:12px; }
+.ck .grow { flex:1; }
+.ck .ci { width:14px; text-align:center; margin:0; }
+.dot { width:8px; height:8px; border-radius:50%; } .dot.up { background:var(--working); } .dot.down { background:var(--text-disabled); }
+.ctx .links { align-items:center; }
+
+/* Palette with preview */
+.palette.wide { width:1000px; }
+.pal-body { display:grid; grid-template-columns:1fr 400px; }
+.pal-body .res { border-right:1px solid var(--border-subtle); }
+.pal-prev { padding:12px 14px; display:flex; flex-direction:column; gap:6px; min-width:0; }
+.pv-t { display:flex; align-items:center; gap:8px; font-weight:600; }
+.pv-m { color:var(--text-3); font-size:12px; }
+.pv-row { display:flex; align-items:center; gap:8px; }
+.pv-s { color:var(--text-2); font-size:12px; }
+.pv-term { font-variant-ligatures:none; background:var(--bg-base); border:1px solid var(--border-subtle); border-radius:6px; padding:8px 10px; font:400 11.5px/16px var(--mono); color:var(--t-fg); white-space:pre; overflow:hidden; }
+.pv-term .dim { color:var(--a8); } .pv-term .y { color:var(--a3); } .pv-term .m { color:var(--a5); } .pv-term .bw { color:var(--a15); font-weight:700; }
+.pv-act .mi { display:flex; align-items:center; justify-content:space-between; height:24px; padding:0 8px; border-radius:5px; font-size:12px; }
+.pv-act .mi.hl { background:var(--accent-soft); }
+kbd.tabk { margin-left:6px; font-family:var(--ui); font-weight:500; }
+
+/* Offline */
+.offbar { display:flex; align-items:center; gap:10px; height:40px; padding:0 12px 0 14px; background:color-mix(in srgb, var(--danger) 12%, var(--bg-panel));
+  border-bottom:1px solid color-mix(in srgb, var(--danger) 40%, transparent); }
+.offbar .i { color:var(--danger); } .offbar .grow { flex:1; } .offbar b { font-weight:600; }
+.content:has(.offbar) { display:grid; grid-template-rows:40px 1fr; }
+.term.dimmed { opacity:.45; filter:saturate(.4); }
+
+/* Bell popover */
+.notif { width:340px; }
+.notif .nh { display:flex; align-items:center; gap:6px; padding:10px 12px 6px; }
+.notif .nh b { font:600 13px var(--ui); flex:1; }
+.nrow { display:flex; gap:8px; padding:7px 12px; align-items:flex-start; }
+.nrow:hover { background:var(--bg-hover); }
+.nrow .tx { flex:1; min-width:0; } .nrow .tx div:first-child { font-weight:500; }
+.nrow .tx .sub { color:var(--text-3); font-size:12px; }
+.nrow .g { margin-top:3px; }
+.nrow.read { opacity:.65; }
+</style>
+</head>
+<body>
+<nav class="switch" id="switch"></nav>
+<div class="win" id="win"></div>
+<script>
+"use strict";
+const params = new URLSearchParams(location.search);
+if (params.has("png")) document.body.classList.add("png");
+const [screenRaw, themeRaw] = (location.hash.slice(1) || "main").split(",");
+let screen = screenRaw, light = themeRaw === "light";
+if (screen === "light") { screen = "main"; light = true; }
+if (light) document.documentElement.dataset.theme = "light";
+
+/* ---------- small helpers ---------- */
+const esc = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const P = {
+  plus:'<path d="M8 3v10M3 8h10"/>', x:'<path d="m4 4 8 8M12 4l-8 8"/>',
+  wt:'<circle cx="4.5" cy="3.5" r="1.5"/><circle cx="4.5" cy="12.5" r="1.5"/><circle cx="11.5" cy="5.5" r="1.5"/><path d="M4.5 5v6M11.5 7c0 2.5-3 2.5-6 4"/>',
+  sliders:'<path d="M2.5 4.5h6M11.5 4.5h2M2.5 11.5h2M7.5 11.5h6"/><circle cx="10" cy="4.5" r="1.5"/><circle cx="6" cy="11.5" r="1.5"/>',
+  bell:'<path d="M4 11V7a4 4 0 0 1 8 0v4l1 1.5H3z"/><path d="M6.8 14h2.4"/>',
+  cup:'<path d="M3 6h8v3.5a3.5 3.5 0 0 1-3.5 3.5h-1A3.5 3.5 0 0 1 3 9.5z"/><path d="M11 7h1a1.8 1.8 0 0 1 0 3.6h-1.2M5.5 2v2M8.5 2v2"/>',
+  panel:'<rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M6.5 3v10M10.5 6.5 9 8l1.5 1.5"/>',
+  side:'<rect x="2" y="3" width="12" height="10" rx="1.5"/><path d="M6 3v10"/>',
+  term:'<rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="m5 6.5 2 1.5-2 1.5M8.5 10H11"/>',
+  chat:'<path d="M3 3.5h10v7H7l-3 2.5v-2.5H3z"/>',
+  tree:'<path d="M2 4h4l1.2 1.5H14V13H2z"/>',
+  diff:'<path d="M5 2.5v5M2.5 5h5M2.5 12.5h5"/><rect x="9.5" y="2.5" width="4" height="11" rx="1"/>',
+  commit:'<circle cx="8" cy="8" r="2.5"/><path d="M8 1.5v4M8 10.5v4"/>',
+  pr:'<circle cx="4" cy="3.5" r="1.5"/><circle cx="4" cy="12.5" r="1.5"/><circle cx="12" cy="12.5" r="1.5"/><path d="M4 5v6M12 11V6.5a2 2 0 0 0-2-2H7.5M9 3 7.5 4.5 9 6"/>',
+  search:'<circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/>',
+  code:'<path d="m5.5 4.5-3.5 3.5 3.5 3.5M10.5 4.5 14 8l-3.5 3.5"/>',
+  folder:'<path d="M2 4h4l1.2 1.5H14V13H2z"/><path d="M2 7h12"/>',
+  refresh:'<path d="M13 8a5 5 0 1 1-1.5-3.5M13 2.5V5h-2.5"/>',
+  filenew:'<path d="M4 2h5l3 3v9H4z"/><path d="M8 7.5v4M6 9.5h4"/>',
+  foldernew:'<path d="M2 4h4l1.2 1.5H14V13H2z"/><path d="M8 7.5v4M6 9.5h4"/>',
+  collapse:'<path d="m5 6 3-3 3 3M5 10l3 3 3-3"/>',
+  send:'<path d="M2.5 8 13.5 3l-3 10.5L8 9z"/><path d="m8 9 5.5-6"/>',
+  clip:'<path d="m12.5 7.5-5 5a3 3 0 0 1-4.2-4.2l5.5-5.5a2 2 0 0 1 2.8 2.8l-5.4 5.4a1 1 0 0 1-1.4-1.4l4.7-4.7"/>',
+  mic:'<rect x="6" y="2" width="4" height="7.5" rx="2"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5"/>',
+  slash:'<path d="M10.5 2.5 5.5 13.5"/>',
+  copy:'<rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M3 10.5V3.5A1 1 0 0 1 4 2.5h7"/>',
+  check:'<path d="m3.5 8.5 3 3 6-7"/>',
+  chevd:'<path d="m4 6 4 4 4-4"/>', chevr:'<path d="m6 4 4 4-4 4"/>',
+  ext:'<path d="M9 2.5h4.5V7M13.5 2.5 8 8M11.5 9.5v4h-9v-9h4"/>',
+  ticket:'<path d="M2 5V3.5h12V5a1.5 1.5 0 0 0 0 3v4.5H2V8a1.5 1.5 0 0 0 0-3z"/><path d="M6 3.5v9" stroke-dasharray="1.5 1.5"/>',
+  repo:'<path d="M4 2.5h8.5v10H4.8a1.3 1.3 0 0 0 0 2.6h7.7M4 2.5v11"/>',
+  art:'<rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="m2.5 10 3-3 3 3 2-2 3 3"/>',
+  dots:'<circle cx="3.5" cy="8" r=".8"/><circle cx="8" cy="8" r=".8"/><circle cx="12.5" cy="8" r=".8"/>',
+  split:'<rect x="2.5" y="3" width="11" height="10" rx="1"/><path d="M8 3v10"/>',
+  inbox:'<path d="M2 9.5 4 3h8l2 6.5V13H2z"/><path d="M2 9.5h3.5l1 1.5h3l1-1.5H14"/>',
+  moon:'<path d="M13 9.5A5.5 5.5 0 0 1 6.5 3a5.5 5.5 0 1 0 6.5 6.5z"/>',
+  clock:'<circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/>',
+  server:'<rect x="2.5" y="3" width="11" height="4" rx="1"/><rect x="2.5" y="9" width="11" height="4" rx="1"/><path d="M5 5h.01M5 11h.01"/>',
+  plug:'<path d="M6 2v3M10 2v3M4.5 5h7v2.5a3.5 3.5 0 0 1-7 0zM8 11v3"/>',
+};
+const ic = (n, extra = "") => `<svg class="i" viewBox="0 0 16 16" ${extra}>${P[n] || ""}</svg>`;
+const glyph = (s) => `<span class="g st-${s}"></span>`;
+const STATE = { working: "trabajando", needs: "te necesita", done: "listo", paused: "en pausa" };
+const AGENT = { claude: ["✳", "Claude Code"], codex: ["⬢", "Codex"], gemini: ["✦", "Gemini"], opencode: ["◈", "OpenCode"] };
+const PRS = { open: "abierto", draft: "borrador", merged: "integrado", closed: "cerrado" };
+
+/* Project icons: committed logo, GitHub avatar, emoji or letters, or "·" when the folder is in no known repo. */
+const PROJECTS = {
+  hangar: { icon: '<img src="logo.svg" alt="">', name: "hangar" },
+  runway: { icon: "RW", name: "runway", style: "background:#3B2A6B;color:#E4DCFF" },
+  webapp: { icon: "KB", name: "webapp", avatar: true, style: "background:#1E4B5C;color:#CDEFFA" },
+  chats: { icon: "·", name: "chats", none: true },
+};
+const picon = (p) => {
+  const pr = PROJECTS[p];
+  const cls = "picon" + (pr.avatar ? " avatar" : "") + (pr.none ? " none" : "");
+  const tip = pr.none ? "Esta carpeta no está en ningún repo conocido" : `Cambiar el icono de ${pr.name}`;
+  return `<button class="${cls}" style="${pr.style || ""}" title="${tip}">${pr.icon}</button>`;
+};
+const mini = (p) => { const pr = PROJECTS[p]; return `<span class="mini" style="${pr.style || ""}">${pr.icon}</span>`; };
+
+/* ---------- sessions ---------- */
+const S = [
+  { id: "daemon", p: "hangar", s: "needs", t: "Daemon de sesiones", b: "alex/session-daemon", age: "te necesita", reason: true,
+    need: "te necesita: elegir cuántos reintentos hace el cliente", estado: "reintentos con backoff hechos, tests verdes", prs: [[14, "draft", "run"]], a: "claude" },
+  { id: "wgpu", p: "hangar", s: "working", t: "Renderizado wgpu del texto, con atlas de glifos y caché por tamaño", b: "gpu-client", age: "ahora", prs: [[12, "open", "ok"]], a: "claude" },
+  { id: "brand", p: "hangar", s: "needs", t: "Marca del cliente nuevo", b: "brand-tokens", age: "te necesita", reason: true, unread: true, need: "te necesita: elegir la fuente de la interfaz", estado: "paleta y tokens listos, falta la fuente", a: "claude" },
+  { id: "parity", p: "hangar", s: "done", t: "Paridad con el cliente GTK", b: "main", main: true, age: "terminó, sin contestar", reason: true, soft: true, need: "no te necesita", no: true, estado: "mock con 13 pantallas, PNG revisados", a: "claude" },
+  { id: "run51", p: "runway", s: "working", t: "RUN-51 Filtro por fechas en el listado de vuelos", b: "run-51", age: "trabada", reason: true, prs: [[87, "open", "fail"]], server: "app.runway", a: "claude" },
+  { id: "pr87", p: "runway", s: "done", t: "Revisión del PR 87", b: "pr-87", age: "hace 1 h", prs: [[86, "merged"], [87, "open", "fail"]], estado: "2 comentarios respondidos, falta 1 check", a: "claude", unread: true, close: true },
+  { id: "pay", p: "runway", s: "paused", t: "Migración de pagos", b: "payments-v2", age: "dormida", reason: true, soft: true, prs: [[79, "closed"]], a: "claude" },
+  { id: "lint", p: "webapp", s: "working", t: "Lint del paquete api", b: "fix-api-lint", age: "hace 2 min", server: "api.webapp", a: "codex" },
+  { id: "notes", p: "chats", s: "done", t: "notas de la semana", b: null, age: "hace 33 min", a: "gemini" },
+];
+const ON_SCREEN = "daemon";
+let STATUS = {};
+
+function card(x, opts = {}) {
+  const [ag, agName] = AGENT[x.a];
+  const sel = x.id === ON_SCREEN ? " sel" : "";
+  const peeked = (opts.peek === x.id ? " peeked" : "") + (opts.focus === x.id ? " kfocus" : "");
+  const num = opts.numbers ? S.indexOf(x) + 1 : 0;
+  const branch = x.b === null ? `<span class="br"><span class="m">⎇</span>(sin rama)</span>`
+    : `<span class="br${x.main ? " isMain" : ""}"><span class="m">⎇</span>${esc(x.b)}</span>${x.main ? '<span class="principal" title="Es la rama principal del repo">principal</span>' : ""}`;
+  const peekCls = "peek" + (x.reason ? " reason" : "") + (x.soft ? " soft" : "") + (opts.peek === x.id ? " hot" : "");
+  const ciTip = { ok: "checks en verde", fail: "un check falló", run: "checks corriendo" };
+  const prs = (x.prs || x.server) ? `<div class="prs">${(x.prs || []).map(([n, st, ci]) =>
+    `<button class="pr ${st}" style="--p:var(--pr-${st})" title="PR #${n} ${PRS[st]}${ci ? " · " + ciTip[ci] : ""}">#${n}${ci ? `<span class="ci ${ci}">${ci === "ok" ? "✓" : ci === "fail" ? "✕" : "◌"}</span>` : ""}</button>`).join("")}${x.server ? `<button class="srv" title="Servidor local: http://${x.server}.localhost:1355">${x.server}</button>` : ""}</div>` : "";
+  const close = x.close ? `<button class="x confirm">¿cerrar?</button>` : `<button class="x" title="Cerrar">${ic("x")}</button>`;
+  const dotTip = x.ended ? `${STATE[x.s]} · la shell terminó` : STATE[x.s];
+  return `<div class="cardwrap">${num && num < 10 ? `<span class="numk">${num}</span>` : ""}${picon(x.p)}
+  <div class="card st-${x.s}${sel}${peeked}" id="card-${x.id}">
+    <div class="r"><span class="g st-${x.s}" title="${dotTip}"></span><span class="chip" title="${PROJECTS[x.p].name}">${mini(x.p)}${PROJECTS[x.p].name}</span><span class="grow"></span>
+      ${x.unread ? `<span class="unread" title="Sin leer (Ctrl+Shift+U)">${ic("bell")}</span>` : ""}
+      <span class="agent" title="${agName}">${ag}</span>${close}</div>
+    <div class="t">${esc(x.t)}</div>
+    <div class="r">${branch}<span class="grow"></span><span class="${peekCls}" id="peek-${x.id}">${esc(x.age)}</span></div>
+    ${x.estado ? `<div class="estado" title="📍 Estado">📍 ${esc(x.estado)}</div>` : ""}
+    ${x.need ? `<div class="need${x.no ? " no" : ""}">${esc(x.need)}</div>` : ""}
+    ${prs}
+  </div></div>`;
+}
+
+function sidebar(opts = {}) {
+  const groups = opts.attention
+    ? [["te necesita", S.filter((x) => x.s === "needs")], ["trabajando", S.filter((x) => x.s === "working")], ["listo", S.filter((x) => x.s === "done")]]
+    : [["hangar", S.filter((x) => x.p === "hangar")], ["runway", S.filter((x) => x.p === "runway")], ["webapp", S.filter((x) => x.p === "webapp")], ["chats", S.filter((x) => x.p === "chats")]];
+  const list = groups.map(([g, xs]) => `<div class="group">${ic("chevd")}${g} (${xs.length})</div>${xs.map((x) => card(x, opts)).join("")}`).join("");
+  const top = S.find((x) => x.id === "daemon");
+  return `<aside class="sidebar">
+    <div class="side-head"><h2>Sesiones <span class="n">${S.length}</span></h2><span class="grow"></span>
+      <button class="icon-btn${opts.bell ? " on" : ""}" title="Notificaciones (Ctrl+Shift+I)">${ic("bell")}<span class="cnt">3</span></button>
+      <button class="icon-btn" title="Seguir trabajando con la tapa cerrada">${ic("cup")}</button>
+      <button class="icon-btn" title="Entrar al modo panel (Ctrl+Shift+M)">${ic("panel")}</button>
+      <button class="icon-btn" title="Ocultar el panel de sesiones (Ctrl+B)">${ic("side")}</button>
+    </div>
+    <div class="side-actions">
+      <button class="btn secondary small" title="Abrir una sesión en un worktree (Ctrl+Shift+T)">${ic("plus")} sesión</button>
+      <button class="btn secondary small" title="Crear un worktree eligiendo solo el proyecto (Ctrl+Shift+N)">${ic("plus")} worktree</button>
+      <span class="grow"></span>
+      <button class="btn ${opts.options ? "secondary on" : "ghost"} small" id="opts" title="Agrupar, ordenar, filtrar y vistas">${ic("sliders")} Opciones</button>
+    </div>
+    ${opts.attention ? `<div class="mode-chip"><span>◉ solo lo que te espera</span><span class="grow"></span><kbd>Ctrl+Shift+Y</kbd></div>` : ""}
+    <button class="attention" title="Ir a la sesión que te necesita (Ctrl+Shift+A)">${glyph("needs")}<span class="t"><b>Te necesita:</b> ${esc(top.t)} · ${top.p}</span></button>
+    <div class="list">${list}</div>
+    <div class="side-foot">Ctrl+K buscar en todo · F1 abrir archivo · F12 ir a la definición · Ctrl+Shift+F buscar en los archivos</div>
+  </aside>`;
+}
+
+function activity(on) {
+  const items = [
+    ["inbox", "Bandeja: contestar una por una las sesiones que esperan (Ctrl+Space i)", "inbox"],
+    ["term", "Terminal de la sesión", "term"],
+    ["chat", "Conversación: leer esta sesión como charla, y volver a su terminal (Ctrl+Shift+H)", "chat"],
+    ["tree", "Ver el árbol de archivos (Ctrl+Shift+B)", "files"],
+    ["diff", "Cambios: lo que todavía no está commiteado (Ctrl+Shift+D)", "diff"],
+    ["commit", "Commits: el historial de esta rama (Ctrl+Shift+L)", "commits"],
+    ["pr", "Rama: todo lo que cambia, como en un pull request (Ctrl+Shift+K)", "branch"],
+    ["search", "Buscar en todos los archivos (Ctrl+Shift+F)", "search"],
+  ];
+  return `<nav class="activity" aria-label="Vistas de la sesión">${items.map(([i, t, k], n) =>
+    (n === 1 || n === 3 ? '<div class="sep"></div>' : "") + `<button class="${k === on ? "on" : ""}" title="${t}">${ic(i)}</button>`).join("")}
+    <div class="grow"></div></nav>`;
+}
+
+function shead() {
+  return `<div class="shead">${glyph("needs")}
+    <button class="name" title="Renombrar (Ctrl+Shift+R)">Daemon de sesiones</button>
+    <span class="brl">⎇ alex/session-daemon</span>
+    <span class="path">~/code/hangar-next</span><span class="grow"></span>
+    <button class="icon-btn" title="Abrir esta sesión en VS Code (Ctrl+Shift+E)">${ic("code")}</button>
+    <button class="icon-btn" title="Abrir la carpeta de esta sesión">${ic("folder")}</button>
+  </div>`;
+}
+
+function tabs(list) {
+  return `<div class="tabs" role="tablist">${list.map((t) => {
+    if (t.icon) return `<div class="tab icon${t.on ? " on" : ""}" title="${t.tip}">${ic(t.icon)}<span class="x" title="Cerrar">${ic("x")}</span></div>`;
+    const lead = t.agent ? `${glyph(t.agent)}` : t.lead ? ic(t.lead) : "";
+    const tail = t.dirty ? `<span class="dirty" title="Sin guardar"></span>` : `<span class="x" title="Cerrar">${ic("x")}</span>`;
+    return `<div class="tab${t.on ? " on" : ""}" title="${t.tip || t.label}">${lead}${esc(t.label)}${tail}</div>`;
+  }).join("")}<button class="plus" title="Otra terminal en este worktree">${ic("plus")}</button><div class="fill"></div></div>`;
+}
+const T_TERM = (on) => ({ label: "Daemon de sesiones", agent: "needs", on, tip: "Claude Code en ~/code/hangar-next" });
+const T_FILE = (on) => ({ label: "client.rs", lead: "filenew", dirty: true, on, tip: "~/code/hangar-next/crates/hangar-core/src/client.rs" });
+const T_COMMITS = (on) => ({ icon: "commit", tip: "Commits", on });
+const T_BRANCH = (on) => ({ icon: "pr", tip: "Rama", on });
+
+/* ---------- terminal ---------- */
+const cell = (t) => esc(t).replace(/[✻⏺⎿❯]/g, (g) => `<span class="c1">${g}</span>`);
+const seg = (t, c) => (c ? `<span class="${c}">${cell(t)}</span>` : cell(t));
+const len = (segs) => segs.reduce((n, [t]) => n + [...t].length, 0);
+const line = (...segs) => segs.map(([t, c]) => seg(t, c)).join("");
+function boxer(W) {
+  return {
+    top: (c) => seg("╭" + "─".repeat(W) + "╮", c),
+    bottom: (c) => seg("╰" + "─".repeat(W) + "╯", c),
+    row: (c, ...segs) => seg("│", c) + line([" "], ...segs) + " ".repeat(Math.max(0, W - 1 - len(segs))) + seg("│", c),
+  };
+}
+const pad = (segs, w) => line(...segs) + " ".repeat(Math.max(0, w - len(segs)));
+function mainTerminal() {
+  const b = boxer(66), s = boxer(50);
+  return [
+    s.top("m"), s.row("m", ["✻", "m"], [" Welcome to "], ["Claude Code", "bw"], ["!"]), s.row("m", ["  cwd: ~/code/hangar-next", "dim"]), s.bottom("m"), "",
+    line(["> ", "dim"], ["agregá reintentos a la conexión del cliente con hangard"]), "",
+    line(["⏺ ", "bw"], ["I'll check how the client opens the daemon socket first."]), "",
+    line(["⏺ ", "gr"], ["Read", "bw"], ["(crates/hangar-core/src/client.rs)"]), line(["  ⎿  Read 184 lines", "dim"]), "",
+    line(["⏺ ", "gr"], ["Update", "bw"], ["(crates/hangar-core/src/client.rs)"]),
+    line(["  ⎿  Updated crates/hangar-core/src/client.rs with 14 additions and 3 removals", "dim"]),
+    line(["       39", "dim"], ["    pub fn connect(path: &Path) -> anyhow::Result<Client> {"]),
+    `<span class="rem">${pad([["       40 -       let stream = LocalSocket::connect(path)?;"]], 72)}</span>`,
+    `<span class="add">${pad([["       40 +       let stream = connect_with_retry(path, RETRY_LIMIT)"]], 72)}</span>`,
+    `<span class="add">${pad([['       41 +           .context("hangard is not running")?;']], 72)}</span>`,
+    line(["       42", "dim"], ["        Ok(Client::new(stream))"]), "",
+    line(["⏺ ", "y"], ["Bash", "bw"], ["(cargo test -p hangar-core client::)"]), "",
+    b.top("y"), b.row("y", ["Bash command", "bw"]), b.row("y"), b.row("y", ["  cargo test -p hangar-core client::"]),
+    b.row("y", ["  Run the client tests after adding connection retries", "dim"]), b.row("y"), b.row("y", ["Do you want to proceed?"]),
+    b.row("y", ["❯ 1. Yes", "bb"]), b.row("y", ["  2. Yes, and don't ask again for "], ["cargo test", "bw"], [" commands"]),
+    b.row("y", ["  3. No, and tell Claude what to do differently "], ["(esc)", "dim"]), b.bottom("y"),
+  ].join("\n");
+}
+function liveTerminal() {
+  return [
+    line(["⏺ ", "gr"], ["Update", "bw"], ["(src/render/glyphs.rs)"]),
+    line(["  ⎿  Updated src/render/glyphs.rs with 41 additions", "dim"]), "",
+    line(["⏺ ", "bw"], ["The atlas now keys glyphs by (font, size, id),"]),
+    line(["  so zooming keeps the cache warm."]), "",
+    line(["⏺ ", "gr"], ["Bash", "bw"], ["(cargo build -p hangar-next -j 4)"]),
+    line(["  ⎿  ", "dim"], ["Compiling hangar-next v0.1.0", "dim"]),
+    line(["     ", "dim"], ["Finished `dev` profile in 38.2s", "dim"]), "",
+    line(["✻ ", "m"], ["Rendering a test frame… ", "m"], ["(12s · esc to interrupt)", "dim"]), "",
+    line(["╭────────────────────────────────────────────╮", "dim"]),
+    line(["│ ", "dim"], ["> "], ["probá también con 200% de zoom", "bw"], ["           │", "dim"]),
+    line(["╰────────────────────────────────────────────╯", "dim"]),
+    line(["  ? for shortcuts", "dim"]),
+  ].join("\n");
+}
+
+/* ---------- overlays ---------- */
+function optionsPopover() {
+  const st = (s, on) => `<button class="toggle${on ? " on" : ""}" style="--c:var(--${s})" title="Mostrar las sesiones en ${STATE[s]}">${glyph(s)}${STATE[s]}</button>`;
+  const box = (on) => `<span class="box${on ? " on" : ""}">${on ? ic("check") : ""}</span>`;
+  return `<div class="pop" style="left:280px;top:106px;width:600px;padding:14px 16px;display:grid;grid-template-columns:1fr 1fr;gap:0 22px">
+    <span class="anchor-arrow" style="left:92px;top:-6px"></span>
+    <div>
+      <button class="toggle big" style="--c:var(--needs)"><span>◉ solo lo que te espera</span><span class="grow"></span><kbd>Ctrl+Shift+Y</kbd></button>
+      <div class="sec">Estado</div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px">${st("working", true)}${st("needs", true)}${st("done", false)}${st("paused", false)}
+        <button class="toggle on" title="Mostrar además las sesiones con algo sin leer, en el estado que sea">🔔 sin leer</button>
+        <button class="toggle">Todos</button></div>
+      <div class="sec">Agrupar por</div>
+      <div class="seg"><button>Ninguno</button><button>Estado</button><button>PR</button><button class="on">Proyecto</button></div>
+      <div class="sec">Ordenar por</div>
+      <div class="dd"><span class="grow">atención</span>${ic("chevd")}</div>
+      <div class="pop menu" style="position:relative;margin-top:4px;box-shadow:var(--e1)">
+        ${["atención", "estado", "proyecto", "título", "orden de apertura"].map((o, i) =>
+          `<div class="mi${i === 0 ? " hl" : ""}"><span class="chk">${i === 0 ? ic("check") : ""}</span>${o}</div>`).join("")}
+      </div>
+      <div class="sec">Filtros</div>
+      <div class="check">${box(true)}Ocultar la rama principal</div>
+      <div class="check">${box(false)}Ocultar detached HEAD</div>
+    </div>
+    <div>
+      <div class="sec">Proyecto</div>
+      <div class="input">${ic("search")}Buscar proyecto</div>
+      <div class="menu" style="padding:4px 0 0">
+        <div class="mi"><span class="chk">${ic("check")}</span>Todos los proyectos</div>
+        ${["hangar", "runway", "webapp", "chats"].map((p) => `<div class="mi"><span class="chk"></span><span class="chip" style="background:none;border:0;padding:0">${mini(p)}</span>${p}</div>`).join("")}
+      </div>
+      <div class="sec">Vistas</div>
+      <div class="view-row"><span class="grow">Lo que espera de hangar</span><span class="meta">3 filtros</span><button class="del" title="Borrar esta vista">${ic("x")}</button></div>
+      <div class="view-row"><span class="grow">Runway en curso</span><span class="meta">2 filtros</span><button class="del" title="Borrar esta vista">${ic("x")}</button></div>
+      <div class="view-row"><span class="grow">Sin leer</span><span class="meta">1 filtro</span><button class="del" title="Borrar esta vista">${ic("x")}</button></div>
+      <div style="display:flex;flex-direction:column;gap:6px;margin-top:10px">
+        <button class="btn secondary small" title="Pide &quot;Nombre de la vista&quot;">${ic("plus")} Guardar la vista actual</button>
+        <button class="btn ghost small">Quitar la vista y limpiar los filtros <kbd style="margin-left:auto">Ctrl+Shift+X</kbd></button>
+      </div>
+      
+    </div>
+  </div>`;
+}
+
+function hoverCard() {
+  return `<div class="pop hover" style="left:424px;top:196px">
+    <span class="anchor-arrow" style="left:-6px;top:258px;transform:rotate(-45deg)"></span>
+    <div class="ht">Marca del cliente nuevo</div>
+    <div class="hp">${glyph("needs")}hangar · te necesita</div>
+    <div class="hb">⎇ brand-tokens</div>
+    <div class="hf">Última actividad: hace 1 min</div><div class="hf"><code>~/code/hangar-worktrees/hangar/brand-tokens</code></div>
+    <div class="estado big" style="margin-top:8px">📍 paleta y tokens listos, falta la fuente</div>
+    <div class="sec">Te está preguntando</div>
+    <div class="said">¿Qué fuente usamos para la interfaz?
+
+❯ 1. IBM Plex Sans (la del documento de marca)
+  2. Inter
+  3. La fuente del sistema
+  4. Type something.
+
+Enter to select · ↑/↓ to navigate · Esc to cancel</div>
+    <div class="sec">Lo último</div>
+    <div class="last"><p>Dejé la paleta en <code>tokens.toml</code> y el documento en <code>DESIGN.md</code>.</p>
+      <ul><li>Todos los estados pasan AA sobre el panel.</li><li>Falta elegir la fuente de la interfaz.</li></ul></div>
+    <div class="sec">Links</div>
+    <div class="links"><button class="link">${ic("pr")}#14</button><button class="link">${ic("ticket")}KEV-130</button><button class="link">${ic("art")}Marca de Hangar</button></div>
+    <div class="sec">Abrir</div>
+    <div class="links"><button class="link" title="https://linear.app/acme/issue/KEV-130">${ic("ticket")}KEV-130</button>
+      <button class="link" title="https://github.com/acme/shop/pull/14">${ic("pr")}PR #14</button>
+      <button class="link" title="https://github.com/acme/shop">${ic("repo")}acme/shop</button></div>
+    <div class="reply"><div class="input focus">Responder sin entrar…</div><button class="send" title="Enviar (Enter)">${ic("send")}</button></div>
+  </div>`;
+}
+
+function livePreview() {
+  return `<div class="pop hover" style="left:424px;top:132px;width:560px">
+    <span class="anchor-arrow" style="left:-6px;top:96px;transform:rotate(-45deg)"></span>
+    <div class="ht">Renderizado wgpu del texto, con atlas de glifos y caché por tamaño</div>
+    <div class="hp">${glyph("working")}hangar · trabajando</div>
+    <div class="hint">En vivo. Lo que escribas acá le llega a esta sesión; Esc o sacar el puntero cierra.</div>
+    <div class="miniterm">${liveTerminal()}<span class="scroll"></span></div>
+    <div class="reply"><div class="input">Responder sin entrar…</div><button class="send" title="Enviar (Enter)">${ic("send")}</button></div>
+  </div>`;
+}
+
+function cardMenu() {
+  const mi = (t, extra = "") => `<div class="mi ${extra}">${t}</div>`;
+  return `<div class="pop menu" style="left:330px;top:250px;width:270px">
+    <div class="mh">Abrir en</div>${mi("VS Code")}${mi("Gestor de archivos")}${mi("Terminal")}
+    <div class="hr"></div><div class="mh">Copiar</div>${mi("Ruta del worktree")}${mi("Nombre de la rama")}
+    <div class="hr"></div><div class="mh">Marcar como</div>
+    ${["working", "needs", "done", "paused"].map((s) => `<div class="mi${s === "done" ? " hl" : ""}">${glyph(s)}${STATE[s]}</div>`).join("")}
+    ${mi("🔔 leída")}
+    <div class="hr"></div><div class="mh">Worktree</div>${mi("Actualizar desde la rama principal")}${mi("Borrar el worktree…", "danger")}
+    <div class="hr"></div>${mi("Quitar runway de Hangar")}
+  </div>`;
+}
+
+function bellPopover() {
+  return `<div class="pop notif" style="left:270px;top:72px"><span class="anchor-arrow" style="left:24px;top:-6px"></span>
+    <div class="nh"><b>Notificaciones</b><button class="btn ghost small">Marcar leídas</button><button class="btn ghost small">Vaciar</button></div>
+    <div class="nrow">${glyph("needs")}<div class="tx"><div>Daemon de sesiones te necesita</div><div class="sub">hangar · hace 4 min</div></div></div>
+    <div class="nrow">${glyph("needs")}<div class="tx"><div>Marca del cliente nuevo te necesita</div><div class="sub">hangar · hace 1 min</div></div></div>
+    <div class="nrow">${glyph("done")}<div class="tx"><div>Paridad con el cliente GTK terminó</div><div class="sub">hangar · hace 38 min</div></div></div>
+    <div class="nrow read">${glyph("done")}<div class="tx"><div>Revisión del PR 87 terminó</div><div class="sub">runway · hace 1 h</div></div></div>
+    <div style="height:6px"></div>
+  </div>`;
+}
+
+/* ---------- screens ---------- */
+function terminalMain() {
+  return `<section class="main">${shead()}${tabs([T_TERM(true), T_FILE(false), T_COMMITS(false), T_BRANCH(false)])}
+    <div class="content"><div class="term">${mainTerminal()}</div></div></section>`;
+}
+
+const RUST = [
+  ['<span class="kw">use</span> std::time::Duration;'],
+  [''],
+  ['<span class="cm">/// How many times the client retries before it reports hangard as down.</span>'],
+  ['<span class="kw">pub const</span> RETRY_LIMIT: <span class="ty">u32</span> = <span class="nu">5</span>;'],
+  [''],
+  ['<span class="kw">pub struct</span> <span class="ty">Client</span> {'],
+  ['    stream: <span class="ty">LocalSocket</span>,'],
+  ['    next_id: <span class="ty">u64</span>,'],
+  ['}'],
+  [''],
+  ['<span class="kw">impl</span> <span class="ty">Client</span> {'],
+  ['    <span class="kw">pub fn</span> <span class="fn">connect</span>(path: &amp;<span class="ty">Path</span>) -&gt; anyhow::<span class="ty">Result</span>&lt;<span class="ty">Client</span>&gt; {'],
+  ['        <span class="kw">let</span> stream = <span class="lnk">connect_with_retry</span>(path, <span class="match now">RETRY_LIMIT</span>)'],
+  ['            .<span class="fn">context</span>(<span class="st">"hangard is not running"</span>)?;', true],
+  ['        <span class="ty">Ok</span>(<span class="ty">Client</span>::<span class="fn">new</span>(stream))'],
+  ['    }'],
+  [''],
+  ['    <span class="kw">fn</span> <span class="fn">new</span>(stream: <span class="ty">LocalSocket</span>) -&gt; <span class="ty">Self</span> <span class="brk">{</span>'],
+  ['        <span class="ty">Self</span> { stream, next_id: <span class="nu">1</span> }'],
+  ['    <span class="brk">}</span>'],
+  ['}'],
+  [''],
+  ['<span class="kw">fn</span> <span class="fn">connect_with_retry</span>(path: &amp;<span class="ty">Path</span>, limit: <span class="ty">u32</span>) -&gt; io::<span class="ty">Result</span>&lt;<span class="ty">LocalSocket</span>&gt; {'],
+  ['    <span class="kw">let mut</span> wait = <span class="ty">Duration</span>::<span class="fn">from_millis</span>(<span class="nu">50</span>);'],
+  ['    <span class="kw">for</span> attempt <span class="kw">in</span> <span class="nu">1</span>..=limit {'],
+  ['        <span class="kw">match</span> <span class="ty">LocalSocket</span>::<span class="fn">connect</span>(path) {'],
+  ['            <span class="ty">Ok</span>(stream) =&gt; <span class="kw">return</span> <span class="ty">Ok</span>(stream),'],
+  ['            <span class="ty">Err</span>(_) <span class="kw">if</span> attempt &lt; limit =&gt; std::thread::<span class="fn">sleep</span>(wait),'],
+  ['            <span class="ty">Err</span>(err) =&gt; <span class="kw">return</span> <span class="ty">Err</span>(err),'],
+  ['        }'],
+  ['        wait *= <span class="nu">2</span>;'],
+  ['    }'],
+  ['    <span class="mac">unreachable!</span>(<span class="st">"the loop returns on its last attempt"</span>)'],
+  ['}'],
+];
+
+function filesScreen() {
+  const tr = (d, kind, name, opts = {}) => {
+    const indent = `<span style="width:${8 + d * 14}px;flex:none"></span>`;
+    const lead = kind === "dir" ? `<svg class="i chev" viewBox="0 0 16 16">${opts.open ? P.chevd : P.chevr}</svg><svg class="i fo" viewBox="0 0 16 16">${P.tree}</svg>`
+      : `<span style="width:12px"></span><span class="fi" style="background:${kind}">${opts.ext || ""}</span>`;
+    const cls = ["trow", opts.sel && "sel", opts.ctx && "ctx", opts.g === "M" && "mod", opts.g === "A" && "add", opts.g === "Q" && "untr"].filter(Boolean).join(" ");
+    const name2 = opts.edit ? `<span class="inline-input"><span class="selt">reconnect</span>.rs</span>` : `<span class="nm">${name}</span>`;
+    return `<div class="${cls}">${indent}${lead}${name2}<span class="grow"></span>${opts.g ? `<span class="gm ${opts.g}">${opts.g === "Q" ? "?" : opts.g}</span>` : ""}</div>`;
+  };
+  const RS = "#E0815A", MD = "#7C9CFF", TM = "#9AA6B8";
+  const tree = [
+    tr(0, "dir", ".claude", {}), tr(0, "dir", "crates", { open: true, g: "M" }), tr(1, "dir", "hangar-core", { open: true, g: "M" }),
+    tr(2, "dir", "src", { open: true, g: "M" }), tr(3, RS, "chats.rs", { ext: "rs" }), tr(3, RS, "client.rs", { ext: "rs", sel: true, g: "M" }),
+    tr(3, RS, "config.rs", { ext: "rs" }), tr(3, RS, "palette.rs", { ext: "rs" }), tr(3, RS, "retry.rs", { ext: "rs", g: "A", ctx: true }),
+    tr(3, RS, "reconnect.rs", { ext: "rs", edit: true }), tr(3, RS, "status.rs", { ext: "rs" }), tr(3, RS, "view.rs", { ext: "rs" }),
+    tr(2, TM, "Cargo.toml", { ext: "tm" }), tr(1, "dir", "hangar-next", { g: "Q" }), tr(0, "dir", "docs", { g: "M" }),
+    tr(1, MD, "daemon.md", { ext: "md", g: "M" }), tr(1, MD, "client-parity.md", { ext: "md" }), tr(0, "dir", "src", {}),
+    tr(0, TM, "Cargo.toml", { ext: "tm" }), tr(0, MD, "README.md", { ext: "md" }), tr(0, MD, "notes.md", { ext: "md", g: "Q" }),
+  ].join("");
+  const ctx = `<div class="pop menu" style="left:150px;top:228px;width:250px;z-index:12">
+    ${["Archivo nuevo", "Carpeta nueva", "Ver cambios", null, "Copiar ruta", "Copiar ruta relativa", "Copiar nombre", "Duplicar", null,
+      "Abrir terminal acá", "Buscar en esta carpeta", "Abrir la carpeta contenedora", "Abrir con otra aplicación", null, "Renombrar", "Borrar"]
+      .map((t) => t === null ? '<div class="hr"></div>' : `<div class="mi${t === "Ver cambios" ? " hl" : ""}${t === "Borrar" ? " danger" : ""}">${t}</div>`).join("")}</div>`;
+  const code = RUST.map(([l, cur], i) => `<div class="ln${cur ? " cur" : ""}"><span class="no">${i + 30}</span><span>${l}</span></div>`).join("");
+  return `<section class="main">${shead()}${tabs([T_TERM(false), T_FILE(true), { label: "retry.rs", lead: "filenew", tip: "~/code/hangar-next/crates/hangar-core/src/retry.rs" }, T_COMMITS(false)])}
+  <div class="content"><div class="split" style="grid-template-columns:268px 1fr">
+    <div class="explorer"><div class="ex-head"><span>hangar-next</span><span class="grow"></span>
+      <button class="icon-btn" title="Archivo nuevo">${ic("filenew")}</button><button class="icon-btn" title="Carpeta nueva">${ic("foldernew")}</button>
+      <button class="icon-btn" title="Plegar todo">${ic("collapse")}</button><button class="icon-btn" title="Volver a leer la carpeta y git">${ic("refresh")}</button></div>
+      <div class="tree">${tree}</div>${ctx}</div>
+    <div class="editor">
+      <div class="findbar">
+        <div class="input focus">${ic("search")}RETRY_LIMIT</div>
+        <div class="row"><span class="cnt">1 de 3</span><button class="icon-btn" title="Distinguir mayúsculas">Aa</button><button class="icon-btn" title="Cerrar (Esc)">${ic("x")}</button></div>
+        <div class="input">Reemplazar por</div>
+        <div class="row"><button class="btn secondary small">Reemplazar</button><button class="btn secondary small">Todo</button></div>
+      </div>
+      <div class="code">${code}<span class="margin" title="Margen a 100 columnas"></span></div>
+      <div class="estatus"><span>línea 43, columna 18 · 11 caracteres seleccionados</span><span class="grow"></span><span>Rust</span></div>
+      <div class="pop tip" style="left:200px;top:268px">
+        <pre>fn connect_with_retry(path: &amp;Path, limit: u32)
+    -&gt; io::Result&lt;LocalSocket&gt;</pre>
+        <p>Tries the socket up to <code>limit</code> times, doubling the wait between tries.</p>
+        <div class="hintl">Ctrl+click para ir · F12 desde el cursor</div>
+      </div>
+    </div>
+  </div></div></section>`;
+}
+
+function patchBlock(file, stat, hunks) {
+  return `<div class="fh">${esc(file)}<span class="grow"></span><span class="plus-n">${stat[0]}</span><span class="minus-n">${stat[1]}</span><span class="open">Doble clic abre el archivo</span></div>` +
+    hunks.map(([h, lines]) => `<div class="hh">${esc(h)}</div>` + lines.map(([k, a, b, t]) =>
+      `<div class="pl ${k === "+" ? "ad" : k === "-" ? "rm" : ""}"><span class="a">${a ?? ""}</span><span class="b">${b ?? ""}</span><span class="sg">${k === " " ? "" : k}</span><span class="tx">${t}</span></div>`).join("")).join("");
+}
+const CLIENT_PATCH = patchBlock("crates/hangar-core/src/client.rs", ["+14", "-3"], [
+  ["@@ -1,6 +1,9 @@", [[" ", 1, 1, "use std::path::Path;"], ["+", null, 2, "use std::time::Duration;"], [" ", 2, 3, ""],
+    ["+", null, 4, "/// How many times the client retries before it reports hangard as down."], ["+", null, 5, "pub const RETRY_LIMIT: u32 = 5;"], [" ", 3, 6, ""]]],
+  ["@@ -37,8 +40,10 @@ impl Client {", [[" ", 37, 40, "impl Client {"], [" ", 38, 41, "    pub fn connect(path: &amp;Path) -&gt; anyhow::Result&lt;Client&gt; {"],
+    ["-", 39, null, "        let stream = <b>LocalSocket::connect(path)</b>?;"],
+    ["+", null, 42, "        let stream = <b>connect_with_retry(path, RETRY_LIMIT)</b>"],
+    ["+", null, 43, '            .context("hangard is not running")?;'],
+    [" ", 40, 44, "        Ok(Client::new(stream))"], [" ", 41, 45, "    }"]]],
+]);
+const RETRY_PATCH = patchBlock("crates/hangar-core/src/retry.rs", ["+62", "-0"], [
+  ["@@ -0,0 +1,8 @@", [["+", null, 1, "//! Backoff used by every client that talks to hangard."], ["+", null, 2, ""],
+    ["+", null, 3, "pub fn backoff(attempt: u32) -&gt; Duration {"], ["+", null, 4, "    Duration::from_millis(50 &lt;&lt; attempt.min(6))"], ["+", null, 5, "}"]]],
+]);
+
+function diffHead(title, meta, extra = "") {
+  return `<div class="dv-head"><h3>${title}</h3><span class="meta">${meta}</span><span class="grow"></span>${extra}
+    <div class="seg" style="width:220px"><button class="on" title="Mostrar solo las líneas que cambiaron">Solo el diff</button><button title="Mostrar el archivo entero con los cambios marcados">Archivo completo</button></div>
+    <button class="icon-btn" title="Volver a leer">${ic("refresh")}</button></div>`;
+}
+const frow = (k, nm, dir, plus, minus, sel) =>
+  `<div class="frow${sel ? " sel" : ""}"><span class="k gm ${k === "?" ? "Q" : k}">${k}</span><span class="nm">${nm}</span><span class="dir">${dir}</span><span class="grow"></span><span class="st"><span class="plus-n">+${plus}</span> <span class="minus-n">-${minus}</span></span></div>`;
+
+function diffScreen() {
+  return `<section class="main">${shead()}${tabs([T_TERM(false), { label: "Cambios", lead: "diff", on: true, tip: "Cambios: lo que todavía no está commiteado" }, T_COMMITS(false)])}
+  <div class="content"><div class="split" style="grid-template-rows:38px 1fr;grid-template-columns:300px 1fr">
+    <div style="grid-column:1 / 3">${diffHead("Cambios", "3 archivos sin commitear · <span class=\"plus-n\">+82</span> <span class=\"minus-n\">-4</span>")}</div>
+    <div class="flist">${frow("M", "client.rs", "crates/hangar-core/src", 14, 3, true)}${frow("A", "retry.rs", "crates/hangar-core/src", 62, 0)}${frow("M", "daemon.md", "docs", 6, 1)}${frow("?", "notes.md", "", 12, 0)}
+      </div>
+    <div class="patch">${CLIENT_PATCH}${RETRY_PATCH}</div>
+  </div></div></section>`;
+}
+
+function commitsScreen() {
+  const cs = [
+    ["feat: retry the daemon connection with backoff", "a41c9e2", "Alex Morgan", "hace 12 min", true],
+    ["docs: list every GTK feature for client parity", "77d0b13", "Alex Morgan", "hace 2 h"],
+    ["refactor: move status parsing into hangar-core", "c3f81aa", "Alex Morgan", "hace 3 h"],
+    ["feat: add hangard socket protocol v1", "e902d4c", "Alex Morgan", "ayer"],
+    ["test: pin the attention order for sleeping sessions", "19bb7f0", "Alex Morgan", "ayer"],
+    ["fix: keep the hover card open while typing a reply", "5d2a660", "Alex Morgan", "hace 2 días"],
+    ["chore: bump vte4 to 0.8", "0aa413e", "Alex Morgan", "hace 3 días"],
+    ["feat: saved views in the options popover", "b7e5c21", "Alex Morgan", "hace 4 días"],
+    ["fix: never reorder the list under the pointer", "f1c09d8", "Alex Morgan", "hace 5 días"],
+    ["docs: explain the lid switch on Windows", "8c4de90", "Alex Morgan", "hace 6 días"],
+  ];
+  return `<section class="main">${shead()}${tabs([T_TERM(false), T_FILE(false), T_COMMITS(true), T_BRANCH(false)])}
+  <div class="content"><div class="split" style="grid-template-columns:330px 250px 1fr">
+    <div class="flist">
+      <div style="padding:8px 10px;display:flex;gap:6px;border-bottom:1px solid var(--border-subtle)"><div class="input" style="flex:1">${ic("search")}Filtrar por mensaje o autor</div><button class="icon-btn" title="Volver a leer el historial">${ic("refresh")}</button></div>
+      <div style="padding:6px 14px;color:var(--text-3);font-size:11px">los últimos 50 commits</div>
+      ${cs.map(([s, h, w, a, sel]) => `<div class="crow${sel ? " sel" : ""}"><span class="subj">${s}</span><span class="hash">${h}</span><span class="who">${w} · ${a}</span></div>`).join("")}
+    </div>
+    <div class="flist" style="background:var(--bg-base)">
+      <div class="cmeta"><div class="subj">feat: retry the daemon connection with backoff</div><div class="who">Alex Morgan · hace 12 min · <code>a41c9e2</code></div>
+        <div class="cbody">The client now waits up to five tries before it reports hangard as down.</div></div>
+      ${frow("M", "client.rs", "crates/…/src", 14, 3, true)}${frow("A", "retry.rs", "crates/…/src", 62, 0)}${frow("M", "daemon.md", "docs", 6, 1)}
+    </div>
+    <div style="display:grid;grid-template-rows:38px 1fr;min-height:0">${diffHead("client.rs", "en a41c9e2")}<div class="patch">${CLIENT_PATCH}</div></div>
+  </div></div></section>`;
+}
+
+function branchScreen() {
+  return `<section class="main">${shead()}${tabs([T_TERM(false), T_FILE(false), T_COMMITS(false), T_BRANCH(true)])}
+  <div class="content"><div class="split" style="grid-template-rows:38px 1fr;grid-template-columns:300px 1fr">
+    <div style="grid-column:1 / 3">${diffHead("Rama <code style=\"font-weight:400\">alex/session-daemon</code>", "contra origin/HEAD · 9 commits · 14 archivos · <span class=\"plus-n\">+820</span> <span class=\"minus-n\">-112</span>",
+      `<button class="pr draft" style="--p:var(--pr-draft)" title="PR #14 borrador">#14</button>`)}</div>
+    <div class="flist">
+      <div class="group" style="padding:0 10px">crates/hangar-core/src</div>
+      ${frow("M", "client.rs", "", 14, 3, true)}${frow("A", "retry.rs", "", 62, 0)}${frow("A", "protocol.rs", "", 240, 0)}${frow("M", "status.rs", "", 18, 22)}${frow("M", "view.rs", "", 31, 40)}
+      <div class="group" style="padding:0 10px">crates/hangard/src</div>
+      ${frow("A", "main.rs", "", 188, 0)}${frow("A", "sessions.rs", "", 141, 0)}${frow("A", "pty.rs", "", 96, 0)}
+      <div class="group" style="padding:0 10px">docs</div>
+      ${frow("A", "daemon.md", "", 120, 0)}${frow("M", "architecture.md", "", 22, 9)}${frow("M", "decisions.md", "", 14, 0)}
+      <div class="group" style="padding:0 10px">src</div>
+      ${frow("M", "app.rs", "", 12, 38)}${frow("D", "awake.rs", "", 0, 41)}${frow("M", "main.rs", "", 9, 0)}
+    </div>
+    <div class="patch">${CLIENT_PATCH}${RETRY_PATCH}</div>
+  </div></div></section>`;
+}
+
+function paletteOverlay() {
+  const row = (kind, gl, main, sub, opts = {}) => `<div class="prow${opts.hl ? " hl" : ""}"><span class="kind"><span class="gl">${gl}</span>${kind}</span>
+    <span class="main">${opts.glyph ? glyph(opts.glyph) : ""}<span>${main}</span>${sub ? `<span class="sub">${sub}</span>` : ""}</span>${opts.kbd ? `<kbd>${opts.kbd}</kbd>` : ""}${opts.tab ? '<kbd class="tabk">Tab acciones</kbd>' : ""}</div>`;
+  const acts = ["Abrir", "Abrir en un panel nuevo", "Pausar", "Marcar como sin leer", "Renombrar", "Abrir el PR #87", "Copiar la rama", "Cerrar"];
+  return `<div class="scrim"></div><div class="pop palette wide">
+    <div class="pin">${ic("search")}<span style="color:var(--text-1)">run</span><span class="caret"></span></div>
+    <div class="pal-body">
+    <div class="res">
+      <div class="ph">Recientes</div>
+      ${row("sesión", "▣", "<span class=\"m\">RUN</span>-51 Filtro por fechas en el listado de vuelos", "runway · tiene <span class=\"lk\">PR #87</span>", { hl: true, glyph: "working", tab: true })}
+      ${row("sesión", "▣", "Revisión del PR 87", "<span class=\"m\">run</span>way · listo", { glyph: "done" })}
+      ${row("sesión", "▣", "Migración de pagos", "<span class=\"m\">run</span>way · dormida", { glyph: "paused" })}
+      <div class="ph">Vistas y worktrees</div>
+      ${row("vista", "☰", "<span class=\"m\">Run</span>way en curso", "2 filtros")}
+      ${row("worktree", "⎇", "<span class=\"m\">run</span>way / run-62", "sin sesión abierta")}
+      <div class="ph">Acciones</div>
+      ${row("acción", "⌁", "Bandeja", "", { kbd: "Ctrl+Space i" })}
+      ${row("acción", "⌁", "Abrir el servidor local", "app.<span class=\"m\">run</span>way", { kbd: "Ctrl+Space g s" })}
+    </div>
+    <div class="pal-prev">
+      <div class="pv-t">${glyph("working")}RUN-51 Filtro por fechas en el listado de vuelos</div>
+      <div class="pv-m">runway · ⎇ run-51 · trabada hace 6 min</div>
+      <div class="pv-row"><button class="pr open" style="--p:var(--pr-open)">#87<span class="ci fail">✕</span></button><span class="pv-s">1 check falló: e2e-api</span></div>
+      <div class="pv-row"><button class="srv">app.runway</button><span class="pv-s">responde</span></div>
+      <div class="pv-term">${[
+        line(["⏺ ", "y"], ["Bash", "bw"], ["(pnpm e2e:api --filter flights)"]),
+        line(["  ⎿  ", "dim"], ["FAIL  flights.dates.spec.ts", "y"]),
+        line(["     ", "dim"], ["expected 12 rows, got 0", "dim"]), "",
+        line(["⏺ ", "bw"], ["The date filter sends local time;"]),
+        line(["  the API expects UTC. Fixing it."]), "",
+        line(["✻ ", "m"], ["Thinking… ", "m"], ["(6m 12s)", "dim"]),
+      ].join("\n")}</div>
+      <div class="pv-act"><div class="ph" style="padding-left:2px">Tab · acciones</div>
+        ${acts.map((a, i) => `<div class="mi${i === 0 ? " hl" : ""}">${a}${i === 0 ? "<kbd>Enter</kbd>" : ""}</div>`).join("")}</div>
+    </div>
+    </div>
+    <div class="pfoot"><span>↑↓ o Ctrl+J Ctrl+K mover</span><span>Tab acciones</span><span>Enter abre</span><span>Esc cierra</span><span style="margin-left:auto">Un PR, ticket o artifact pegado (#4021, FS-519) muestra qué sesión lo tiene</span></div>
+  </div>`;
+}
+
+function chatScreen() {
+  return `<section class="main">${shead()}${tabs([T_TERM(false), { label: "Conversación", lead: "chat", on: true, tip: "Conversación de la sesión" }, T_FILE(false)])}
+  <div class="content"><div class="chat">
+    <div class="msgs">
+      <div class="msg you"><div class="who">vos<span class="grow"></span><button class="copy" title="Copiar este mensaje">${ic("copy")}Copiar</button></div>
+        <div class="bubble md"><p>agregá reintentos a la conexión del cliente con hangard</p></div></div>
+      <div class="msg"><div class="who">el agente<span class="grow"></span><button class="copy done">${ic("check")}Copiado</button></div>
+        <div class="tools">${ic("chevr")}<span>pensó · leyó 2 archivos · editó 1 · corrió 1 comando</span><span class="grow"></span><span class="bad">1 falló</span></div>
+        <div class="toolopen"><div class="th fail">${ic("term")}Bash · cargo test -p hangar-core client::</div>
+<pre>{ "command": "cargo test -p hangar-core client::" }
+error[E0425]: cannot find value \`RETRY_LIMIT\` in this scope</pre></div>
+        <div class="md">
+          <h4>Reintentos en el cliente</h4>
+          <p>El cliente ahora reintenta la conexión con espera creciente. Lo cambié en <span class="fl">crates/hangar-core/src/client.rs:42</span> y la espera vive en <span class="fl">retry.rs</span>.</p>
+          <ul><li>Espera inicial de 50 ms, se duplica en cada intento.</li><li>Después del último intento devuelve "hangard is not running".</li></ul>
+          <table><tr><th>Intento</th><th>Espera</th></tr><tr><td>1</td><td>50 ms</td></tr><tr><td>2</td><td>100 ms</td></tr><tr><td>5</td><td>800 ms</td></tr></table>
+          <pre><span class="kw">pub const</span> RETRY_LIMIT: <span class="ty">u32</span> = <span class="nu">5</span>;</pre>
+          <p>⏭️ Te necesito para: elegir cuántos reintentos hace el cliente.</p>
+          <div class="thumbs"><div>backoff.png</div><div>socket.png</div></div>
+        </div></div>
+      <div class="msg"><div class="who">el agente</div><div class="tools">${ic("chevr")}<span>pensó · corriendo 1 comando</span><span class="grow"></span><span class="note">sin respuesta todavía</span></div></div>
+    </div>
+    <div class="composer"><div class="box">
+      <div class="ta">dale con 5 y que el último error diga cuántas veces probó<span class="caret"></span></div>
+      <div class="bar"><button class="icon-btn" title="Comandos y skills">${ic("slash")}</button><button class="icon-btn" title="Mandarle un archivo o una imagen">${ic("clip")}</button>
+        <button class="icon-btn" title="Dictar (clic para empezar, clic para parar)">${ic("mic")}</button><span class="grow"></span>
+        <button class="btn primary small" title="Enviar (Enter)">${ic("send")}Enviar <kbd>Enter</kbd></button></div></div>
+      <div class="keys">
+        <span class="key" title="Interrumpir al agente"><kbd>Esc</kbd>Interrumpir al agente</span>
+        <span class="key" title="Enter solo, para una pregunta que lo espera"><kbd>Enter</kbd>Enter solo</span>
+        <span class="key" title="Cambiar de modo"><kbd>⇧Tab</kbd>Cambiar de modo</span>
+        <span class="key" title="Mover la selección"><kbd>↑↓</kbd>Mover la selección</span>
+        <span class="key" title="Cortar lo que está corriendo"><kbd>Ctrl+C</kbd>Cortar lo que está corriendo</span>
+      </div></div>
+  </div></div></section>`;
+}
+
+/* ---------- improvements (docs/client-improvements.md) ---------- */
+const keyHint = (k, t) => `<span class="kh"><kbd>${k}</kbd>${t}</span>`;
+
+function inboxScreen() {
+  const q = (n, s, t, sub, active) => `<div class="iq${active ? " on" : ""}">${glyph(s)}<div class="tx"><div>${t}</div><div class="sub">${sub}</div></div><span class="n">${n}</span></div>`;
+  return `<section class="main notabs">
+  <div class="shead">${ic("inbox")}<b style="font-weight:600">Bandeja</b><span class="brl" style="font-family:var(--ui)">2 de 3 sesiones esperan</span><span class="grow"></span>
+    <span class="kh-row">${keyHint("j k", "siguiente")}${keyHint("1-9", "opción")}${keyHint("e", "vista")}${keyHint("s", "posponer")}${keyHint("o", "abrir")}${keyHint("Esc", "salir")}</span></div>
+  <div class="content"><div class="inbox">
+    <div class="iqueue">
+      <div class="ph">En espera, la más antigua primero</div>
+      ${q(1, "done", "Daemon de sesiones", "contestada hace 20 s", false)}
+      ${q(2, "needs", "Marca del cliente nuevo", "hangar · pregunta hace 1 min", true)}
+      ${q(3, "needs", "RUN-51 Filtro por fechas", "runway · pide permiso hace 6 min", false)}
+      <div class="ph" style="margin-top:14px">Pospuestas</div>
+      <div class="iq snz">${ic("clock")}<div class="tx"><div>Migración de pagos</div><div class="sub">vuelve en 24 min o si cambia</div></div></div>
+    </div>
+    <div class="ibody">
+      <div class="ihead">${picon("hangar")}<div><div class="ht">Marca del cliente nuevo</div>
+        <div class="hp">${glyph("needs")}hangar · te necesita · ⎇ brand-tokens</div></div><span class="grow"></span>
+        <button class="link">${ic("ticket")}KEV-130</button><button class="link">${ic("pr")}PR #14</button></div>
+      <div class="estado big">📍 paleta y tokens listos, falta la fuente</div>
+      <div class="sec">Te está preguntando</div>
+      <div class="iask">¿Qué fuente usamos para la interfaz?</div>
+      <div class="iopts">
+        <button class="iopt on"><kbd>1</kbd>IBM Plex Sans (la del documento de marca)</button>
+        <button class="iopt"><kbd>2</kbd>Inter</button>
+        <button class="iopt"><kbd>3</kbd>La fuente del sistema</button>
+        <button class="iopt"><kbd>4</kbd>Escribir otra respuesta</button>
+      </div>
+      <div class="reply" style="margin-top:16px"><div class="input focus" style="height:36px">Responder sin entrar…</div><button class="send" style="height:36px;width:40px" title="Enviar (Enter)">${ic("send")}</button></div>
+      <div class="iactions"><button class="btn ghost small">${ic("check")}Marcar como vista <kbd>e</kbd></button><button class="btn ghost small">${ic("clock")}Posponer 30 min <kbd>s</kbd></button>
+        <button class="btn ghost small">${ic("term")}Abrir la sesión <kbd>o</kbd></button><span class="grow"></span><span class="sub">Al contestar pasa a la siguiente</span></div>
+    </div>
+  </div></div></section>`;
+}
+
+function awayOverlay() {
+  const r = (s, t, when, est, extra = "") => `<div class="arow${extra}">${glyph(s)}<div class="tx"><div class="at"><span>${t}</span><span class="when">${when}</span></div>${est ? `<div class="est">📍 ${est}</div>` : ""}</div></div>`;
+  return `<div class="scrim"></div><div class="pop away">
+    <div class="aw-h"><div><div class="ht">Mientras no estabas</div><div class="sub">42 min, desde las 15:10</div></div><span class="grow"></span>
+      <button class="btn secondary small">Marcar todo como visto <kbd>a</kbd></button></div>
+    <div class="aw-b">
+      <div class="sec">Te preguntaron (2)</div>
+      ${r("needs", "Daemon de sesiones", "hace 4 min", "reintentos con backoff hechos, tests verdes", " hl")}
+      ${r("needs", "Marca del cliente nuevo", "hace 1 min", "paleta y tokens listos, falta la fuente")}
+      <div class="sec">Terminaron (2)</div>
+      ${r("done", "Paridad con el cliente GTK", "hace 38 min", "mock con 13 pantallas, PNG revisados")}
+      ${r("done", "Revisión del PR 87", "hace 31 min", "2 comentarios respondidos, falta 1 check")}
+      <div class="sec">Pull requests (2)</div>
+      <div class="arow"><button class="pr merged" style="--p:var(--pr-merged)">#86</button><div class="tx"><div class="at"><span>integrado en runway</span><span class="when">hace 25 min</span></div></div></div>
+      <div class="arow"><button class="pr open" style="--p:var(--pr-open)">#87<span class="ci fail">✕</span></button><div class="tx"><div class="at"><span>un check falló: e2e-api</span><span class="when">hace 9 min</span></div></div></div>
+      <div class="sec">Siguen trabajando (3)</div>
+      <div class="arow"><div class="tx" style="color:var(--text-2)">Renderizado wgpu del texto, RUN-51 Filtro por fechas, Lint del paquete api</div></div>
+    </div>
+    <div class="pfoot"><span>j k mover</span><span>Enter abre la sesión</span><span>a marca todo</span><span>Esc cierra</span><span style="margin-left:auto">Se abre sola al volver después de 15 min</span></div>
+  </div>`;
+}
+
+function leaderGuide() {
+  const g = (title, items) => `<div class="wk-g"><div class="wk-t">${title}</div>${items.map(([k, t, more]) =>
+    `<div class="wk-i"><kbd>${k}</kbd><span>${t}</span>${more ? '<span class="more">+</span>' : ""}</div>`).join("")}</div>`;
+  return `<div class="whichkey">
+    <div class="wk-h"><kbd>Ctrl+Space</kbd><span class="sub">tecla líder · la lista de sesiones tiene el teclado: j k mover, Enter abrir, / filtrar, . menú</span></div>
+    <div class="wk-cols">
+      ${g("Sesiones", [["i", "Bandeja"], ["m", "Mientras no estabas"], ["s", "Lista de sesiones"], ["n", "Nueva sesión"], ["r", "Renombrar"], ["p", "Pausar o retomar"], ["u", "Sin leer"]])}
+      ${g("Vistas", [["t", "Terminal"], ["h", "Conversación"], ["e", "Árbol de archivos"], ["d", "Cambios"], ["l", "Commits"], ["k", "Rama"], ["c", "Contexto"]])}
+      ${g("Buscar y abrir", [["f", "Abrir archivo"], ["/", "Buscar en los archivos"], ["g", "Ir a", true], ["Ctrl+Space", "Buscar en todo"]])}
+      ${g("Paneles y modo", [["w", "Paneles", true], ["z", "No molestar"], ["Alt+1-9", "Sesión por número"], ["Ctrl+Tab", "Sesión anterior"]])}
+    </div></div>`;
+}
+
+function paneTerm(lines) { return `<div class="term" style="font-size:12px;line-height:16px;padding:8px 10px">${lines.join("\n")}</div>`; }
+function splitScreen() {
+  const bx = boxer(38);
+  const pane = (s, t, b, body, cls = "") => `<div class="spane ${cls}"><div class="sp-h">${glyph(s)}<b>${t}</b><span class="brl">⎇ ${b}</span><span class="grow"></span>${cls.includes("focus") ? '<span class="sub">enfocado</span>' : ""}</div>${body}</div>`;
+  return `<section class="main notabs">
+  <div class="shead">${ic("split")}<b style="font-weight:600">Paneles</b><span class="brl" style="font-family:var(--ui)">4 sesiones</span><span class="grow"></span>
+    <span class="kh-row">${keyHint("w v", "al lado")}${keyHint("w s", "abajo")}${keyHint("w h j k l", "mover")}${keyHint("w z", "ampliar")}${keyHint("w q", "cerrar panel")}</span></div>
+  <div class="content"><div class="sgrid">
+    ${pane("needs", "Daemon de sesiones", "session-daemon", paneTerm([
+      line(["⏺ ", "y"], ["Bash", "bw"], ["(cargo test -p hangar-core client::)"]), "",
+      bx.top("y"), bx.row("y", ["Do you want to proceed?"]), bx.row("y", ["❯ 1. Yes", "bb"]), bx.row("y", ["  2. Yes, and don't ask again"]), bx.row("y", ["  3. No "], ["(esc)", "dim"]), bx.bottom("y")]), "asks")}
+    ${pane("working", "Renderizado wgpu del texto", "gpu-client", paneTerm([
+      line(["⏺ ", "gr"], ["Bash", "bw"], ["(cargo build -p hangar-next -j 4)"]),
+      line(["  ⎿  ", "dim"], ["Compiling wgpu-core v24.0.3", "dim"]),
+      line(["     ", "dim"], ["Compiling hangar-next v0.1.0", "dim"]), "",
+      line(["✻ ", "m"], ["Building… ", "m"], ["(1m 08s · esc to interrupt)", "dim"])]), "focus")}
+    ${pane("working", "RUN-51 Filtro por fechas", "run-51", paneTerm([
+      line(["⏺ ", "y"], ["Bash", "bw"], ["(pnpm e2e:api --filter flights)"]),
+      line(["  ⎿  ", "dim"], ["FAIL  flights.dates.spec.ts", "y"]),
+      line(["     ", "dim"], ["expected 12 rows, got 0", "dim"]), "",
+      line(["⏺ ", "bw"], ["The date filter sends local time; the"]),
+      line(["  API expects UTC. Fixing it."])]))}
+    ${pane("working", "Lint del paquete api", "fix-api-lint", paneTerm([
+      line(["• ", "gr"], ["Ran pnpm --filter api lint", ""]),
+      line(["  ", "dim"], ["✖ 3 problems (3 errors, 0 warnings)", "dim"]), "",
+      line(["• ", "gr"], ["Editing src/routes/users.ts", ""])]))}
+  </div></div></section>`;
+}
+function dictationPill() {
+  return `<div class="dictation"><span class="rec"></span><b>Dictando</b><span class="bars"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span class="mono">0:04</span>
+    <span class="sub">al soltar F8, el texto va a la terminal de Renderizado wgpu del texto, sin enviar</span><kbd>Esc</kbd><span class="sub">cancela</span></div>`;
+}
+
+function contextScreen() {
+  const ck = (cls, name, t) => `<div class="ck"><span class="ci ${cls}">${cls === "ok" ? "✓" : cls === "fail" ? "✕" : "◌"}</span><span>${name}</span><span class="grow"></span><span class="sub">${t}</span></div>`;
+  return `<section class="main">${shead()}${tabs([T_TERM(true), T_FILE(false), T_COMMITS(false), T_BRANCH(false)])}
+  <div class="content"><div class="split" style="grid-template-columns:1fr 340px">
+    <div class="term">${mainTerminal()}</div>
+    <aside class="ctx">
+      <div class="ctx-h"><b>Contexto</b><span class="grow"></span><kbd class="k">Ctrl+Space c</kbd><button class="icon-btn" title="Cerrar">${ic("x")}</button></div>
+      <div class="ctx-s"><div class="sec">Pull request</div>
+        <div class="ctx-pr"><button class="pr draft" style="--p:var(--pr-draft)">#14</button><span>feat: hangard session daemon</span></div>
+        <div class="sub">borrador · 9 commits · revisión pendiente · 2 comentarios sin resolver</div>
+        ${ck("ok", "fmt y clippy", "1 min")}${ck("ok", "tests linux", "4 min")}${ck("run", "tests windows", "corriendo")}${ck("fail", "e2e-gtk", "falló hace 6 min")}
+        <button class="btn secondary small" style="margin-top:8px">${ic("ext")}Abrir el PR <kbd>g p</kbd></button></div>
+      <div class="ctx-s"><div class="sec">Ticket</div>
+        <div class="links"><button class="link" title="https://linear.app/acme/issue/KEV-130">${ic("ticket")}KEV-130</button><span class="sub">Separar las sesiones en un daemon</span></div></div>
+      <div class="ctx-s"><div class="sec">Servidores locales</div>
+        <div class="ck"><span class="dot up"></span><button class="srv">daemon.hangar</button><span class="grow"></span><span class="sub">responde</span></div>
+        <div class="ck"><span class="dot down"></span><button class="srv">phone.hangar</button><span class="grow"></span><span class="sub">detenido</span></div></div>
+      <div class="ctx-s"><div class="sec">Rama</div>
+        <div class="ck"><span>⎇ alex/session-daemon</span></div>
+        <div class="sub">9 adelante y 2 atrás de main · 3 archivos sin commitear</div></div>
+      <div class="ctx-s"><div class="sec">Estado</div>
+        <div class="estado">📍 reintentos con backoff hechos, tests verdes</div>
+        <div class="need">⏭️ elegir cuántos reintentos hace el cliente</div></div>
+      <div class="ctx-s"><div class="sec">Links</div>
+        <div class="links"><button class="link">${ic("pr")}#14</button><button class="link">${ic("ticket")}KEV-130</button><button class="link">${ic("art")}Plan del daemon</button></div></div>
+    </aside>
+  </div></div></section>`;
+}
+
+function offlineScreen() {
+  return `<section class="main">${shead()}${tabs([T_TERM(true), T_FILE(false), T_COMMITS(false), T_BRANCH(false)])}
+  <div class="content">
+    <div class="offbar">${ic("plug")}<b>Sin conexión con hangard.</b><span>Los agentes siguen corriendo; esta ventana no manda teclas hasta reconectar.</span><span class="grow"></span>
+      <span class="sub">intento 3 · próximo en 2 s</span><button class="btn secondary small">Reintentar</button></div>
+    <div class="term dimmed">${mainTerminal()}</div>
+  </div></section>`;
+}
+
+/* ---------- assemble ---------- */
+const SCREENS = {
+  main: ["Principal", () => [sidebar(), terminalMain(), "", "term"]],
+  options: ["Opciones", () => [sidebar({ options: true }), terminalMain(), optionsPopover(), "term"]],
+  peek: ["Tarjeta", () => [sidebar({ peek: "brand" }), terminalMain(), hoverCard(), "term"]],
+  live: ["En vivo", () => [sidebar({ peek: "wgpu" }), terminalMain(), livePreview(), "term"]],
+  attention: ["Modo atención", () => [sidebar({ attention: true }), terminalMain(), "", "term"]],
+  notifs: ["Notificaciones", () => [sidebar({ bell: true }), terminalMain(), bellPopover(), "term"]],
+  menu: ["Menú de tarjeta", () => [sidebar(), terminalMain(), cardMenu(), "term"]],
+  files: ["Archivos", () => [sidebar(), filesScreen(), "", "files"]],
+  diff: ["Cambios", () => [sidebar(), diffScreen(), "", "diff"]],
+  commits: ["Commits", () => [sidebar(), commitsScreen(), "", "commits"]],
+  branch: ["Rama", () => [sidebar(), branchScreen(), "", "branch"]],
+  palette: ["Ctrl+K", () => [sidebar(), terminalMain(), paletteOverlay(), "term"]],
+  chat: ["Conversación", () => [sidebar(), chatScreen(), "", "chat"]],
+  inbox: ["Bandeja", () => [sidebar(), inboxScreen(), "", "inbox"]],
+  away: ["Mientras no estabas", () => [sidebar(), terminalMain(), awayOverlay(), "term"]],
+  leader: ["Tecla líder", () => [sidebar({ focus: "run51", numbers: true }), terminalMain(), leaderGuide(), "term"]],
+  split: ["Paneles", () => { STATUS.dnd = true; return [sidebar(), splitScreen(), dictationPill(), "term"]; }],
+  context: ["Contexto", () => [sidebar(), contextScreen(), "", "term"]],
+  offline: ["Sin conexión", () => { STATUS.offline = true; return [sidebar(), offlineScreen(), "", "term"]; }],
+};
+if (!SCREENS[screen]) screen = "main";
+const [side, main, overlay, act] = SCREENS[screen][1]();
+document.getElementById("switch").innerHTML = Object.entries(SCREENS).map(([k, [label]]) =>
+  `<a href="#${k}${light ? ",light" : ""}" class="${k === screen ? "on" : ""}">${label}</a>`).join("") +
+  `<a href="#${screen}${light ? "" : ",light"}">${light ? "Tema oscuro" : "Tema claro"}</a>`;
+window.addEventListener("hashchange", () => location.reload());
+
+const counts = { working: 0, needs: 0, done: 0, paused: 0 };
+S.forEach((x) => counts[x.s]++);
+document.getElementById("win").innerHTML = `
+  <header class="titlebar"><img src="logo.svg" alt=""><span class="crumb"><b>hangar</b> / Daemon de sesiones</span>
+    <button class="palette-btn">${ic("search")}Sesión, vista, worktree, acción, o un PR, ticket o artifact<kbd>Ctrl+K</kbd></button>
+    <div class="winctl" aria-hidden="true"><span><svg width="10" height="10" viewBox="0 0 10 10" stroke="currentColor"><path d="M0 5h10"/></svg></span><span><svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor"><rect x=".5" y=".5" width="9" height="9"/></svg></span><span><svg width="10" height="10" viewBox="0 0 10 10" stroke="currentColor"><path d="M0 0l10 10M10 0 0 10"/></svg></span></div></header>
+  <div class="body">${activity(act)}${side}${main}</div>
+  <footer class="status">
+    <span class="s">${ic("wt", 'style="width:12px;height:12px"')}<code>alex/session-daemon</code></span><span class="s"><span class="plus-n">+82</span> <span class="minus-n">-4</span></span>
+    <span class="grow"></span>
+    <span class="s">${glyph("working")}${counts.working} trabajando</span><span class="s">${glyph("needs")}${counts.needs} te necesitan</span>
+    <span class="s">${glyph("done")}${counts.done} listas</span><span class="s">${glyph("paused")}${counts.paused} en pausa</span>
+    ${STATUS.dnd ? `<span class="s dnd">${ic("moon", 'style="width:12px;height:12px"')}No molestar · 42 min</span>` : ""}
+    ${STATUS.offline ? '<span class="s conn off">hangard sin conexión · reintentando</span>' : '<span class="s conn">hangard conectado</span>'}</footer>
+  ${overlay}`;
+</script>
+</body>
+</html>

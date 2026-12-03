@@ -1,0 +1,34 @@
+[package]
+name = "hangar-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The GTK-free logic of Hangar: config, sessions, control files, git and the terminal session."
+
+[dependencies]
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+dirs.workspace = true
+# Project logos: decodes PNG, JPEG and WebP and re-encodes them as one square PNG; the same
+# version hangar-next already builds, with only the codecs a logo may come in.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+# The pairing code's QR, drawn by the CLI in the terminal and by the window on screen.
+qrcode = { version = "0.14", default-features = false }
+# Draws SVG logos into that PNG; already built for hangar-next's SVG widget. No text support:
+# a logo's lettering is paths.
+resvg = { version = "0.45", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+# Phone tokens are kept in the config only as their SHA-256.
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# `Win32_System_Time` gives the local time zone for `hangar snooze <id> 14:30`.
+windows-sys = { workspace = true, features = ["Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Time"] }
+
+[lints]
+workspace = true

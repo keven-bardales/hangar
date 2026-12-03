@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Full bleed, so the same file works as a maskable icon; the mark stays inside the safe
+       circle Android crops to. -->
+  <rect width="512" height="512" fill="#141518" />
+  <!-- The hangar: an arch with its door open. -->
+  <path d="M136 376V268a120 120 0 0 1 240 0v108" fill="none" stroke="#82aaf0" stroke-width="26"
+        stroke-linecap="round" />
+  <path d="M212 376v-60a44 44 0 0 1 88 0v60" fill="none" stroke="#8cd09a" stroke-width="22"
+        stroke-linecap="round" />
+  <rect x="120" y="376" width="272" height="24" rx="12" fill="#e6e6ea" />
+</svg>

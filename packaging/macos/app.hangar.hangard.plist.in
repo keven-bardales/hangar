@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Hangar's session daemon as a launchd agent: starts at login and again if it crashes.
+     Install.command copies it to ~/Library/LaunchAgents and replaces the @APP@ and @HOME@
+     values with plutil. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>app.hangar.hangard</string>
+  <!-- A login shell, so the sessions find the same programs on PATH as Terminal does. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-lc</string>
+    <string>exec "@APP@/Contents/MacOS/hangard"</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>WorkingDirectory</key>
+  <string>@HOME@</string>
+  <key>StandardOutPath</key>
+  <string>@HOME@/.local/state/hangar/hangard-launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/.local/state/hangar/hangard-launchd.log</string>
+</dict>
+</plist>

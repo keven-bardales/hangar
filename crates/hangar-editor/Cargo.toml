@@ -1,0 +1,39 @@
+[package]
+name = "hangar-editor"
+description = "The code editor and diff views hangar-next embeds: rope buffer, tree-sitter colours, GPU-drawn with iced."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The hunks, word marks, side-by-side rows and viewed marks the diff view draws.
+hangar-files = { path = "../hangar-files" }
+# Draws the editor on a canvas, the way hangar-next draws its terminal.
+iced = { version = "0.14", features = ["canvas"] }
+# Find and replace with regular expressions.
+regex = "1"
+# The text buffer: edits and line lookups stay logarithmic on 100k-line files.
+ropey = "1.6"
+# Reads the brand colours from hangar-next's tokens.toml.
+toml = "1"
+# Syntax colours: an incremental parser, then one grammar per language coloured.
+tree-sitter = "0.25"
+tree-sitter-bash = "0.25"
+tree-sitter-css = "0.25"
+tree-sitter-html = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-json = "0.24"
+tree-sitter-md = "0.5"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-toml-ng = "0.7"
+tree-sitter-typescript = "0.23"
+tree-sitter-yaml = "0.7"
+
+[dev-dependencies]
+# The demo writes its screenshots as PNG.
+png = "0.17"
+
+[lints]
+workspace = true

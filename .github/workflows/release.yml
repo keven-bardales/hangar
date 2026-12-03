@@ -1,0 +1,247 @@
+name: Release
+
+# Builds what users download: hangar-next, hangard, hangar-view and the `hangar` command, packed
+# for Windows, Linux and macOS, each with the phone app's web build in phone-web/ beside hangard. A manual run uploads the packages as workflow artifacts; a `v*`
+# tag also attaches them to a draft GitHub release for a person to review and publish.
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+# Linux and macOS build with this Rust, the version the Windows packages were last checked
+# with. Windows builds with whatever Rust MSYS2 ships that day: its packages cannot be held at a
+# version, so the job prints the one it used.
+env:
+  RUST_VERSION: 1.100.0
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      value: ${{ steps.pick.outputs.value }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: pick
+        name: Version from the tag, else the workspace version and commit
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            value=${GITHUB_REF_NAME#v}
+          else
+            value="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)+$(git rev-parse --short HEAD)"
+          fi
+          echo "value=$value" >> "$GITHUB_OUTPUT"
+
+  # The phone app (apps/mobile), exported once as a web build every package carries.
+  phone:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/mobile/package-lock.json
+      - run: npm ci
+      - name: Export the web build
+        run: npx expo export -p web
+      - name: The build has its page, manifest and service worker
+        run: |
+          for f in index.html manifest.json sw.js icon-192.png icon-512.png; do
+            test -f "dist/$f" || { echo "missing dist/$f"; exit 1; }
+          done
+          du -sh dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: phone-web
+          path: apps/mobile/dist
+          if-no-files-found: error
+
+  windows:
+    needs: [version, phone]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v5
+      # bundle.sh builds with the MSYS2 UCRT64 Rust, as on the developer's machine, and calls
+      # Windows PowerShell for the leak check and the zip, hence the inherited PATH.
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          path-type: inherit
+          install: >-
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            git
+            unzip
+            curl
+      - uses: actions/download-artifact@v7
+        with:
+          name: phone-web
+          path: apps/mobile/dist
+      - name: Rust used for this build
+        run: rustc --version && cargo --version
+      - name: Build the zip
+        env:
+          HANGAR_VERSION: ${{ needs.version.outputs.value }}
+        run: packaging/windows/bundle.sh
+      - name: The packed programs start
+        run: |
+          dir=$(ls -d target/Hangar-windows-*/ | head -1)
+          "$dir/bin/hangard.exe" --help
+          "$dir/bin/cli/hangar.exe" --help
+          test -f "$dir/bin/phone-web/index.html" || { echo "missing bin/phone-web"; exit 1; }
+      # Signing, once the repository has a code signing certificate. Placeholders:
+      #   secrets.WINDOWS_CERTIFICATE_PFX       the .pfx, base64
+      #   secrets.WINDOWS_CERTIFICATE_PASSWORD  its password
+      # A step here would sign bin/*.exe with signtool before bundle.sh zips them.
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hangar-windows
+          path: target/Hangar-windows-*.zip
+          if-no-files-found: error
+
+  linux:
+    needs: [version, phone]
+    # The oldest supported runner, so the programs run on glibc 2.35 and newer.
+    runs-on: ubuntu-22.04
+    env:
+      CARGO_TERM_COLOR: always
+      VERSION: ${{ needs.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config dpkg-dev desktop-file-utils \
+            libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libvulkan-dev libfontconfig1-dev
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      # Never for a tag: a cache any branch's run can write must not reach published programs.
+      - uses: Swatinem/rust-cache@v2
+        if: github.ref_type != 'tag'
+      - name: Build the four programs
+        run: cargo build --release --locked -p hangard -p hangar-next -p hangar-view -p hangar-cli
+      - uses: actions/download-artifact@v7
+        with:
+          name: phone-web
+          path: apps/mobile/dist
+      - name: Pack the tarball and the .deb
+        run: packaging/linux/package.sh target/release "$VERSION" dist
+      - name: Check the packages
+        run: |
+          desktop-file-validate packaging/linux/app.hangar.Hangar.desktop
+          dpkg-deb --info dist/hangar_*_amd64.deb
+          # The tarball installs into a scratch home, kept away from the runner's systemd user
+          # session, so the service steps are skipped as on a machine without systemd.
+          home=$(mktemp -d)
+          export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent XDG_RUNTIME_DIR=$home/run
+          tar -C "$home" -xzf dist/Hangar-linux-x86_64-*.tar.gz
+          installer=$(echo "$home"/Hangar-linux-x86_64-*/install.sh)
+          HOME=$home "$installer"
+          for f in .local/lib/hangar/hangard .local/lib/hangar/hangar-next \
+                   .local/lib/hangar/hangar-view .local/lib/hangar/hangar \
+                   .local/lib/hangar/hangar-session-name \
+                   .local/lib/hangar/phone-web/index.html \
+                   .local/bin/hangar .local/bin/hangar-open \
+                   .config/systemd/user/hangard.service \
+                   .local/share/applications/app.hangar.Hangar.desktop; do
+            test -e "$home/$f" || { echo "missing $f"; exit 1; }
+          done
+          "$home/.local/bin/hangar" --help
+          HOME=$home "$home/.local/lib/hangar/uninstall.sh"
+          test ! -e "$home/.local/lib/hangar" || { echo "uninstall left the programs"; exit 1; }
+          # The .deb's dependencies resolve on the release it was built on.
+          sudo apt-get install -y ./dist/hangar_*_amd64.deb
+          /usr/bin/hangard --help
+          test -f /usr/lib/hangar/phone-web/index.html || { echo "the .deb has no phone-web"; exit 1; }
+          sudo apt-get remove -y hangar
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hangar-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+          if-no-files-found: error
+
+  macos:
+    needs: [version, phone]
+    runs-on: macos-14
+    env:
+      CARGO_TERM_COLOR: always
+      VERSION: ${{ needs.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      # Never for a tag: a cache any branch's run can write must not reach published programs.
+      - uses: Swatinem/rust-cache@v2
+        if: github.ref_type != 'tag'
+      - name: Build the four programs
+        run: cargo build --release --locked -p hangard -p hangar-next -p hangar-view -p hangar-cli
+      - uses: actions/download-artifact@v7
+        with:
+          name: phone-web
+          path: apps/mobile/dist
+      - name: Pack Hangar.app into a disk image
+        run: packaging/macos/build-app.sh target/release "$VERSION" dist
+      - name: The packed programs start
+        run: |
+          hdiutil attach -nobrowse -mountpoint /tmp/hangar-dmg dist/Hangar-macos-arm64-*.dmg
+          /tmp/hangar-dmg/Hangar.app/Contents/MacOS/hangard --help
+          /tmp/hangar-dmg/Hangar.app/Contents/MacOS/hangar --help
+          test -f /tmp/hangar-dmg/Hangar.app/Contents/MacOS/phone-web/index.html
+          codesign --verify --deep /tmp/hangar-dmg/Hangar.app
+          hdiutil detach /tmp/hangar-dmg
+      # Developer ID signing and notarization, once the repository has them. Placeholders:
+      #   secrets.APPLE_CERTIFICATE_P12, secrets.APPLE_CERTIFICATE_PASSWORD  the certificate
+      #   secrets.APPLE_TEAM_ID, secrets.APPLE_ID, secrets.APPLE_APP_PASSWORD  notarytool
+      # Steps here would import the certificate into a temporary keychain, replace the ad hoc
+      # signature with `codesign --options runtime --sign "Developer ID Application: ..."`,
+      # then `xcrun notarytool submit --wait` and `xcrun stapler staple` the .dmg.
+      - uses: actions/upload-artifact@v6
+        with:
+          name: hangar-macos
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  publish:
+    # macOS is new and may fail; a tag still gets the Windows and Linux packages.
+    needs: [version, phone, windows, linux, macos]
+    if: >-
+      always() && github.ref_type == 'tag'
+      && needs.windows.result == 'success' && needs.linux.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+      # Published with the packages, so a download can be checked: sha256sum -c SHA256SUMS
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Draft release with the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --draft --generate-notes --title "Hangar $GITHUB_REF_NAME"

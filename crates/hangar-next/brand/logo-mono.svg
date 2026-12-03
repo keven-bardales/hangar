@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Hangar</title>
+  <!-- Single color: set `color` (or replace currentColor) where the glyph is used. -->
+  <g fill="currentColor">
+    <path d="M112 429V257a144 144 0 0 1 288 0v172" fill="none" stroke="currentColor" stroke-width="60"/>
+    <rect x="218" y="271" width="76" height="158" rx="6"/>
+  </g>
+</svg>

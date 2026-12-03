@@ -1,0 +1,47 @@
+HANGAR PARA MACOS
+
+Hangar corre varias sesiones de agentes de código a la vez, cada una en su carpeta o en su
+worktree de git, y te muestra cuál está trabajando, cuál terminó y cuál te necesita. Las
+sesiones siguen vivas aunque cierres la ventana, porque las corre un programa aparte, hangard.
+
+Es una primera versión para Mac con Apple Silicon (M1 o posterior). Algunas funciones que usan
+herramientas de Linux o de Windows todavía no andan: notificaciones, pegar imágenes, el selector
+de archivos, el dictado y "abrir en" para carpetas y enlaces. Ver docs/install.md en el
+repositorio.
+
+
+ANTES DE INSTALAR
+
+1. macOS 12 o posterior con Apple Silicon.
+2. git (xcode-select --install lo instala).
+3. Un agente de código que ya corra en Terminal, como Claude Code.
+
+
+INSTALAR (sin contraseña de administrador)
+
+1. Abrí el .dmg.
+2. Hacé Control-clic en Install.command y elegí Abrir. macOS avisa que viene de un
+   desarrollador no identificado, porque esta versión todavía no está firmada por Apple;
+   elegí Abrir. En macOS 15, si no aparece el botón Abrir: Configuración del Sistema,
+   Privacidad y seguridad, bajá y hacé clic en "Abrir igualmente".
+3. Hangar se abre al terminar. Después lo encontrás en Launchpad o en Aplicaciones.
+
+Hangar.app queda en /Applications (o ~/Applications), hangard queda como agente de launchd que
+arranca en cada inicio de sesión, y el comando hangar queda enlazado en ~/.local/bin. El
+instalador también agrega los hooks de Claude Code a ~/.claude/settings.json, con una copia de
+respaldo.
+
+Para actualizar, corré el Install.command de una imagen más nueva.
+
+
+DESINSTALAR
+
+Corré Uninstall.command desde la imagen, o la copia en
+Hangar.app/Contents/Resources/Uninstall.command. Tu configuración y tus conversaciones quedan en
+~/Library/Application Support/hangar y ~/.local/state/hangar.
+
+
+SI ALGO FALLA
+
+- La ventana no se conecta con hangard: launchctl kickstart gui/$(id -u)/app.hangar.hangard
+- Lo que escribe hangard: ~/.local/state/hangar/hangard-launchd.log

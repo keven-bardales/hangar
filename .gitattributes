@@ -1,0 +1,2 @@
+# Windows reads these with CRLF: cmd.exe misparses batch files without it.
+packaging/windows/bundle/* text eol=crlf

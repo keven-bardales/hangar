@@ -1,0 +1,110 @@
+name: CI
+
+# Every pull request and every push to main: formatting, lints, and the tests on the three
+# systems Hangar ships for. release.yml builds the packages themselves.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  format:
+    name: format and scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+      # The runner image ships shellcheck.
+      - name: Shell scripts
+        run: shellcheck -s sh install.sh
+
+  linux:
+    name: Linux
+    # The release packages are built on 22.04 too, so the tests run on the libraries they ship
+    # against. hangar-view is the only program with a system library: WebKitGTK 4.1.
+    runs-on: ubuntu-22.04
+    steps:
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config git \
+            libwebkit2gtk-4.1-dev libgtk-3-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev \
+            libxi-dev libvulkan-dev libfontconfig1-dev
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Git identity for the tests that commit
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+      - uses: Swatinem/rust-cache@v2
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --workspace
+      - name: Build the four programs
+        run: cargo build --release --locked -p hangard -p hangar-next -p hangar-view -p hangar-cli
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v5
+      # The same MSYS2 UCRT64 Rust that packaging/windows/bundle.sh builds the release zip with.
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-pkgconf
+            git
+      - name: Git identity for the tests that commit
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+      - name: Test
+        run: cargo test --locked --workspace
+      - name: Build the four programs
+        run: cargo build --release --locked -p hangard -p hangar-next -p hangar-view -p hangar-cli
+      - run: ./target/release/hangar-cli.exe --help
+
+  macos:
+    name: macOS
+    runs-on: macos-14
+    # The macOS build is new and its tests have not passed on a Mac yet; a failure here shows
+    # in the run without blocking a pull request until they do.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Git identity for the tests that commit
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked --workspace
+      - name: Build the four programs
+        run: cargo build --release --locked -p hangard -p hangar-next -p hangar-view -p hangar-cli

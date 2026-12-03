@@ -1,0 +1,68 @@
+[workspace]
+members = ["crates/hangar-core", "crates/hangar-proto", "crates/hangard", "crates/hangar-client", "crates/hangar-cli", "crates/hangar-next", "crates/hangar-lsp", "crates/hangar-files", "crates/hangar-chat", "crates/hangar-editor", "crates/hangar-view"]
+# What a bare `cargo build` or `cargo test` at the root covers: the daemon, the command line and
+# the libraries they share. The GPU client and its editor crates build with `--workspace` or `-p`.
+default-members = ["crates/hangar-core", "crates/hangar-proto", "crates/hangard", "crates/hangar-client", "crates/hangar-cli", "crates/hangar-chat"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+description = "A desktop app that runs many coding agents side by side, with sessions that outlive the window."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/keven-bardales/hangar"
+
+[workspace.dependencies]
+# The terminal of the own widget: it parses the output and runs the child, on ConPTY in Windows.
+alacritty_terminal = "0.26"
+anyhow = "1"
+dirs = "6"
+hangar-core = { path = "crates/hangar-core" }
+hangar-proto = { path = "crates/hangar-proto" }
+hangar-client = { path = "crates/hangar-client" }
+hangar-cli = { path = "crates/hangar-cli" }
+# The daemon's local socket: Unix sockets and Windows named pipes behind one API.
+interprocess = "2"
+libc = "0.2"
+# Wakes the daemon's PTY reader on output, input and child exit; already under alacritty.
+polling = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# WinRT, only for the notifications.
+windows = { version = "0.62", features = [
+  "Data_Xml_Dom",
+  "Foundation",
+  "UI_Notifications",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }
+windows-sys = { version = "0.61", features = [
+  "Wdk_System_Threading",
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Media_Multimedia",
+  "Win32_Security_Cryptography",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Kernel",
+  "Win32_System_Power",
+  "Win32_System_Threading",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+lto = "thin"

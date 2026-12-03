@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Runs the hook with the first Python that answers. Without one it does nothing: a hook must
+# never stop a prompt.
+for python in python3 python py; do
+  if command -v "$python" >/dev/null 2>&1 && "$python" -c '' >/dev/null 2>&1; then
+    exec "$python" "$0.py"
+  fi
+done
+exit 0

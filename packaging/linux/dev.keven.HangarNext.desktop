@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Hangar Next
+GenericName=Agent sessions
+Comment=The new Hangar window, a client of the hangard session daemon
+Exec=hangar-next
+Icon=dev.keven.HangarNext
+Terminal=false
+Categories=Development;
+Keywords=claude;agent;worktree;terminal;session;
+StartupNotify=true

@@ -1,0 +1,45 @@
+name: Phone app
+
+# Checks the phone app in apps/mobile on every pull request that touches it: types, lint, unit
+# tests, and that the web build Hangar serves still exports.
+on:
+  pull_request:
+    paths:
+      - 'apps/mobile/**'
+      - '.github/workflows/mobile.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'apps/mobile/**'
+      - '.github/workflows/mobile.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/mobile/package-lock.json
+      - run: npm ci
+      - name: Types
+        run: npx tsc --noEmit
+      - name: Lint
+        run: npx eslint . --max-warnings 0
+      - name: Unit tests
+        run: npx jest --maxWorkers=2
+      - name: Web export
+        run: |
+          npx expo export -p web
+          for f in index.html manifest.json sw.js icon-192.png icon-512.png; do
+            test -f "dist/$f" || { echo "missing dist/$f"; exit 1; }
+          done
+          du -sh dist

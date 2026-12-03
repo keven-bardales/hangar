@@ -1,0 +1,8 @@
+#!/bin/sh
+# Starts hangard at every user's next login. The first launch from the menu starts it at once
+# through hangar-open, so nobody has to log out after installing.
+set -e
+if [ "$1" = configure ] && command -v systemctl >/dev/null 2>&1; then
+  systemctl --global enable hangard.service >/dev/null 2>&1 || true
+fi
+exit 0

@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Hangar</title>
+  <!-- Tile: bg.panel with a border.default edge. -->
+  <rect x="4" y="4" width="504" height="504" rx="110" fill="#171717" stroke="#2B2B2B" stroke-width="8"/>
+  <!-- The hangar arch, text.primary. Butt caps keep the legs square on the ground. -->
+  <path d="M112 429V257a144 144 0 0 1 288 0v172" fill="none" stroke="#EDEDED" stroke-width="60"/>
+  <!-- The open door is a terminal block cursor, accent.default: the one touch of blue. -->
+  <rect x="218" y="271" width="76" height="158" rx="6" fill="#3B82F6"/>
+</svg>

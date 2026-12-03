@@ -1,0 +1,22 @@
+[package]
+name = "hangar-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The hangar command line, without the GTK window, shipped beside hangard."
+
+[[bin]]
+# Installed as `hangar` in a `cli` folder beside hangard; named apart here so it never
+# collides with the window's own `hangar` binary in the workspace's target folder.
+name = "hangar-cli"
+path = "src/main.rs"
+
+[dependencies]
+hangar-client.workspace = true
+hangar-core.workspace = true
+hangar-proto.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

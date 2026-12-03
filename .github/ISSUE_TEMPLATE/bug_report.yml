@@ -1,0 +1,60 @@
+name: Bug report
+description: Something in Hangar does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Security problems go through private reporting instead, as SECURITY.md describes.
+        Remove tokens, paths and anything else private from logs before pasting them.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a session with ...
+        2. Press ...
+        3. See ...
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - Linux
+        - macOS
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: System version
+      placeholder: Windows 11 24H2, Ubuntu 24.04 on Wayland, macOS 15.1
+  - type: input
+    id: version
+    attributes:
+      label: Hangar version
+      description: The release you installed, or the commit you built.
+    validations:
+      required: true
+  - type: input
+    id: agent
+    attributes:
+      label: Coding agent and its version
+      placeholder: Claude Code 2.1.0, Codex 0.50
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or crash report
+      description: >-
+        The window writes panics to ~/.local/state/hangar/hangar-next/crash.log.
+      render: text

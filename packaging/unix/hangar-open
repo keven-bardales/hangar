@@ -1,0 +1,31 @@
+#!/bin/sh
+# Opens the Hangar window, asking for the session daemon first, on Linux and macOS. The menu
+# entry and the macOS app run this instead of hangar-next, so the first launch after an install
+# works before the next login starts hangard.
+here=$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")
+case $(uname -s) in
+  Darwin) state=$HOME/.local/state/hangar ;;
+  *) state=${XDG_STATE_HOME:-$HOME/.local/state}/hangar ;;
+esac
+socket=$state/hangard.sock
+
+# The service managers start it only when it is not running already.
+asked=0
+case $(uname -s) in
+  Darwin)
+    launchctl kickstart "gui/$(id -u)/app.hangar.hangard" >/dev/null 2>&1 && asked=1 ;;
+  *)
+    systemctl --user start hangard.service >/dev/null 2>&1 && asked=1 ;;
+esac
+# No service: start it detached, unless its socket says it runs. A second hangard refuses to
+# start, so a stale socket only costs the wait below.
+if [ "$asked" = 0 ] && [ ! -S "$socket" ]; then
+  mkdir -p "$state"
+  nohup "$here/hangard" >/dev/null 2>&1 &
+fi
+i=0
+while [ ! -S "$socket" ] && [ "$i" -lt 20 ]; do
+  sleep 0.25
+  i=$((i + 1))
+done
+exec "$here/hangar-next" "$@"

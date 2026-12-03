@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Names a Hangar session from the first prompt sent to the agent inside it.
+
+Installed as a Claude Code `UserPromptSubmit` hook. It reads the hook payload on stdin,
+takes a ticket code out of the prompt when there is one, and calls `hangar rename`.
+
+It names a session only once. After that the name belongs to whoever set it: the user typing
+`Ctrl+Shift+R`, or the agent calling `hangar rename` because they asked it to. The hook never
+overwrites either, which is why it checks the saved name before doing anything.
+
+Outside a Hangar pane `HANGAR_PANE_ID` is unset and this exits quietly, so the same settings
+file works in an ordinary terminal.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+# Ticket keys as Jira, ClickUp and GitHub write them: ED-1965, FS-107, RUN-51, BAC-37.
+TICKET = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d{1,6})\b")
+# A pull request or issue number: #45.
+NUMBER = re.compile(r"(?:^|[\s(])#(\d{1,6})\b")
+# Words that say nothing about the task, so a fallback name does not start with them.
+FILLER = {
+    "a", "al", "and", "arregla", "can", "could", "de", "del", "dale", "el", "en", "es",
+    "favor", "haceme", "hacer", "hagamos", "hay", "hola", "la", "las", "lo", "los", "me",
+    "mira", "necesito", "ocupo", "ok", "para", "please", "por", "porfavor", "pregunta",
+    "que", "quiero", "revisa", "si", "the", "to", "un", "una", "y", "ya",
+}
+MAX_WORDS = 6
+MAX_CHARS = 48
+# "<CODE> · <name>", the same shape the agent is asked to use with the ticket's real title.
+SEPARATOR = " \u00b7 "
+URL = re.compile(r"https?://\S+")
+# A tagged block such as <task-notification>...</task-notification>, or a lone tag.
+TAG_BLOCK = re.compile(r"<([a-z][\w-]*)[^>]*>.*?</\1>|</?[a-z][\w-]*[^>]*>", re.S)
+# A saved name that is only a code says nothing to remember the session by, so it gets upgraded.
+BARE_CODE = re.compile(r"^(?:[A-Z][A-Z0-9]{1,9}-\d{1,6}|#\d{1,6})$")
+
+
+def payload() -> dict:
+    try:
+        return json.loads(sys.stdin.read() or "{}")
+    except (json.JSONDecodeError, ValueError):
+        return {}
+
+
+def asked(text: str) -> str:
+    """The text with its tagged blocks removed, or "" when only tags were in it.
+
+    Claude Code delivers background task results, slash commands and hook output as prompts
+    wrapped in tags (<task-notification>, <command-name>); none of it is what the user asked."""
+    return TAG_BLOCK.sub(" ", text).strip()
+
+
+def prompt_text(data: dict) -> str:
+    for key in ("prompt", "user_prompt", "message", "text"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return asked(value)
+    return ""
+
+
+def first_prompt(data: dict) -> str:
+    """The first thing the user asked in this conversation, from its transcript, or "".
+
+    A session can lose its name while its conversation goes on (Hangar restarted, an old
+    install): naming it from that later prompt would call it "reintenta". Its first prompt
+    still says what the task is."""
+    path = data.get("transcript_path")
+    if not isinstance(path, str) or not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8") as lines:
+            for line in lines:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if entry.get("type") != "user" or entry.get("isMeta"):
+                    continue
+                content = entry.get("message", {}).get("content")
+                if isinstance(content, list):
+                    texts = [c.get("text", "") for c in content if isinstance(c, dict)]
+                    content = " ".join(t for t in texts if t)
+                # Slash commands and hook output arrive as tagged text, not as what was asked.
+                if isinstance(content, str) and not content.lstrip().startswith("<"):
+                    if text := asked(content):
+                        return text
+    except OSError:
+        return ""
+    return ""
+
+
+def profile() -> Path | None:
+    """The profile folder a session of `hangard --profile` runs with, as `HANGAR_PROFILE` says."""
+    value = os.environ.get("HANGAR_PROFILE", "")
+    return Path(value) if value else None
+
+
+def config_dir() -> Path:
+    """Where Hangar keeps config.json, the same folder `hangar_core::config::roots` picks:
+    without it the hook would never see a session's name and would rename it on every prompt."""
+    if (folder := profile()) is not None:
+        return folder / "config"
+    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "hangar"
+
+
+def state_dir() -> Path:
+    """Where Hangar keeps its state, chosen the same way as `config_dir`."""
+    if (folder := profile()) is not None:
+        return folder / "state"
+    return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "hangar"
+
+
+def saved_name(pane_id: str) -> str:
+    """The name Hangar has saved for this session, or "" when it has none."""
+    config = config_dir() / "config.json"
+    try:
+        panes = json.loads(config.read_text(encoding="utf-8")).get("panes", [])
+    except (OSError, json.JSONDecodeError, ValueError, AttributeError):
+        # No readable config means no evidence of a name; naming once is the safer error.
+        return ""
+    for p in panes:
+        if isinstance(p, dict) and p.get("id") == pane_id and isinstance(p.get("name"), str):
+            return p["name"].strip()
+    return ""
+
+
+def code_file(pane_id: str) -> Path:
+    return state_dir() / "session-code" / re.sub(r"[^A-Za-z0-9_-]", "_", pane_id)
+
+
+def remembered_code(pane_id: str) -> str:
+    try:
+        return code_file(pane_id).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def remember_code(pane_id: str, code: str) -> None:
+    try:
+        path = code_file(pane_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(code, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def hangar_program() -> str | None:
+    """The `hangar` to run, by absolute path, or None when there is none.
+
+    Never a bare name: on Windows, CreateProcess and `shutil.which` look in the current folder
+    first, and the hook runs in the user's project, so a `hangar.exe` committed to a repository
+    would run instead. The one installed beside this script is the pair built with it."""
+    # Only the program itself on Windows: a `hangar.cmd` would run through cmd.exe, which
+    # reads the session name as more commands.
+    name = "hangar.exe" if os.name == "nt" else "hangar"
+    here = Path(__file__).resolve().parent
+    # Beside it in the Linux and Windows installs; Hangar.app keeps it in Resources, next to
+    # the MacOS folder that holds `hangar`.
+    for beside in (here / name, here.parent / "MacOS" / name):
+        if beside.is_file() and os.access(beside, os.X_OK):
+            return str(beside)
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        folder = folder.strip().strip('"')
+        # An empty or relative entry means the current folder, the one this must never search.
+        if not folder or not os.path.isabs(folder):
+            continue
+        candidate = Path(folder) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def run_hangar(*args: str) -> bool:
+    """Runs `hangar <args>` and says whether it succeeded. Its arguments are positional only,
+    so a name that starts with `-` cannot turn into an option."""
+    program = hangar_program()
+    if program is None:
+        return False
+    try:
+        done = subprocess.run(
+            [program, *args],
+            check=False,
+            timeout=5,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        # A `hangar` that cannot run must never fail the prompt.
+        return False
+    return done.returncode == 0
+
+
+def rename(name: str) -> bool:
+    return run_hangar("rename", name)
+
+
+def task_words(text: str) -> str:
+    """The first meaningful words of the prompt, without links or codes."""
+    text = NUMBER.sub(" ", TICKET.sub(" ", URL.sub(" ", asked(text))))
+    words = [w for w in re.findall(r"[\w/.-]+", text.lower()) if w not in FILLER]
+    return " ".join(words[:MAX_WORDS])[:MAX_CHARS].strip()
+
+
+def pick_code(text: str) -> str | None:
+    ticket = TICKET.search(text)
+    if ticket:
+        return ticket.group(1)
+    number = NUMBER.search(text)
+    if number:
+        return f"#{number.group(1)}"
+    return None
+
+
+def record_session_id(data: dict) -> None:
+    """Tells Hangar which Claude Code conversation runs here, so reopening it resumes this one."""
+    session_id = data.get("session_id")
+    if not isinstance(session_id, str) or not session_id.strip():
+        return
+    run_hangar("session-id", session_id.strip())
+
+
+def main() -> int:
+    # Windows gives Python the system's old encoding; Claude Code writes and reads UTF-8.
+    for stream in (sys.stdin, sys.stdout):
+        stream.reconfigure(encoding="utf-8")
+    pane_id = os.environ.get("HANGAR_PANE_ID")
+    if not pane_id:
+        return 0
+
+    data = payload()
+    # Done on every prompt, not only the first: /clear starts a new conversation in the same
+    # pane, and the pane has to follow it.
+    record_session_id(data)
+
+    current = saved_name(pane_id)
+    if BARE_CODE.match(current):
+        remember_code(pane_id, current)
+    code = remembered_code(pane_id)
+
+    # The ticket code is the session's id: a rename that dropped it gets it back in front.
+    if code and current and not BARE_CODE.match(current) and code not in current:
+        rename(f"{code}{SEPARATOR}{current}")
+        return 0
+
+    text = first_prompt(data) or prompt_text(data)
+    if not text.strip() or (current and not BARE_CODE.match(current)):
+        return 0
+
+    code = code or pick_code(text) or ""
+    words = task_words(text)
+    name = f"{code}{SEPARATOR}{words}" if code and words else code or words
+    if not name or name == current or not rename(name):
+        return 0
+    if code:
+        remember_code(pane_id, code)
+
+    # Context only on the prompt that named the session: the agent can read the ticket's real
+    # title, which a regular expression over the prompt cannot.
+    if code:
+        print(
+            f'Esta sesión de Hangar se llama "{name}". En silencio, leé el título real de {code} '
+            f"con la herramienta de su tracker (Jira, ClickUp, Linear, GitHub) y renombrala a "
+            f'"{code}{SEPARATOR}<título corto, unas 5 palabras>" con: hangar rename "<nombre>". '
+            f"El nombre siempre empieza con {code}: es el id de la sesión y nunca se quita. "
+            f"Si no podés leer el título, usá {code}{SEPARATOR}<de qué trata la tarea>."
+        )
+    else:
+        print(
+            f'Esta sesión de Hangar se llama "{name}". Si no describe la tarea de forma fácil de '
+            f'recordar, renombrala en silencio con: hangar rename "<nombre corto, unas 5 palabras>"'
+        )
+    # Later renames are the agent's call too, so it is told once when one is right.
+    print(
+        "Más adelante, renombrala solo si la tarea cambia de verdad y el nombre ya no la describe; "
+        "un mensaje corto como «reintenta» o «sigue» nunca es motivo."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

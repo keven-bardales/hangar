@@ -1,0 +1,16 @@
+[package]
+name = "hangar-chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A session's conversation for every client: follows a transcript incrementally and models it as turns, ready to draw."
+
+[dependencies]
+hangar-core.workspace = true
+serde.workspace = true
+# `raw_value` lets a line be parsed without copying the base64 images and tool inputs inside it.
+serde_json = { workspace = true, features = ["raw_value"] }
+
+[lints]
+workspace = true

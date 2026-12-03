@@ -1,0 +1,19 @@
+# Hangar's session daemon. It owns every terminal, so closing the window ends no session.
+# X-Hangar-Package=app.hangar.Hangar (the user installer only replaces a unit with this line)
+[Unit]
+Description=Hangar session daemon
+# Started with the desktop, so the sessions get its display, Wayland and SSH agent variables.
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+# A login shell, so the sessions find the same programs on PATH as a terminal does.
+ExecStart=/bin/bash -lc 'exec "@LIBDIR@/hangard"'
+# Saves config.json before the programs end; each session comes back asleep, resumable.
+ExecStop="@LIBDIR@/hangard" stop --force
+# A start right after a previous daemon ended can be refused until its live mark goes stale.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

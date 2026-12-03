@@ -1,0 +1,27 @@
+{
+  "name": "Hangar",
+  "short_name": "Hangar",
+  "description": "Las sesiones de Hangar, como conversaciones, desde el teléfono.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "launch_handler": { "client_mode": "focus-existing" },
+  "background_color": "#141518",
+  "theme_color": "#141518",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

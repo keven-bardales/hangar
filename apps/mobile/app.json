@@ -1,0 +1,63 @@
+{
+  "expo": {
+    "name": "Hangar",
+    "slug": "hangar",
+    "version": "1.0.0",
+    "scheme": "hangar",
+    "orientation": "default",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "backgroundColor": "#121212",
+    "primaryColor": "#3B82F6",
+    "description": "Read and answer the coding agents running in Hangar on your computer.",
+    "ios": {
+      "bundleIdentifier": "app.hangar.mobile",
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSCameraUsageDescription": "Hangar uses the camera to scan the pairing QR code and to take photos you send to an agent.",
+        "NSPhotoLibraryUsageDescription": "Hangar lets you pick a picture to send to an agent.",
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "package": "app.hangar.mobile",
+      "adaptiveIcon": {
+        "backgroundColor": "#121212",
+        "foregroundImage": "./assets/icon.png"
+      },
+      "permissions": ["android.permission.CAMERA", "android.permission.VIBRATE"],
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "output": "single",
+      "favicon": "./assets/icon.png",
+      "name": "Hangar",
+      "shortName": "Hangar",
+      "themeColor": "#121212",
+      "backgroundColor": "#121212"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      "expo-localization",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Hangar uses the camera to scan the pairing QR code.",
+          "recordAudioAndroid": false,
+          "barcodeScannerEnabled": true
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Hangar lets you pick a picture to send to an agent.",
+          "cameraPermission": "Hangar uses the camera to take photos you send to an agent."
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": false
+    }
+  }
+}

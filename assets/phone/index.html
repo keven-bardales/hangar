@@ -1,0 +1,3222 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#141518" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>Hangar</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/icon.svg" />
+    <style>
+      :root {
+        --bg: #141518;
+        --surface: #1b1c21;
+        --surface-hi: #24252d;
+        --line: #2a2b33;
+        --text: #e6e6ea;
+        --soft: #b9bac4;
+        --faint: #7c7f8c;
+        --accent: #82aaf0;
+        --ok: #8cd09a;
+        --warn: #e5c07b;
+        --danger: #f28b82;
+        --magenta: #d39be8;
+        --top: env(safe-area-inset-top);
+        --bottom: env(safe-area-inset-bottom);
+      }
+      * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+      html, body { height: 100%; margin: 0; }
+      /* dvh follows the browser bars as they come and go; the fallback is for older phones. */
+      body { height: 100vh; height: 100dvh; }
+      /* Turned on its side, the notch is on the left or the right. */
+      body { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
+      body {
+        background: var(--bg);
+        color: var(--text);
+        font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        overscroll-behavior-y: none;
+      }
+      code, pre, .mono { font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace; }
+      button { font: inherit; color: inherit; background: none; border: none; }
+
+      /* The screens. One is shown at a time, each its own scroll container. */
+      .screen { display: none; flex-direction: column; height: 100%; min-height: 0; }
+      .screen.on { display: flex; }
+
+      header {
+        position: sticky; top: 0; z-index: 2;
+        display: flex; align-items: center; gap: 10px;
+        padding: calc(var(--top) + 12px) 16px 12px;
+        background: rgba(20, 21, 24, 0.92);
+        backdrop-filter: blur(12px);
+        border-bottom: 1px solid var(--line);
+      }
+      header h1 {
+        margin: 0; font-size: 17px; font-weight: 600; letter-spacing: 0.2px;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      header .grow { flex: 1; min-width: 0; }
+      header .sub {
+        color: var(--faint); font-size: 12px;
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      header .back { font-size: 22px; line-height: 1; padding: 4px 8px 4px 0; color: var(--soft); }
+      .link { color: var(--accent); }
+
+      .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+      .pulse.live { background: var(--ok); }
+      .pulse.lost { background: var(--danger); }
+
+      .scroll { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+
+      /* The session list */
+      .cards { padding: 10px 12px calc(var(--bottom) + 24px); display: flex; flex-direction: column; gap: 8px; }
+      .card {
+        display: flex; align-items: center; gap: 12px; width: 100%; text-align: left;
+        padding: 14px 14px; border-radius: 14px;
+        background: var(--surface); border: 1px solid var(--line);
+        border-left: 3px solid var(--faint);
+      }
+      .card:active { background: var(--surface-hi); }
+      .card.hover { border-color: var(--accent); }
+      .card.needs-you { border-left-color: var(--warn); }
+      .card.working { border-left-color: var(--ok); }
+      .card.paused { border-left-color: var(--magenta); }
+      .card .body { flex: 1; min-width: 0; text-align: left; padding: 0; }
+      .card .name { font-weight: 600; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      header .sub .needs-you { color: var(--warn); }
+      header .sub .working { color: var(--ok); }
+      header .sub .paused { color: var(--magenta); }
+      .card .meta { color: var(--faint); font-size: 12px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      /* The pull request mark, the same four states the window colours. */
+      .pr { font-size: 11.5px; font-weight: 600; }
+      .pr-open { color: var(--ok); }
+      .pr-draft { color: var(--faint); }
+      .pr-merged { color: var(--magenta); }
+      .pr-closed { color: var(--danger); }
+      /* Ticket, pull request and repository, as the hover card lists them. */
+      .links { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+      .links[hidden] { display: none; }
+      .links a {
+        padding: 5px 9px; border-radius: 999px; font-size: 12px; text-decoration: none;
+        background: var(--surface); border: 1px solid var(--line); color: var(--accent);
+      }
+      .card .right { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; padding: 0; flex: none; }
+      .card .age { color: var(--faint); font-size: 11px; }
+      .state { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: var(--surface-hi); color: var(--soft); white-space: nowrap; }
+      .state.needs-you { color: var(--warn); }
+      .state.working { color: var(--ok); }
+      .state.paused { color: var(--magenta); }
+      .bell {
+        display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+        background: var(--accent); vertical-align: middle; margin-left: 2px;
+      }
+      .link.hot { color: var(--warn); font-weight: 600; }
+      .why { color: var(--warn); font-weight: 600; }
+
+      .empty { padding: 40px 24px; text-align: center; color: var(--faint); }
+
+      /* The filter bar: the desktop's views, as chips that fit one thumb. */
+      .bar { background: var(--bg); border-bottom: 1px solid var(--line); }
+      .chips {
+        display: flex; gap: 6px; padding: 8px 12px; overflow-x: auto;
+        scrollbar-width: none;
+      }
+      .chips::-webkit-scrollbar { display: none; }
+      .chip {
+        flex: none; padding: 7px 13px; border-radius: 999px; font-size: 13px;
+        background: var(--surface); border: 1px solid var(--line); color: var(--soft);
+      }
+      .chip.on { background: var(--surface-hi); color: var(--text); border-color: #3d4050; }
+      .chip .n { color: var(--faint); font-size: 11px; margin-left: 5px; }
+      .chip.on .n { color: var(--soft); }
+      .find { display: flex; gap: 8px; padding: 0 12px 10px; }
+      .find[hidden], .tray[hidden], .crumb[hidden] { display: none; }
+      .find input {
+        flex: 1; padding: 10px 12px; border-radius: 12px; font: inherit; font-size: 14px;
+        background: var(--surface); color: var(--text); border: 1px solid var(--line);
+      }
+      .find input:focus { outline: none; border-color: var(--accent); }
+      .find button { color: var(--accent); font-size: 13px; padding: 0 4px; }
+      .card .dots { color: var(--faint); font-size: 20px; padding: 6px 2px 6px 8px; line-height: 1; }
+
+      /* The action sheet: what the desktop does with a keystroke, as a tap. */
+      .sheet { position: fixed; inset: 0; z-index: 10; display: flex; align-items: flex-end; }
+      .sheet[hidden] { display: none; }
+      .sheet .veil { position: absolute; inset: 0; background: rgba(0, 0, 0, 0.55); }
+      .sheet-card {
+        position: relative; width: 100%;
+        background: var(--surface); border-top: 1px solid var(--line);
+        border-radius: 18px 18px 0 0; padding: 10px 10px calc(var(--bottom) + 10px);
+        display: flex; flex-direction: column; gap: 2px;
+      }
+      .sheet-card #sheet-acts { display: flex; flex-direction: column; gap: 2px; }
+      .sheet-card h3 {
+        margin: 6px 12px 10px; font-size: 13px; font-weight: 500; color: var(--faint);
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      .sheet-card button {
+        width: 100%; text-align: left; padding: 14px 12px; border-radius: 12px; font-size: 15px;
+      }
+      .sheet-card button:active { background: var(--surface-hi); }
+      .sheet-card button.off { color: var(--faint); }
+      .sheet-card .sheet-find {
+        width: 100%; padding: 11px 12px; margin-bottom: 6px; border-radius: 10px;
+        background: var(--bg); color: var(--text); border: 1px solid var(--line); font: inherit; font-size: 15px;
+      }
+      .sheet-card .sheet-list { max-height: 46vh; overflow-y: auto; }
+      .sheet-card .hintlabel { color: var(--faint); font-size: 12px; }
+      .composer .clip.live { background: var(--danger); color: #140c0c; }
+
+      /* The conversation */
+      .turns { padding: 16px 14px calc(var(--bottom) + 16px); display: flex; flex-direction: column; gap: 16px; }
+      .turn { max-width: 100%; }
+      .turn .who { font-size: 11px; color: var(--faint); margin-bottom: 4px; }
+      .turn .said {
+        white-space: pre-wrap; overflow-wrap: anywhere;
+        font-size: 15px; line-height: 1.5;
+      }
+      .turn.user { align-self: flex-end; max-width: 86%; }
+      .turn.user .said {
+        background: #22304a; border: 1px solid #2f3f5e;
+        padding: 10px 12px; border-radius: 14px 14px 4px 14px;
+      }
+      .turn.user .who { text-align: right; }
+      .turn.agent .said { color: var(--text); }
+      /* The direct child only: a step inside this row has its own summary and must not take
+         the open marker of the row that holds it. */
+      .turn .tools > summary {
+        font-size: 11.5px; color: var(--faint); cursor: default; list-style: none;
+        padding: 2px 0;
+      }
+      .turn .tools > summary::-webkit-details-marker { display: none; }
+      .turn .tools > summary::before { content: "▸ "; }
+      .turn .tools[open] > summary::before { content: "▾ "; }
+      .said code { background: var(--surface-hi); padding: 1px 5px; border-radius: 5px; font-size: 13px; }
+      .said strong { font-weight: 650; color: #fff; }
+      .said em { font-style: italic; color: var(--soft); }
+      .said a { color: var(--accent); text-decoration: none; overflow-wrap: anywhere; }
+      .said p { margin: 0 0 10px; }
+      .said p:last-child { margin-bottom: 0; }
+      .said h1, .said h2, .said h3 {
+        margin: 14px 0 7px; line-height: 1.3; font-weight: 650; color: #fff;
+      }
+      .said h1 { font-size: 18px; }
+      .said h2 { font-size: 16.5px; }
+      .said h3 { font-size: 15px; color: var(--soft); }
+      .said ul, .said ol { margin: 0 0 10px; padding-left: 20px; }
+      .said li { margin: 0 0 6px; }
+      .said li::marker { color: var(--faint); }
+      .said blockquote {
+        margin: 0 0 10px; padding: 2px 0 2px 11px;
+        border-left: 2px solid var(--line); color: var(--soft);
+      }
+      .said hr { border: none; border-top: 1px solid var(--line); margin: 14px 0; }
+
+      /* A table only fits sideways on a phone, so it scrolls on its own. */
+      .said .wide { overflow-x: auto; margin: 0 0 10px; -webkit-overflow-scrolling: touch; }
+      .said table { border-collapse: collapse; font-size: 13px; min-width: 100%; }
+      .said th, .said td {
+        border: 1px solid var(--line); padding: 6px 9px; text-align: left; white-space: nowrap;
+      }
+      .said th { background: var(--surface); color: var(--soft); font-weight: 600; }
+
+      /* Code: a header with the language and a copy button, because reading code is half of this. */
+      .code { margin: 10px 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+      .code .top {
+        display: flex; align-items: center; gap: 8px;
+        padding: 6px 10px; background: var(--surface-hi);
+        font-size: 11px; color: var(--faint); letter-spacing: 0.3px;
+      }
+      .code .top .grow { flex: 1; }
+      .code .top button { color: var(--accent); font-size: 11.5px; padding: 2px 4px; }
+      .said pre {
+        background: var(--surface); border: 0; border-radius: 0;
+        padding: 10px 12px; overflow-x: auto; font-size: 12.5px; margin: 0;
+        line-height: 1.45;
+      }
+      .said pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+      /* His own closing footer, the two lines he reads first. */
+      .said .foot {
+        margin-top: 12px; padding: 10px 12px; border-radius: 10px;
+        background: var(--surface); border: 1px solid var(--line); font-size: 14px;
+      }
+      .said .foot div + div { margin-top: 6px; }
+
+      .turn .tools { margin-top: 8px; display: flex; flex-direction: column; gap: 3px; }
+      /* A file named in a message, and the pictures it names. */
+      .said a.file {
+        color: var(--accent); text-decoration: underline;
+        text-decoration-style: dotted; overflow-wrap: anywhere;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px;
+      }
+      .turn .shots { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px; }
+      .turn .shots .shot {
+        display: block; width: 136px; height: 136px;
+        border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
+        background: var(--surface);
+      }
+      .turn .shots .shot img { width: 100%; height: 100%; object-fit: cover; display: block; }
+      /* One step inside the closed row: the line stays as quiet as the count above it, and
+         what it holds only takes room once it is opened. */
+      .turn .step > summary {
+        font-size: 11.5px; color: var(--faint); cursor: default; list-style: none;
+        padding: 2px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      .turn .step > summary::-webkit-details-marker { display: none; }
+      .turn .step > summary::before { content: "▸ "; }
+      .turn .step[open] > summary::before { content: "▾ "; }
+      .turn .step[open] > summary { color: var(--soft); white-space: normal; }
+      .turn .step.failed > summary { color: var(--danger); }
+      .turn .step > summary .bad { color: var(--danger); }
+      .turn .step .peek { color: var(--faint); font-style: italic; }
+      .turn .step[open] { margin: 4px 0 8px; }
+      .turn .step .code { margin-top: 4px; }
+      .turn .step .said { font-size: 13px; color: var(--soft); }
+
+      .jump {
+        position: absolute; right: 14px; bottom: 14px; z-index: 3;
+        width: 40px; height: 40px; border-radius: 50%;
+        background: var(--surface-hi); border: 1px solid var(--line); color: var(--soft);
+        font-size: 17px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+      }
+      .jump[hidden] { display: none; }
+      .more { text-align: center; padding: 4px 0 12px; }
+      .more button { color: var(--accent); font-size: 13px; padding: 8px 14px; }
+      #chat .wrapper { position: relative; flex: 1; min-height: 0; display: flex; }
+      /* Positioned, so a turn's offsetTop is measured from the top of the conversation. */
+      #chat-scroll { position: relative; }
+      .pending-box { padding-top: 0; }
+      .pending-box:empty { display: none; }
+      .turn.pending .who { color: var(--faint); }
+      .turn.pending .said { opacity: 0.75; }
+      .turn.failed .said { border-color: var(--danger); opacity: 1; }
+      .turn.failed .who { color: var(--danger); }
+      .account {
+        padding: 10px 14px; background: rgba(229, 192, 123, 0.1);
+        border-top: 1px solid rgba(229, 192, 123, 0.35);
+      }
+      .account[hidden], .account-bar[hidden] { display: none; }
+      .account .what { color: var(--warn); font-size: 13.5px; margin-bottom: 8px; }
+      .account .choices { display: flex; gap: 8px; }
+      .account button {
+        flex: 1; padding: 10px; border-radius: 12px; font-weight: 600;
+        background: var(--surface-hi); border: 1px solid var(--line); color: var(--text);
+      }
+      .account button.main { background: var(--accent); color: #11131a; border-color: var(--accent); }
+      .account button:disabled { opacity: 0.5; }
+      .account-bar {
+        display: flex; align-items: center; gap: 10px; padding: 8px 14px;
+        font-size: 13px; color: var(--warn);
+        background: rgba(229, 192, 123, 0.1); border-bottom: 1px solid rgba(229, 192, 123, 0.35);
+      }
+      .account-bar .grow { flex: 1; min-width: 0; }
+      .account-bar button {
+        flex: none; padding: 6px 10px; border-radius: 10px; font-size: 13px; font-weight: 600;
+        background: var(--warn); color: #1a1408;
+      }
+      .keys button.see { color: var(--warn); border-color: rgba(229, 192, 123, 0.4); font-family: inherit; }
+
+      /* The composer */
+      .composer {
+        display: flex; gap: 8px; align-items: flex-end;
+        padding: 10px 12px calc(var(--bottom) + 10px);
+        border-top: 1px solid var(--line); background: var(--surface);
+      }
+      .composer textarea {
+        flex: 1; resize: none; max-height: 40vh;
+        background: var(--bg); color: var(--text);
+        border: 1px solid var(--line); border-radius: 12px;
+        /* 16 px or more, or iOS zooms the page in when the box takes focus. */
+        padding: 10px 12px; font: inherit; font-size: 16px; line-height: 1.35;
+      }
+      .composer textarea:focus { outline: none; border-color: var(--accent); }
+      .composer button {
+        background: var(--accent); color: #11131a; font-weight: 600;
+        padding: 11px 16px; border-radius: 12px;
+      }
+      .composer button:disabled { opacity: 0.4; }
+      .composer #send {
+        flex: none; width: 42px; height: 42px; padding: 0; border-radius: 50%;
+        font-size: 20px;
+      }
+      /* With the keyboard up there is no home bar under the composer to keep clear of. */
+      .composer:focus-within { padding-bottom: 8px; }
+      .composer .clip {
+        flex: none; width: 42px; height: 42px; border-radius: 12px;
+        background: var(--surface-hi); color: var(--soft); font-size: 19px;
+      }
+      .composer .clip:active { background: var(--line); }
+      .composer .clip, .composer #send {
+        display: inline-flex; align-items: center; justify-content: center; line-height: 1;
+      }
+      .composer .clip[hidden] { display: none; }
+      .tray {
+        display: flex; gap: 8px; padding: 10px 12px 0; align-items: center;
+        background: var(--surface); border-top: 1px solid var(--line);
+      }
+      .tray[hidden] { display: none; }
+      .tray img {
+        width: 56px; height: 56px; object-fit: cover; border-radius: 10px;
+        border: 1px solid var(--line);
+      }
+      .tray .what { flex: 1; min-width: 0; font-size: 12.5px; color: var(--faint); }
+      .tray .drop { color: var(--danger); font-size: 13px; padding: 6px; }
+      .keys {
+        display: flex; gap: 6px; padding: 8px 12px 0; overflow-x: auto; scrollbar-width: none;
+        background: var(--surface); border-top: 1px solid var(--line);
+      }
+      .keys[hidden] { display: none; }
+      .keys::-webkit-scrollbar { display: none; }
+      .keys button {
+        flex: none; padding: 8px 13px; border-radius: 10px; font-size: 13px;
+        background: var(--surface-hi); border: 1px solid var(--line); color: var(--soft);
+        font-family: ui-monospace, monospace;
+      }
+      .keys button:active { background: var(--line); color: var(--text); }
+      .notice { padding: 10px 14px; color: var(--warn); font-size: 13px; background: var(--surface); border-top: 1px solid var(--line); }
+
+      /* The terminal, as it is drawn: nothing filtered, nothing wrapped. */
+      .term {
+        margin: 0; padding: 10px 12px calc(var(--bottom) + 24px);
+        font-family: ui-monospace, monospace; font-size: 11.5px; line-height: 1.45;
+        white-space: pre; color: var(--text);
+      }
+      .term.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+      /* The file tree and the file */
+      .crumb {
+        padding: 9px 14px; font-size: 12px; color: var(--faint);
+        border-bottom: 1px solid var(--line); overflow-x: auto; white-space: nowrap;
+      }
+      .crumb b { color: var(--soft); font-weight: 500; }
+      .rows { padding-bottom: calc(var(--bottom) + 24px); }
+      .row {
+        display: flex; gap: 10px; align-items: center; width: 100%; text-align: left;
+        padding: 13px 14px; border-bottom: 1px solid var(--line);
+      }
+      .row:active { background: var(--surface); }
+      .row .ico { width: 16px; color: var(--faint); font-size: 13px; }
+      .row .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
+      .row.dir .nm { color: var(--accent); }
+      .row.secret .nm { color: var(--faint); }
+      .row .mk { font-size: 11px; color: var(--warn); font-family: ui-monospace, monospace; }
+      .hit { display: block; width: 100%; text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--line); }
+      .hit .where { font-size: 11.5px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .hit .what {
+        font-family: ui-monospace, monospace; font-size: 12.5px; color: var(--text);
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      .hit .where { margin-top: 3px; }
+      .viewer { padding-bottom: calc(var(--bottom) + 24px); }
+      .viewer .cl { display: flex; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.55; }
+      .viewer .ln {
+        flex: none; width: 3.4em; padding-right: 10px; text-align: right;
+        color: #5a5d69; user-select: none;
+      }
+      .viewer .tx { white-space: pre; }
+      .viewer.wrap .tx { white-space: pre-wrap; overflow-wrap: anywhere; }
+      .viewer .body { overflow-x: auto; padding: 10px 12px 10px 0; }
+      .viewer.wrap .body { overflow-x: hidden; }
+      .codebar {
+        display: flex; align-items: center; gap: 6px; padding: 8px 12px;
+        border-bottom: 1px solid var(--line); background: var(--bg); flex-wrap: wrap;
+      }
+      /* On a narrow screen the box gets its own row instead of being squeezed to nothing. */
+      .codebar input { flex: 1 1 100%; }
+      @media (min-width: 520px) { .codebar input { flex: 1 1 auto; } }
+      .codebar[hidden] { display: none; }
+      .codebar input {
+        min-width: 0; padding: 8px 10px; border-radius: 10px; font-size: 13px;
+        background: var(--surface); color: var(--text); border: 1px solid var(--line);
+      }
+      .codebar input:focus { outline: none; border-color: var(--accent); }
+      .codebar button {
+        flex: none; padding: 7px 9px; border-radius: 9px; font-size: 12.5px;
+        background: var(--surface); border: 1px solid var(--line); color: var(--soft);
+      }
+      .codebar .count { font-size: 11.5px; color: var(--faint); min-width: 30px; }
+      .codebar button:active { background: var(--surface-hi); }
+      /* The number column stays put while the code scrolls sideways under it. */
+      .viewer .ln {
+        position: sticky; left: 0; z-index: 1; background: var(--bg);
+      }
+      .viewer .cl.lit { background: rgba(130, 170, 240, 0.12); }
+      .viewer .cl.lit .ln { background: rgba(130, 170, 240, 0.12); }
+      .viewer .cl.hitline { background: rgba(229, 192, 123, 0.14); }
+      /* Editing is a plain textarea: a caret inside a styled div is a trap on a touch screen,
+         and the keyboard needs a real field to attach to. */
+      .edit-area {
+        flex: 1; min-height: 0; width: 100%; resize: none; border: 0; outline: none;
+        padding: 10px 12px calc(var(--bottom) + 24px);
+        background: var(--bg); color: var(--text); white-space: pre; overflow: auto;
+        font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.55;
+        tab-size: 2;
+      }
+      .edit-area.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+      .edit-area[hidden] { display: none; }
+      .codebar button.go {
+        color: var(--bg); background: var(--accent); border-color: var(--accent); font-weight: 600;
+      }
+      .codebar .note { flex: 1 1 100%; font-size: 11.5px; color: var(--warn); }
+      .codebar .note:empty { display: none; }
+      .viewer .cl.hitline .ln { background: rgba(229, 192, 123, 0.14); }
+      .y { color: #ffcb8b; }
+      .k { color: #c792ea; }
+      .s { color: #c3e88d; }
+      .c { color: #6b707c; font-style: italic; }
+      .n { color: #f78c6c; }
+      .f { color: #82aaf0; }
+      /* A name with a definition is followed by tapping it, which is the phone's F12. */
+      .viewer .f, .viewer .y { text-decoration: underline dotted rgba(255, 255, 255, 0.18); }
+
+      /* A phone: every row a little tighter, so the conversation gets the screen. */
+      @media (max-width: 519px) {
+        header { padding: calc(var(--top) + 8px) 12px 8px; gap: 8px; }
+        header h1 { font-size: 16px; }
+        .links { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; padding: 6px 12px; }
+        .links::-webkit-scrollbar { display: none; }
+        .links a { flex: none; }
+        .turns { padding: 12px 12px calc(var(--bottom) + 12px); gap: 14px; }
+        .turn.user { max-width: 90%; }
+        .composer { padding: 8px 10px calc(var(--bottom) + 8px); gap: 6px; }
+      }
+
+      /* The button that hides and shows the session list beside what is open. It only exists
+         where the list is beside it. */
+      header .side { display: none; font-size: 18px; line-height: 1; padding: 4px 8px 4px 0; color: var(--soft); }
+
+      /* A short screen, which is a phone on its side: the conversation needs every row, so
+         the header loses its second line and everything around the text gets thinner. */
+      @media (max-height: 500px) {
+        header { padding: calc(var(--top) + 4px) 12px 4px; gap: 8px; }
+        header h1 { font-size: 15px; }
+        header .sub { display: none; }
+        #chat .links { display: none; }
+        .chips { padding: 6px 12px; }
+        .find { padding-bottom: 6px; }
+        .find input { padding: 7px 10px; }
+        .card { padding: 9px 12px; }
+        .turns { padding: 10px 14px 10px; gap: 10px; }
+        .keys { padding: 5px 12px 0; }
+        .keys button { padding: 5px 10px; }
+        .composer { padding: 5px 10px calc(var(--bottom) + 5px); }
+        .composer textarea { padding: 7px 10px; max-height: 30vh; }
+        .composer .clip, .composer #send { width: 36px; height: 36px; font-size: 17px; }
+      }
+      /* Reading down a conversation on a phone, the links row steps aside; scrolling up brings
+         it back. */
+      body.reading #chat .links, body.reading #chat header .sub { display: none; }
+
+      /* Breakpoints: one column on a phone, two once there is room, and on a desktop the
+         text stops growing with the window because a 1500 px line cannot be read. */
+      @media (min-width: 520px) {
+        .cards { padding: 12px 16px calc(var(--bottom) + 24px); }
+        .turns { padding: 18px 18px calc(var(--bottom) + 16px); }
+      }
+      @media (min-width: 760px) {
+        body.two { display: flex; }
+        body.two #list { display: flex; width: 340px; flex: none; border-right: 1px solid var(--line); }
+        body.two.alone #list { width: 100%; border-right: 0; }
+        body.two .screen.on { flex: 1; min-width: 0; }
+        body.two .back { display: none; }
+        body.two header .side { display: block; }
+        /* Hidden list: what is open takes the whole width. The list screen itself still shows. */
+        body.two.nolist:not(.alone) #list { display: none; }
+        body.two.alone .cards { max-width: 900px; margin: 0 auto; width: 100%; }
+        /* A pointer gets hover; a thumb never sees these. */
+        .card:hover, .row:hover, .hit:hover, .chip:hover { background: var(--surface-hi); }
+        .sheet { align-items: center; justify-content: center; }
+        .sheet-card {
+          width: 520px; max-width: calc(100% - 48px); border-radius: 16px;
+          border: 1px solid var(--line); padding-bottom: 10px;
+        }
+      }
+      /* A phone on its side: the list beside the conversation, narrower, because the
+         conversation is what is read. */
+      @media (min-width: 760px) and (max-height: 500px) {
+        body.two #list { width: 280px; }
+      }
+      @media (min-width: 1100px) {
+        body.two #list { width: 380px; }
+        .turns, .composer, .tray, .notice { max-width: 980px; margin-left: auto; margin-right: auto; width: 100%; }
+        .turn.user { max-width: 70%; }
+      }
+      /* A mouse has a thin scrollbar; a phone has none to style. */
+      @media (hover: hover) {
+        .scroll::-webkit-scrollbar { width: 10px; height: 10px; }
+        .scroll::-webkit-scrollbar-thumb { background: #2f313b; border-radius: 6px; }
+        .scroll::-webkit-scrollbar-track { background: transparent; }
+      }
+
+      .tabs { display: flex; gap: 6px; padding: 8px 12px 0; }
+      .tabs button {
+        flex: 1; padding: 8px 0; border-radius: 10px; font-size: 13px;
+        background: var(--surface); border: 1px solid var(--line); color: var(--soft);
+      }
+      .tabs button.on { background: var(--surface-hi); color: var(--text); border-color: #3d4050; }
+      .add { color: var(--ok); }
+      .del { color: var(--danger); }
+      .hunk { color: var(--accent); background: rgba(130, 170, 240, 0.08); }
+      .meta { color: var(--faint); }
+
+      /* The token gate */
+      .gate { margin: auto; padding: 24px; max-width: 420px; }
+      .gate h2 { font-size: 18px; margin: 0 0 8px; }
+      .gate p { color: var(--soft); font-size: 14px; }
+      .gate input {
+        width: 100%; margin: 14px 0; padding: 12px; border-radius: 12px;
+        background: var(--surface); color: var(--text); border: 1px solid var(--line);
+        font-family: ui-monospace, monospace; font-size: 13px;
+      }
+      .gate button { width: 100%; padding: 13px; border-radius: 12px; background: var(--accent); color: #11131a; font-weight: 600; }
+    </style>
+  </head>
+  <body>
+    <!-- Nothing is reachable without the token, so this is the first screen when it is missing. -->
+    <section id="gate" class="screen">
+      <div class="gate">
+        <h2>Entrá con tu token</h2>
+        <p>
+          Es el que imprime <span class="mono">hangar phone</span> en la laptop. Lo pego una vez y
+          queda guardado en este teléfono.
+        </p>
+        <input id="token-input" type="text" inputmode="latin" autocomplete="off"
+               spellcheck="false" placeholder="token" />
+        <button id="token-save">Guardar</button>
+      </div>
+    </section>
+
+    <section id="list" class="screen">
+      <header>
+        <div class="grow">
+          <h1>Hangar</h1>
+          <div class="sub" id="list-sub">conectando…</div>
+        </div>
+        <button class="link" id="start">＋</button>
+        <button class="link" id="bell">🔔</button>
+        <div class="pulse" id="pulse"></div>
+      </header>
+      <div class="account-bar" id="account-bar" hidden>
+        <span class="grow" id="account-count"></span>
+        <button id="account-all">Usar la sugerida en todas</button>
+      </div>
+      <div class="bar">
+        <div class="chips" id="chips"></div>
+        <div class="find">
+          <input id="find" type="search" inputmode="search" autocomplete="off" spellcheck="false"
+                 placeholder="Buscar sesión, proyecto o rama" />
+          <button id="clear">Limpiar</button>
+        </div>
+      </div>
+      <div class="scroll"><div class="cards" id="cards"></div></div>
+    </section>
+
+    <section id="term" class="screen">
+      <header>
+        <button class="back" id="term-back">‹</button>
+        <div class="grow"><h1 id="term-title">Terminal</h1><div class="sub" id="term-sub"></div></div>
+        <div class="pulse" id="term-pulse"></div>
+      </header>
+      <div class="codebar">
+        <button id="term-more">más líneas</button>
+        <button id="term-wrap">ajustar</button>
+        <button id="term-size-down">A−</button>
+        <button id="term-size-up">A+</button>
+        <button id="term-end">al final</button>
+      </div>
+      <div class="scroll" id="term-scroll"><pre class="term" id="term-text"></pre></div>
+      <div class="keys" id="term-keys">
+        <button data-key="enter">Enter</button>
+        <button data-key="esc">Esc</button>
+        <button data-key="up">↑</button>
+        <button data-key="down">↓</button>
+        <button data-key="left">←</button>
+        <button data-key="right">→</button>
+        <button data-key="tab">Tab</button>
+        <button data-key="shift-tab">⇧Tab</button>
+        <button data-key="space">Espacio</button>
+        <button data-key="ctrl-c">^C</button>
+      </div>
+    </section>
+
+    <section id="notices" class="screen">
+      <header>
+        <button class="back" id="notices-back">‹</button>
+        <div class="grow"><h1>Avisos</h1><div class="sub" id="notices-sub"></div></div>
+      </header>
+      <div class="codebar">
+        <button id="notices-read">marcar leídos</button>
+        <button id="notices-clear">limpiar</button>
+        <button id="ring">Avisos del teléfono</button>
+      </div>
+      <div class="scroll"><div class="cards" id="notice-list"></div></div>
+    </section>
+
+    <section id="new" class="screen">
+      <header>
+        <button class="back" id="new-back">‹</button>
+        <div class="grow"><h1>Empezar</h1><div class="sub" id="new-sub">elegí dónde</div></div>
+      </header>
+      <div class="tabs">
+        <button id="tab-open" class="on">Sesión en un worktree</button>
+        <button id="tab-branch">Worktree nuevo</button>
+        <button id="tab-chat">Chat libre</button>
+      </div>
+      <div class="find">
+        <input id="new-find" type="search" autocomplete="off" spellcheck="false"
+               placeholder="Filtrar por proyecto o rama" />
+      </div>
+      <div class="scroll"><div class="rows" id="new-rows"></div></div>
+    </section>
+
+    <section id="code" class="screen">
+      <header>
+        <button class="back" id="code-back">‹</button>
+        <div class="grow">
+          <h1 id="code-title">Código</h1>
+          <div class="sub" id="code-sub"></div>
+        </div>
+      </header>
+      <div class="tabs">
+        <button id="tab-tree" class="on">Árbol</button>
+        <button id="tab-changes">Cambios</button>
+        <button id="tab-commits">Commits</button>
+      </div>
+      <div class="find" id="grep-row">
+        <input id="grep" type="search" inputmode="search" autocomplete="off" spellcheck="false"
+               placeholder="Buscar en el worktree" />
+        <button id="grep-clear">Limpiar</button>
+      </div>
+      <div class="crumb" id="crumb"></div>
+      <div class="scroll"><div class="rows" id="rows"></div></div>
+    </section>
+
+    <section id="file" class="screen">
+      <header>
+        <button class="back" id="file-back">‹</button>
+        <div class="grow">
+          <h1 id="file-title">…</h1>
+          <div class="sub" id="file-sub"></div>
+        </div>
+        <button class="link" id="file-wrap">ajustar</button>
+      </header>
+      <div class="codebar" id="file-tools">
+        <input id="file-find" type="search" autocomplete="off" spellcheck="false" placeholder="Buscar en el archivo" />
+        <span class="count" id="find-count"></span>
+        <button id="find-prev">↑</button>
+        <button id="find-next">↓</button>
+        <button id="size-down">A−</button>
+        <button id="size-up">A+</button>
+        <button id="file-copy">copiar</button>
+        <button id="file-edit">editar</button>
+      </div>
+      <div class="codebar" id="edit-tools" hidden>
+        <input id="edit-find" type="search" autocomplete="off" spellcheck="false" placeholder="Buscar" />
+        <input id="edit-with" type="text" autocomplete="off" spellcheck="false" placeholder="Reemplazar con" />
+        <button id="edit-all">reemplazar</button>
+        <button id="edit-size-down">A−</button>
+        <button id="edit-size-up">A+</button>
+        <button id="edit-save" class="go">guardar</button>
+        <button id="edit-leave">salir</button>
+        <span class="note" id="edit-note"></span>
+      </div>
+      <div class="scroll" id="file-scroll"><div class="viewer" id="viewer"></div></div>
+      <textarea id="edit-area" class="edit-area" hidden spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+    </section>
+
+    <div class="sheet" id="sheet" hidden>
+      <div class="veil" id="veil"></div>
+      <div class="sheet-card">
+        <h3 id="sheet-title"></h3>
+        <div id="sheet-acts"></div>
+      </div>
+    </div>
+
+    <section id="chat" class="screen">
+      <header>
+        <button class="back" id="back">‹</button>
+        <div class="grow">
+          <h1 id="chat-title">…</h1>
+          <div class="sub" id="chat-sub"></div>
+        </div>
+        <button class="link" id="chat-term">Terminal</button>
+        <button class="link" id="chat-code">Código</button>
+        <div class="pulse" id="chat-pulse"></div>
+      </header>
+      <div class="links" id="chat-links" hidden></div>
+      <div class="wrapper">
+        <div class="scroll" id="chat-scroll">
+          <div class="more" id="more" hidden><button id="more-go">Ver más atrás</button></div>
+          <div class="turns" id="turns"></div>
+          <div class="turns pending-box" id="pending"></div>
+        </div>
+        <button class="jump" id="jump" hidden>↓</button>
+      </div>
+      <div class="notice" id="chat-note" hidden></div>
+      <div class="account" id="account" hidden></div>
+      <div class="keys" id="keys" hidden>
+        <button class="see" id="asking-open" title="La terminal muestra algo que no está en la conversación">Ver terminal</button>
+        <button data-key="enter">Enter</button>
+        <button data-key="esc">Esc</button>
+        <button data-key="up">↑</button>
+        <button data-key="down">↓</button>
+        <button data-key="tab">Tab</button>
+        <button data-key="shift-tab">⇧Tab</button>
+        <button data-key="ctrl-c">^C</button>
+      </div>
+      <div class="tray" id="tray" hidden>
+        <img id="tray-thumb" alt="" />
+        <div class="what" id="tray-what"></div>
+        <button class="drop" id="tray-drop">Quitar</button>
+      </div>
+      <div class="composer">
+        <button class="clip" id="clip" title="Adjuntar o comandos">＋</button>
+        <button class="clip" id="mic" title="Dictar" hidden>🎤</button>
+        <input id="file" type="file" accept="image/*" hidden />
+        <input id="any" type="file" hidden />
+        <textarea id="say" rows="1" placeholder="Escribile al agente…"></textarea>
+        <button id="send" aria-label="Enviar">↑</button>
+      </div>
+    </section>
+
+    <script>
+      // The token arrives once in the link and lives in this phone from then on.
+      const KEY = "hangar.token";
+      const url = new URL(location.href);
+      const fromLink = url.searchParams.get("t");
+      if (fromLink) {
+        try { localStorage.setItem(KEY, fromLink); } catch (e) {}
+        url.searchParams.delete("t");
+        history.replaceState(null, "", url.pathname + url.hash);
+      }
+      let token = "";
+      try { token = localStorage.getItem(KEY) || ""; } catch (e) {}
+
+      const $ = (id) => document.getElementById(id);
+      const screens = {
+        gate: $("gate"), list: $("list"), chat: $("chat"),
+        code: $("code"), file: $("file"), new: $("new"), notices: $("notices"),
+        term: $("term"),
+      };
+      let current = "list";
+      const wide = window.matchMedia("(min-width: 760px)");
+      function show(name) {
+        current = name;
+        for (const [id, node] of Object.entries(screens)) node.classList.toggle("on", id === name);
+        // On a wide screen the list stays beside what is open instead of being replaced by it.
+        document.body.classList.toggle("two", name !== "gate");
+        document.body.classList.toggle("alone", name === "list");
+        if (name !== "gate" && name !== "list" && wide.matches) drawList();
+      }
+      wide.addEventListener("change", () => show(current));
+
+      async function api(path, options) {
+        const response = await fetch(path, {
+          ...options,
+          headers: { "X-Hangar-Token": token, "Content-Type": "application/json", ...(options || {}).headers },
+          cache: "no-store",
+        });
+        if (response.status === 401) { show("gate"); throw new Error("token"); }
+        if (!response.ok) throw new Error(await response.text());
+        return response.json();
+      }
+
+      $("token-save").onclick = () => {
+        token = $("token-input").value.trim();
+        try { localStorage.setItem(KEY, token); } catch (e) {}
+        route();
+        tick(true);
+      };
+
+      // Presentation
+      const STATES = { "needs-you": "te necesita", working: "trabajando", done: "listo", paused: "en pausa" };
+      const RANK = { "needs-you": 0, working: 1, done: 2, paused: 3 };
+
+      function age(ms) {
+        const s = Math.round(ms / 1000);
+        if (s < 60) return "ahora";
+        const m = Math.round(s / 60);
+        if (m < 60) return m + " min";
+        const h = Math.round(m / 60);
+        if (h < 24) return h + " h";
+        return Math.round(h / 24) + " d";
+      }
+
+      function clock(at) {
+        const when = new Date(at);
+        if (isNaN(when)) return "";
+        const today = new Date();
+        const sameDay = when.toDateString() === today.toDateString();
+        const hour = when.toLocaleTimeString("es", { hour: "2-digit", minute: "2-digit" });
+        return sameDay ? hour : when.toLocaleDateString("es", { day: "numeric", month: "short" }) + " " + hour;
+      }
+
+      // Text from an agent ends up inside quoted attributes too, so quotes are escaped as well.
+      function escape(text) {
+        return String(text ?? "").replace(
+          /[&<>"']/g,
+          (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]
+        );
+      }
+
+      // A link opens only a web page or an email, never a script.
+      function safeUrl(url) {
+        const text = String(url ?? "").trim();
+        return /^(https?:|mailto:)/i.test(text) ? text : "#";
+      }
+
+      // Markdown, as much of it as his agents actually write: headings, bold, lists, quotes,
+      // tables, links and fenced code. Written by hand because the page ships inside the binary.
+      let codeSeq = 0;
+      const codeKept = new Map();
+
+      function inline(text) {
+        let out = escape(text);
+        // Code spans are protected first: nothing inside them is markdown.
+        const spans = [];
+        out = out.replace(/`([^`]+)`/g, (_, code) => {
+          spans.push(code);
+          return "\u0000" + (spans.length - 1) + "\u0000";
+        });
+        // Markdown links and bare addresses in one pass, so a link already written is never
+        // scanned again and an address inside it cannot open a second tag. An address ends at
+        // a code span's placeholder, whose HTML would otherwise land inside the `href`.
+        const link = (href, label) => '<a href="' + href + '" target="_blank" rel="noreferrer">' + label + "</a>";
+        out = out
+          .replace(
+            /\[([^\]]+)\]\((https?:\/\/[^\s)\u0000]+)\)|(^|[\s(])(https?:\/\/[^\s<)\u0000]+)/g,
+            (_, label, href, before, bare) => (href ? link(href, label) : before + link(bare, bare))
+          )
+          .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+          .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s.,;:)]|$)/g, "$1<em>$2</em>")
+          .replace(/~~([^~]+)~~/g, "<s>$1</s>");
+        return out.replace(/\u0000(\d+)\u0000/g, (_, i) => {
+          const code = spans[Number(i)];
+          // A file named in a message opens where the tree opens it, one tap away.
+          // `code` was escaped with the rest of the line, quotes included, so it is attribute-safe.
+          if (namesAFile(code)) {
+            return '<a class="file" data-file="' + code + '">' + code + "</a>";
+          }
+          return "<code>" + code + "</code>";
+        });
+      }
+
+      // What counts as a file named in a message, kept in step with `md::path_in` on the
+      // desktop: a command has a space, a call has parentheses, a version has no letters in
+      // its suffix, and a branch name is not a path.
+      function namesAFile(said) {
+        const name = said.split(":")[0];
+        if (!name || name.length > 200) return false;
+        if (/[\s()\[\]{}=<>"'`,;]/.test(name)) return false;
+        if (/^https?:/.test(name) || name.includes("://")) return false;
+        const line = said.split(":")[1];
+        if (line !== undefined && line !== "" && !/^\d+$/.test(line)) return false;
+        const dot = name.lastIndexOf(".");
+        if (dot > 0) {
+          const suffix = name.slice(dot + 1);
+          return /^[a-z0-9]{1,8}$/i.test(suffix) && /[a-z]/i.test(suffix) && /[a-z]/i.test(name.slice(0, dot));
+        }
+        return /[a-z]/i.test(name) && (name.startsWith("/") || name.startsWith("./") || name.startsWith("~/") || name.endsWith("/"));
+      }
+
+      const PICTURE = /\.(png|jpe?g|webp|gif|heic)$/i;
+
+      // The pictures a message names, as one gallery, the way the desktop draws them.
+      function gallery(text) {
+        const found = String(text)
+          .split(/\s+/)
+          .map((word) => word.replace(/^[`("'\[]+|[`)"'\].,;:]+$/g, ""))
+          .filter((word) => PICTURE.test(word) && !/^https?:/.test(word))
+          .slice(0, 8);
+        if (!found.length || !open) return "";
+        return (
+          '<div class="shots">' +
+          found
+            .map(
+              (path) =>
+                '<a class="shot" target="_blank" rel="noopener" href="' + pictureUrl(path) + '">' +
+                '<img loading="lazy" src="' + pictureUrl(path) + '" alt="' + escape(path) + '"></a>'
+            )
+            .join("") +
+          "</div>"
+        );
+      }
+
+      function pictureUrl(path) {
+        return (
+          "/api/sessions/" + encodeURIComponent(open) + "/picture?path=" +
+          encodeURIComponent(path) + "&t=" + encodeURIComponent(token)
+        );
+      }
+
+      function codeBlock(language, body) {
+        const id = "c" + codeSeq++;
+        codeKept.set(id, body);
+        const painted = highlight(body, language).join("\n");
+        // Long lines are the norm in a terminal log, so wrapping is one tap away.
+        return (
+          '<div class="code"><div class="top"><span class="grow">' +
+          escape(language || "código") +
+          '</span><button data-wrap="' + id + '">ajustar</button>' +
+          '<button data-copy="' + id + '">copiar</button></div>' +
+          '<pre id="' + id + '">' + painted + "</pre></div>"
+        );
+      }
+
+      function table(rows) {
+        const cells = (row) => row.replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+        const head = cells(rows[0]);
+        const body = rows.slice(2).map(cells);
+        return (
+          '<div class="wide"><table><thead><tr>' +
+          head.map((c) => "<th>" + inline(c) + "</th>").join("") +
+          "</tr></thead><tbody>" +
+          body
+            .map((row) => "<tr>" + row.map((c) => "<td>" + inline(c) + "</td>").join("") + "</tr>")
+            .join("") +
+          "</tbody></table></div>"
+        );
+      }
+
+      function render(text) {
+        const lines = String(text).replace(/\r/g, "").split("\n");
+        const out = [];
+        let i = 0;
+        while (i < lines.length) {
+          const line = lines[i];
+          const fence = line.match(/^\s*(```|~~~)\s*([a-zA-Z0-9+#._-]*)\s*$/);
+          if (fence) {
+            const body = [];
+            i++;
+            while (i < lines.length && !/^\s*(```|~~~)\s*$/.test(lines[i])) body.push(lines[i++]);
+            i++;
+            out.push(codeBlock(fence[2], body.join("\n")));
+            continue;
+          }
+          if (!line.trim()) { i++; continue; }
+          const heading = line.match(/^(#{1,3})\s+(.*)$/);
+          if (heading) {
+            const level = heading[1].length;
+            out.push("<h" + level + ">" + inline(heading[2]) + "</h" + level + ">");
+            i++;
+            continue;
+          }
+          if (/^\s*([-*_])\1{2,}\s*$/.test(line)) { out.push("<hr />"); i++; continue; }
+          // His closing footer: the two lines he looks for first.
+          if (/^\s*(📍|⏭️)/.test(line)) {
+            const foot = [];
+            while (i < lines.length && /^\s*(📍|⏭️)/.test(lines[i])) foot.push(lines[i++]);
+            out.push('<div class="foot">' + foot.map((l) => "<div>" + inline(l) + "</div>").join("") + "</div>");
+            continue;
+          }
+          if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1] || "")) {
+            const rows = [];
+            while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(lines[i++].trim());
+            out.push(table(rows));
+            continue;
+          }
+          if (/^\s*>/.test(line)) {
+            const quote = [];
+            while (i < lines.length && /^\s*>/.test(lines[i])) quote.push(lines[i++].replace(/^\s*>\s?/, ""));
+            out.push("<blockquote>" + quote.map(inline).join("<br />") + "</blockquote>");
+            continue;
+          }
+          // Both bullet shapes he uses: "- " for short items and "• " for wrapped paragraphs.
+          if (/^\s*([-*+]|•)\s+/.test(line)) {
+            const items = [];
+            while (i < lines.length) {
+              const item = lines[i].match(/^\s*([-*+]|•)\s+(.*)$/);
+              if (item) { items.push(item[2]); i++; continue; }
+              // A wrapped line belongs to the item above it; a blank line does not end the list.
+              if (/^\s+\S/.test(lines[i]) && items.length) { items[items.length - 1] += " " + lines[i].trim(); i++; continue; }
+              if (!lines[i].trim() && /^\s*([-*+]|•)\s+/.test(lines[i + 1] || "")) { i++; continue; }
+              break;
+            }
+            out.push("<ul>" + items.map((item) => "<li>" + inline(item) + "</li>").join("") + "</ul>");
+            continue;
+          }
+          if (/^\s*\d+[.)]\s+/.test(line)) {
+            const items = [];
+            while (i < lines.length) {
+              const item = lines[i].match(/^\s*\d+[.)]\s+(.*)$/);
+              if (item) { items.push(item[1]); i++; continue; }
+              if (/^\s+\S/.test(lines[i]) && items.length) { items[items.length - 1] += " " + lines[i].trim(); i++; continue; }
+              if (!lines[i].trim() && /^\s*\d+[.)]\s+/.test(lines[i + 1] || "")) { i++; continue; }
+              break;
+            }
+            out.push("<ol>" + items.map((item) => "<li>" + inline(item) + "</li>").join("") + "</ol>");
+            continue;
+          }
+          const paragraph = [];
+          while (i < lines.length && lines[i].trim() && !/^\s*(#{1,3}\s|>|```|~~~|[-*+]\s|•\s|\d+[.)]\s|\||📍|⏭️)/.test(lines[i])) {
+            paragraph.push(lines[i++]);
+          }
+          if (paragraph.length) out.push("<p>" + paragraph.map(inline).join("<br />") + "</p>");
+          else i++;
+        }
+        return out.join("");
+      }
+
+      // The session list, with the desktop's views as chips and its search as one box.
+      let sessions = [];
+      // Why a session is waiting for him, in the same words and the same order the window
+      // uses. The ladder itself is computed there, so both sides never disagree.
+      const WAITING = {
+        asked: "te necesita",
+        finished: "terminó, sin contestar",
+        unread: "sin leer",
+        stalled: "trabada",
+        asleep: "dormida",
+      };
+
+      const VIEWS = [
+        // The first chip, because it is the one he opens the app for: the work in hand. The
+        // window decides it, so this chip and the sidebar's attention mode hold the same rows.
+        { id: "attention", label: "atención", keep: (s) => s.inHand || s.account },
+        { id: "all", label: "todas", keep: () => true },
+        { id: "needs-you", label: "te necesita", keep: (s) => s.state === "needs-you" },
+        { id: "unread", label: "sin leer", keep: (s) => s.unread },
+        { id: "working", label: "trabajando", keep: (s) => s.state === "working" },
+        { id: "done", label: "listas", keep: (s) => s.state === "done" },
+        { id: "paused", label: "en pausa", keep: (s) => s.state === "paused" },
+        { id: "awake", label: "despiertas", keep: (s) => !s.asleep },
+      ];
+      let view = "attention";
+      // His saved views, as the window publishes them. They become chips after the built-in
+      // ones, with the same filtering the sidebar applies: states, unread, project, and the
+      // two "hide" switches. Grouping and sorting stay behind, because this is one flat list.
+      let saved = [];
+      function savedViews() {
+        return saved.map((v) => ({
+          id: "saved:" + v.name,
+          label: escape(v.name),
+          keep: (s) =>
+            (v.states.length === 0 || v.states.includes(s.state) || (v.unread && s.unread)) &&
+            (!v.project || s.project === v.project) &&
+            !(v.hideMain && s.main) &&
+            !(v.hideDetached && !s.branch),
+        }));
+      }
+      function allViews() {
+        return VIEWS.concat(savedViews());
+      }
+      let needle = "";
+      let hover = null;
+      // A phone that has never chosen opens on attention: that is what he opens the app for.
+      try { view = localStorage.getItem("hangar.view") || "attention"; } catch (e) {}
+
+      function matches(session) {
+        if (!needle) return true;
+        const hay = [session.title, session.project, session.branch].join(" ").toLowerCase();
+        // Every word has to appear somewhere, so "ave login" finds the login branch of ave.
+        return needle.split(/\s+/).filter(Boolean).every((word) => hay.includes(word));
+      }
+
+      function visible() {
+        const chips = allViews();
+        const keep = (chips.find((v) => v.id === view) || chips[0]).keep;
+        const kept = sessions.filter((s) => keep(s) && matches(s));
+        if (view === "attention") {
+          // The same three groups the desktop list uses, in the same order: te necesita,
+          // trabajando, and everything else, with the last thing said deciding inside each one.
+          // Ages are rounded down to five-minute steps so a card does not change place every
+          // time an agent writes a line.
+          const STEP = 5 * 60 * 1000;
+          const key = (x) => [
+            RANK[x.state] ?? 9,
+            Math.floor((x.quietMs == null ? Infinity : x.quietMs) / STEP),
+            x.id,
+          ];
+          return kept.sort((a, b) => {
+            const [one, two] = [key(a), key(b)];
+            for (let at = 0; at < one.length; at++) {
+              if (one[at] < two[at]) return -1;
+              if (one[at] > two[at]) return 1;
+            }
+            return 0;
+          });
+        }
+        return kept.sort(
+          (a, b) => (RANK[a.state] ?? 9) - (RANK[b.state] ?? 9) || a.idleMs - b.idleMs
+        );
+      }
+
+      function drawChips() {
+        const chips = $("chips");
+        chips.innerHTML = "";
+        for (const v of allViews()) {
+          const n = sessions.filter((s) => v.keep(s) && matches(s)).length;
+          const chip = document.createElement("button");
+          chip.className = "chip" + (v.id === view ? " on" : "");
+          chip.innerHTML = v.label + '<span class="n">' + n + "</span>";
+          chip.onclick = () => {
+            view = v.id;
+            try { localStorage.setItem("hangar.view", view); } catch (e) {}
+            drawList();
+          };
+          chips.appendChild(chip);
+        }
+      }
+
+      function drawList() {
+        // After Hangar restarts every session it reopens stops on the account question, which
+        // only the terminal shows. The list says how many, and answers all of them at once.
+        const asking = sessions.filter((s) => s.account).length;
+        $("account-bar").hidden = !asking;
+        $("account-count").textContent =
+          asking === 1 ? "1 sesión espera que elijas cuenta" : asking + " sesiones esperan que elijas cuenta";
+        const needs = sessions.filter((s) => s.state === "needs-you").length;
+        const unread = sessions.filter((s) => s.unread).length;
+        const waiting = sessions.filter((s) => s.inHand).length;
+        $("list-sub").textContent =
+          sessions.length === 0
+            ? "ninguna sesión"
+            : view === "attention"
+            ? waiting + (waiting === 1 ? " en mano" : " en mano")
+            : [
+                needs + (needs === 1 ? " te necesita" : " te necesitan"),
+                unread + " sin leer",
+                sessions.length + " en total",
+              ].join(" · ");
+        // A view he deleted on the desktop would otherwise leave an empty list and no way out.
+        if (view.startsWith("saved:") && !saved.some((v) => "saved:" + v.name === view)) {
+          view = "all";
+        }
+        drawChips();
+        const shown = visible();
+        const cards = $("cards");
+        cards.innerHTML = "";
+        if (shown.length === 0) {
+          cards.innerHTML =
+            '<div class="empty">' +
+            (sessions.length === 0 ? "No hay sesiones abiertas en Hangar." : "Nada con este filtro.") +
+            "</div>";
+          return;
+        }
+        for (const session of shown) {
+          const card = document.createElement("div");
+          card.className =
+            "card " + (session.account ? "needs-you" : session.state) + (session.id === hover ? " hover" : "");
+          const place = [session.project, session.branch].filter(Boolean).join(" · ");
+          const open = document.createElement("button");
+          open.className = "body";
+          const pr = session.pr
+            ? ' · <span class="pr ' + escape(session.pr.state) + '">PR #' + escape(session.pr.number) +
+              " " + escape(session.pr.label) + "</span>"
+            : "";
+          // In attention mode the reason replaces the state, because the state is what hid it.
+          const why =
+            view === "attention" && session.waiting
+              ? ' · <span class="why">' + escape(WAITING[session.waiting] || session.waiting) +
+                "</span>"
+              : "";
+          open.innerHTML =
+            '<div class="name">' + escape(session.title) + "</div>" +
+            '<div class="meta">' + escape(place) +
+            (session.asleep && view !== "attention" ? " · dormida" : "") + why + pr + "</div>";
+          open.onclick = () => goTo("#s=" + session.id);
+          const right = document.createElement("button");
+          right.className = "right";
+          right.innerHTML =
+            (session.account
+              ? '<span class="state needs-you">elegí cuenta</span>'
+              : '<span class="state ' + escape(session.state) + '">' + escape(STATES[session.state] || session.state) + "</span>") +
+            '<span class="age">' +
+            age(session.quietMs == null ? session.idleMs : session.quietMs) +
+            (session.unread ? ' <span class="bell"></span>' : "") + "</span>";
+          right.onclick = () => goTo("#s=" + session.id);
+          const dots = document.createElement("button");
+          dots.className = "dots";
+          dots.textContent = "⋯";
+          dots.onclick = (event) => { event.stopPropagation(); openSheet(session); };
+          card.append(open, right, dots);
+          cards.appendChild(card);
+        }
+      }
+
+      $("find").addEventListener("input", (event) => {
+        needle = event.target.value.trim().toLowerCase();
+        drawList();
+      });
+      $("clear").onclick = () => {
+        needle = "";
+        $("find").value = "";
+        view = "all";
+        try { localStorage.setItem("hangar.view", view); } catch (e) {}
+        drawList();
+      };
+
+      // What the desktop does with a keystroke, as a tap.
+      function openSheet(session) {
+        $("sheet-title").textContent = session.title;
+        const acts = $("sheet-acts");
+        acts.innerHTML = "";
+        const add = (label, run, off) => {
+          const button = document.createElement("button");
+          button.textContent = label;
+          if (off) button.className = "off";
+          button.onclick = async () => { closeSheet(); await run(); };
+          acts.appendChild(button);
+        };
+        add("Abrir la conversación", async () => goTo("#s=" + session.id));
+        add("Ver la terminal", async () => goTo("#t=" + session.id));
+        add("Ver el código", async () => goTo("#c=" + session.id + ":"));
+        add("Ver los cambios", async () => goTo("#d=" + session.id));
+        add(
+          session.state === "paused" ? "Sacar de pausa" : "Poner en pausa",
+          () => setPaused(session.id, session.state !== "paused")
+        );
+        add(
+          session.unread ? "Marcar como leída" : "Marcar sin leer",
+          () => setUnread(session.id, !session.unread)
+        );
+        if (session.asleep) add("Despertar la sesión", () => wake(session.id));
+        add("Renombrar", async () => askRename(session));
+        add("Cerrar la sesión", async () => askClose(session), true);
+        add("Cancelar", async () => {}, true);
+        $("sheet").hidden = false;
+      }
+
+      // Renaming needs a box, so the sheet becomes one.
+      function askRename(session) {
+        $("sheet-title").textContent = "Nombre de la sesión";
+        const acts = $("sheet-acts");
+        acts.innerHTML = "";
+        const box = document.createElement("input");
+        box.className = "sheet-find";
+        box.value = session.title;
+        box.autocomplete = "off";
+        acts.appendChild(box);
+        const save = document.createElement("button");
+        save.textContent = "Guardar";
+        save.onclick = async () => {
+          closeSheet();
+          try {
+            await api("/api/sessions/" + session.id + "/rename", {
+              method: "POST",
+              body: JSON.stringify({ name: box.value.trim() }),
+            });
+          } catch (e) {}
+          tick(true);
+        };
+        const clear = document.createElement("button");
+        clear.textContent = "Volver al nombre automático";
+        clear.className = "off";
+        clear.onclick = () => { box.value = ""; save.click(); };
+        acts.append(save, clear);
+        $("sheet").hidden = false;
+        setTimeout(() => box.focus(), 60);
+      }
+
+      // Closing hangs up the shell, so it is asked twice and never on the first tap.
+      function askClose(session) {
+        $("sheet-title").textContent = "¿Cerrar " + session.title + "?";
+        const acts = $("sheet-acts");
+        acts.innerHTML = "";
+        const warn = document.createElement("button");
+        warn.className = "off";
+        warn.textContent = "Se corta el agente y lo que esté corriendo adentro.";
+        const yes = document.createElement("button");
+        yes.textContent = "Sí, cerrarla";
+        yes.style.color = "var(--danger)";
+        yes.onclick = async () => {
+          closeSheet();
+          try {
+            await api("/api/sessions/" + session.id + "/close", { method: "POST" });
+          } catch (e) {}
+          if (open === session.id) goTo("");
+          tick(true);
+        };
+        const no = document.createElement("button");
+        no.textContent = "No";
+        no.onclick = closeSheet;
+        acts.append(warn, yes, no);
+        $("sheet").hidden = false;
+      }
+      function closeSheet() { $("sheet").hidden = true; }
+      $("veil").onclick = closeSheet;
+
+      async function setUnread(id, unread) {
+        const session = sessions.find((s) => s.id === id);
+        if (session) session.unread = unread;  // the tick confirms it; the thumb should not wait
+        drawList();
+        try {
+          await api("/api/sessions/" + id + "/unread", {
+            method: "POST",
+            body: JSON.stringify({ unread }),
+          });
+        } catch (e) {}
+      }
+
+      async function setPaused(id, paused) {
+        try {
+          await api("/api/sessions/" + id + "/pause", {
+            method: "POST",
+            body: JSON.stringify({ paused }),
+          });
+        } catch (e) {}
+        tick(true);
+      }
+
+      async function wake(id) {
+        try { await api("/api/sessions/" + id + "/wake", { method: "POST" }); } catch (e) {}
+        tick(true);
+      }
+
+      // The conversation
+      let open = null;
+      let turnsWanted = 60;
+      // What the phone holds of the open conversation: the server's fingerprint of it, and one
+      // node per group of turns, so a poll that brings one new message builds one node and an
+      // open step stays open.
+      let chatVersion = "";
+      const drawn = new Map();
+      let firstDraw = true;
+      function resetChat() {
+        chatVersion = "";
+        drawn.clear();
+        firstDraw = true;
+        turnsWanted = 60;
+        codeKept.clear();
+        $("turns").replaceChildren();
+        $("pending").replaceChildren();
+        pendingSays = [];
+        $("keys").hidden = true;
+        $("account").hidden = true;
+      }
+      // Every screen has an address, so the phone's back button walks back through them
+      // instead of leaving the app, and a link can point at one session or one file.
+      function goTo(hash) {
+        if (location.hash !== hash) history.pushState({}, "", hash || location.pathname);
+        route();
+      }
+      function route() {
+        const hash = location.hash;
+        let found;
+        if (!token) return show("gate");
+        if ((found = hash.match(/^#s=(.+)$/))) return openChat(found[1]);
+        if ((found = hash.match(/^#c=([^:]*):?([\s\S]*)$/)))
+          return openTree(found[1], decodeURIComponent(found[2] || ""));
+        if ((found = hash.match(/^#f=([^:]*):([\s\S]*)$/)))
+          return openFile(found[1], decodeURIComponent(found[2]));
+        if (hash === "#n") return openStart();
+        if (hash === "#i") return openNotices();
+        if ((found = hash.match(/^#t=(.+)$/))) return openTerm(found[1]);
+        if ((found = hash.match(/^#d=(.+)$/))) return openChanges(found[1]);
+        if ((found = hash.match(/^#g=(.+)$/))) return openCommits(found[1]);
+        if ((found = hash.match(/^#p=([^:]*):([\s\S]*)$/)))
+          return openPatch(found[1], decodeURIComponent(found[2]));
+        open = null;
+        show("list");
+        drawList();
+        tick(true);
+      }
+      window.addEventListener("popstate", route);
+
+      function openChat(id) {
+        if (open === id && current === "chat") return;
+        // Back from the terminal or the code of the same session: the conversation and his
+        // place in it are still there.
+        if (open !== id) {
+          if (open) saveDraft(open);
+          open = id;
+          resetChat();
+          say.value = readDraft(id);
+          fitSay();
+        }
+        $("chat-note").hidden = true;
+        const session = sessions.find((s) => s.id === id);
+        // Opening it is reading it, the same as on the desktop.
+        if (session && session.unread) setUnread(id, false);
+        $("chat-title").textContent = session ? session.title : "…";
+        $("chat-sub").textContent = session ? [session.project, session.branch].filter(Boolean).join(" · ") : "";
+        show("chat");
+        tick(true);
+      }
+      $("back").onclick = () => history.back();
+      $("code-back").onclick = () => history.back();
+      $("file-back").onclick = () => {
+        if (editing) {
+          leaveEdit();
+          return;
+        }
+        history.back();
+      };
+
+      // The ticket, the pull request and the repository: the links the window puts on the card,
+      // as real anchors so a long press can copy or share them.
+      function drawLinks(chat) {
+        const row = $("chat-links");
+        const links = chat.links || [];
+        row.innerHTML = links
+          .map(
+            (link) =>
+              '<a target="_blank" rel="noopener" href="' + escape(safeUrl(link.url)) + '">' +
+              escape(link.label) + "</a>"
+          )
+          .join("");
+        row.hidden = links.length === 0;
+      }
+
+      // What the agent thought and ran, closed. The outer row keeps a turn readable; each step
+      // inside opens on its own, because one tool's answer is what you came looking for.
+      function stepsBlock(steps, heading) {
+        if (!steps || !steps.length) return "";
+        const rows = steps.map((step) => {
+          if (step.kind === "thinking") {
+            const thought = step.text || "";
+            const peek = thought.split("\n")[0].slice(0, 70);
+            return (
+              '<details class="step"><summary>pensó · <span class="peek">' + escape(peek) +
+              "</span></summary>" + '<div class="said">' + render(thought) + "</div></details>"
+            );
+          }
+          const mark = step.failed ? '<span class="bad"> ✗</span>' : "";
+          const body =
+            (step.input ? codeBlock("json", step.input) : "") +
+            (step.result ? codeBlock("", step.result) : '<div class="peek">sin respuesta todavía</div>');
+          return (
+            '<details class="step' + (step.failed ? " failed" : "") + '">' +
+            '<summary class="mono">' + escape(step.summary || step.name || "herramienta") + mark +
+            "</summary>" +
+            body + "</details>"
+          );
+        });
+        const tools = steps.filter((step) => step.kind === "tool").length;
+        const thoughts = steps.length - tools;
+        const said = [
+          tools ? tools + (tools === 1 ? " herramienta" : " herramientas") : "",
+          thoughts ? thoughts + (thoughts === 1 ? " pensamiento" : " pensamientos") : "",
+        ].filter(Boolean).join(" · ");
+        return (
+          '<details class="tools"><summary>' + (heading ? heading + " · " : "") + said +
+          "</summary>" + rows.join("") + "</details>"
+        );
+      }
+
+      // The account question the `claude` wrapper asks before starting: its choices and the
+      // one Enter takes, read from the lines it drew.
+      function accountChoices(screen) {
+        const choices = [...(screen || "").matchAll(/(\d)\) ([\w-]+)/g)].map((m) => ({ digit: m[1], name: m[2] }));
+        const fallback = (screen || "").match(/\[Enter\] = ([\w-]+)/);
+        return { choices, suggested: fallback ? fallback[1] : "" };
+      }
+      async function answerAccount(id, digit) {
+        try {
+          if (digit) {
+            await api("/api/sessions/" + id + "/say", { method: "POST", body: JSON.stringify({ text: digit }) });
+          } else {
+            await api("/api/sessions/" + id + "/key", { method: "POST", body: JSON.stringify({ key: "enter" }) });
+          }
+        } catch (e) {
+          note("No pude elegir la cuenta: " + e.message);
+        }
+        for (const wait of [400, 1500]) setTimeout(() => tick(true), wait);
+      }
+      function drawAccount(chat) {
+        const box = $("account");
+        box.hidden = !chat.account;
+        if (!chat.account) return;
+        const { choices, suggested } = accountChoices(chat.screen);
+        const buttons = (choices.length ? choices : [{ digit: "", name: suggested || "la sugerida" }])
+          .map((c) =>
+            '<button data-digit="' + escape(c.digit) + '" class="' + (c.name === suggested ? "main" : "") + '">' +
+            escape(c.name) + "</button>")
+          .join("");
+        box.innerHTML =
+          '<div class="what">Esta sesión espera que elijas con qué cuenta de Claude arrancar.</div>' +
+          '<div class="choices">' + buttons + "</div>";
+      }
+
+      // A run of turns that only ran tools is one line: on a phone they bury what was said.
+      function groupTurns(turns) {
+        const grouped = [];
+        for (const turn of turns) {
+          const quiet = !turn.text.trim();
+          const last = grouped[grouped.length - 1];
+          if (quiet && last && last.quiet) {
+            last.turns.push(turn);
+            continue;
+          }
+          grouped.push({ quiet, turns: [turn] });
+        }
+        return grouped;
+      }
+
+      // A tool's answer arrives on a later poll than its call, so the lengths of the steps are
+      // part of what says a turn changed: without them the answer would never be drawn.
+      function turnSignature(turn) {
+        return (
+          turn.at + ":" + turn.text.length + ":" +
+          (turn.steps || []).map((s) => (s.result || s.text || "").length).join(",")
+        );
+      }
+
+      function buildGroup(group) {
+        const node = document.createElement("div");
+        if (group.quiet && group.turns.length > 1) {
+          node.className = "turn agent";
+          node.innerHTML = stepsBlock(
+            group.turns.flatMap((t) => t.steps),
+            group.turns.length + " pasos del agente"
+          );
+          return node;
+        }
+        const turn = group.turns[0];
+        node.className = "turn " + turn.who;
+        const when = clock(turn.at);
+        node.innerHTML =
+          '<div class="who">' + (turn.who === "user" ? "vos" : "el agente") +
+            (when ? " · " + when : "") + "</div>" +
+          (turn.text ? '<div class="said">' + render(turn.text) + "</div>" : "") +
+          gallery(turn.text) +
+          stepsBlock(turn.steps, "");
+        return node;
+      }
+
+      // A new message is read from its first line, not from its last: the scroll stops where
+      // it begins. His own message is short, so after one of his the end is the place.
+      function readFrom(node) {
+        const scroll = $("chat-scroll");
+        if (!node || node.classList.contains("user")) {
+          scroll.scrollTop = scroll.scrollHeight;
+          return;
+        }
+        scroll.scrollTop = Math.max(0, node.offsetTop - 8);
+      }
+
+      // What never reaches a transcript (which account to use, a permission question, a
+      // session that has not written its first turn) is in the terminal. The conversation
+      // only says so, with the keys to answer and the way to look.
+      function drawAsking(chat) {
+        const asking = !!(chat.screen && chat.screen.trim()) && !chat.asleep;
+        $("keys").hidden = !asking;
+      }
+
+      function drawChat(chat) {
+        $("chat-title").textContent = chat.title;
+        $("chat-sub").innerHTML =
+          escape([chat.project, chat.branch].filter(Boolean).join(" · ")) +
+          ' · <span class="' + escape(chat.state) + '">' + escape(STATES[chat.state] || chat.state) + "</span>" +
+          (chat.asleep ? " · dormida" : "");
+        drawLinks(chat);
+        // Exactly as many turns as were asked for means there is probably more behind them.
+        $("more").hidden = chat.turns.length < turnsWanted || turnsWanted >= 400;
+        if (chat.note) note(chat.note);
+        $("say").disabled = false;
+        $("send").disabled = false;
+        drawAsking(chat);
+        drawAccount(chat);
+        settlePending(chat.turns);
+
+        const following = atEnd();
+        const box = $("turns");
+        const lastBefore = box.lastElementChild;
+        const nodes = [];
+        const kept = new Map();
+        for (const group of groupTurns(chat.turns)) {
+          const first = group.turns[0];
+          const key = first.who + first.at;
+          const signature = group.turns.map(turnSignature).join("|");
+          let entry = drawn.get(key);
+          if (!entry || entry.signature !== signature) {
+            const node = buildGroup(group);
+            // A group that grew keeps the steps he opened.
+            if (entry) {
+              const opened = [...entry.node.querySelectorAll("details")].map((d) => d.open);
+              node.querySelectorAll("details").forEach((d, i) => { if (opened[i]) d.open = true; });
+            }
+            entry = { signature, node };
+          }
+          kept.set(key, entry);
+          nodes.push(entry.node);
+        }
+        drawn.clear();
+        for (const [key, entry] of kept) drawn.set(key, entry);
+        const same =
+          nodes.length === box.children.length && nodes.every((node, i) => box.children[i] === node);
+        if (!same) box.replaceChildren(...nodes);
+
+        if (firstDraw) {
+          firstDraw = false;
+          readFrom(nodes[nodes.length - 1]);
+          return;
+        }
+        if (same || !following) return;
+        const at = nodes.indexOf(lastBefore);
+        const firstNew = at >= 0 ? nodes[at + 1] : null;
+        if (firstNew) readFrom(firstNew);
+        else $("chat-scroll").scrollTop = $("chat-scroll").scrollHeight;
+      }
+
+      $("more-go").onclick = () => {
+        turnsWanted = Math.min(400, turnsWanted + 120);
+        chatVersion = "";
+        $("more-go").textContent = "Leyendo…";
+        tick(true).then(() => ($("more-go").textContent = "Ver más atrás"));
+      };
+
+      // The way back to the end of a long conversation.
+      const chatScroll = $("chat-scroll");
+      function atEnd() {
+        return chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 120;
+      }
+      chatScroll.addEventListener("scroll", () => { $("jump").hidden = atEnd(); });
+      $("jump").onclick = () => {
+        chatScroll.scrollTo({ top: chatScroll.scrollHeight, behavior: "smooth" });
+      };
+
+      // Code blocks are rebuilt on every poll, so their buttons are handled by delegation.
+      $("turns").addEventListener("click", (event) => {
+        // A file named in a message: the same viewer the tree opens, without the tree.
+        const named = event.target.closest("[data-file]");
+        if (named && open) {
+          event.preventDefault();
+          openFile(open, named.dataset.file.split(":")[0]);
+          return;
+        }
+        const copy = event.target.closest("[data-copy]");
+        if (copy) {
+          const body = codeKept.get(copy.dataset.copy) || "";
+          navigator.clipboard?.writeText(body).then(
+            () => { copy.textContent = "copiado"; setTimeout(() => (copy.textContent = "copiar"), 1200); },
+            () => { copy.textContent = "no pude"; }
+          );
+          return;
+        }
+        const wrap = event.target.closest("[data-wrap]");
+        if (wrap) {
+          const pre = document.getElementById(wrap.dataset.wrap);
+          if (pre) {
+            const on = pre.classList.toggle("wrap");
+            wrap.textContent = on ? "sin ajuste" : "ajustar";
+          }
+        }
+      });
+
+      // A photo or a screenshot. It is shrunk here: a 4 MB camera file over mobile data is a
+      // wait for nothing, and the agent reads a 1600 px image just as well.
+      let pending = null;
+
+      function shrink(file) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = () => reject(new Error("no pude leer el archivo"));
+          reader.onload = () => {
+            const image = new Image();
+            image.onerror = () => resolve(reader.result);  // not decodable here: send it whole
+            image.onload = () => {
+              const limit = 1600;
+              const scale = Math.min(1, limit / Math.max(image.width, image.height));
+              if (scale === 1 && reader.result.length < 1.5e6) return resolve(reader.result);
+              const canvas = document.createElement("canvas");
+              canvas.width = Math.round(image.width * scale);
+              canvas.height = Math.round(image.height * scale);
+              canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+              resolve(canvas.toDataURL("image/jpeg", 0.85));
+            };
+            image.src = reader.result;
+          };
+          reader.readAsDataURL(file);
+        });
+      }
+
+      // One button, because a composer with five does not fit a thumb.
+      $("clip").onclick = () => {
+        $("sheet-title").textContent = "Mandar al agente";
+        const acts = $("sheet-acts");
+        acts.innerHTML = "";
+        const add = (label, run, off) => {
+          const button = document.createElement("button");
+          button.textContent = label;
+          if (off) button.className = "off";
+          button.onclick = () => { closeSheet(); run(); };
+          acts.appendChild(button);
+        };
+        add("Foto o imagen", () => $("file").click());
+        add("Cualquier archivo", () => $("any").click());
+        add("Comando o skill", openCommands);
+        add("Cancelar", () => {}, true);
+        $("sheet").hidden = false;
+      };
+
+      // Anything that is not an image goes up as it is, with its name.
+      $("any").addEventListener("change", async (event) => {
+        const file = event.target.files[0];
+        event.target.value = "";
+        if (!file || !open) return;
+        if (file.size > 9e6) return note("Ese archivo pesa demasiado para mandarlo así.");
+        note("Subiendo " + file.name + "…");
+        try {
+          const data = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onerror = () => reject(new Error("no pude leerlo"));
+            reader.onload = () => resolve(reader.result);
+            reader.readAsDataURL(file);
+          });
+          const answer = await api("/api/sessions/" + open + "/upload", {
+            method: "POST",
+            body: JSON.stringify({ data, name: file.name, text: say.value.trim() }),
+          });
+          say.value = "";
+          note(answer.waking ? "La sesión estaba dormida: la desperté." : "Archivo enviado.");
+          tick(true);
+        } catch (e) {
+          note("No pude subirlo: " + e.message);
+        }
+      });
+
+      // The slash commands and his skills, read from disk each time.
+      async function openCommands() {
+        $("sheet-title").textContent = "Comandos y skills";
+        const acts = $("sheet-acts");
+        acts.innerHTML = '<button class="off">Leyendo…</button>';
+        $("sheet").hidden = false;
+        try {
+          const found = await api("/api/sessions/" + open + "/commands");
+          acts.innerHTML = "";
+          const box = document.createElement("input");
+          box.className = "sheet-find";
+          box.placeholder = "Filtrar";
+          box.autocomplete = "off";
+          acts.appendChild(box);
+          const list = document.createElement("div");
+          list.className = "sheet-list";
+          acts.appendChild(list);
+          const draw = () => {
+            const needle = box.value.trim().toLowerCase();
+            list.innerHTML = "";
+            for (const command of found.commands) {
+              if (needle && !command.name.toLowerCase().includes(needle)) continue;
+              const button = document.createElement("button");
+              button.innerHTML =
+                escape(command.name) +
+                ' <span class="hintlabel">' + escape(command.what) + " · " + escape(command.where) + "</span>";
+              button.onclick = () => {
+                closeSheet();
+                say.value = command.name + " ";
+                say.focus();
+              };
+              list.appendChild(button);
+            }
+          };
+          box.addEventListener("input", draw);
+          draw();
+        } catch (e) {
+          acts.innerHTML = '<button class="off">' + escape(e.message) + "</button>";
+        }
+      }
+
+      // Dictation, where the phone offers it: the browser listens and fills the box.
+      const Listener = window.SpeechRecognition || window.webkitSpeechRecognition;
+      let listening = null;
+      if (Listener) $("mic").hidden = false;
+      $("mic").onclick = () => {
+        if (!Listener) return;
+        if (listening) { listening.stop(); return; }
+        const heard = new Listener();
+        heard.lang = "es-HN";
+        heard.continuous = true;
+        heard.interimResults = true;
+        const before = say.value;
+        heard.onresult = (event) => {
+          let text = "";
+          for (let i = event.resultIndex; i < event.results.length; i++) text += event.results[i][0].transcript;
+          say.value = (before ? before + " " : "") + text;
+          say.dispatchEvent(new Event("input"));
+        };
+        heard.onend = () => { listening = null; $("mic").classList.remove("live"); };
+        heard.onerror = () => { listening = null; $("mic").classList.remove("live"); };
+        heard.start();
+        listening = heard;
+        $("mic").classList.add("live");
+      };
+      $("file").addEventListener("change", async (event) => {
+        const file = event.target.files[0];
+        event.target.value = "";
+        if (!file) return;
+        try {
+          const data = await shrink(file);
+          pending = { data, name: file.name || "imagen" };
+          $("tray-thumb").src = data;
+          $("tray-what").textContent =
+            (file.name || "imagen") + " · " + Math.round((data.length * 0.75) / 1024) + " KB";
+          $("tray").hidden = false;
+          $("say").focus();
+        } catch (e) {
+          note("No pude preparar la imagen: " + e.message);
+        }
+      });
+      function dropImage() {
+        pending = null;
+        $("tray").hidden = true;
+        $("tray-thumb").removeAttribute("src");
+      }
+      $("tray-drop").onclick = dropImage;
+
+      function note(text) {
+        $("chat-note").hidden = !text;
+        $("chat-note").textContent = text || "";
+      }
+
+      // Starting work from the phone: a session on a worktree, or a worktree of its own.
+      let worktrees = [];
+      let freeChats = [];
+      let startMode = "open";
+
+      $("start").onclick = () => goTo("#n");
+      $("new-back").onclick = () => history.back();
+      $("tab-open").onclick = () => { startMode = "open"; drawStart(); };
+      $("tab-branch").onclick = () => { startMode = "branch"; drawStart(); };
+      $("tab-chat").onclick = () => { startMode = "chat"; drawStart(); };
+      $("new-find").addEventListener("input", drawStart);
+
+      async function openStart() {
+        show("new");
+        $("new-rows").innerHTML = '<div class="empty">Leyendo los repos…</div>';
+        try {
+          const [found, chats] = await Promise.all([api("/api/worktrees"), api("/api/chats")]);
+          worktrees = found.worktrees;
+          freeChats = chats.chats;
+          drawStart();
+        } catch (e) {
+          $("new-rows").innerHTML = '<div class="empty">' + escape(e.message) + "</div>";
+        }
+      }
+
+      function repos() {
+        const seen = new Map();
+        for (const tree of worktrees) {
+          if (!seen.has(tree.repoPath)) seen.set(tree.repoPath, tree.repo);
+        }
+        return [...seen].map(([path, name]) => ({ path, name }));
+      }
+
+      function drawStart() {
+        $("tab-open").classList.toggle("on", startMode === "open");
+        $("tab-branch").classList.toggle("on", startMode === "branch");
+        $("tab-chat").classList.toggle("on", startMode === "chat");
+        const needle = $("new-find").value.trim().toLowerCase();
+        const rows = $("new-rows");
+        rows.innerHTML = "";
+        if (startMode === "chat") return drawChats(needle);
+        if (startMode === "open") {
+          $("new-sub").textContent = worktrees.length + " worktrees en " + repos().length + " proyectos";
+          $("new-find").placeholder = "Filtrar por proyecto o rama";
+          let repo = "";
+          const shown = worktrees.filter((tree) =>
+            !needle || (tree.repo + " " + tree.dir + " " + tree.branch).toLowerCase().includes(needle)
+          );
+          if (!shown.length) rows.innerHTML = '<div class="empty">Nada con ese filtro.</div>';
+          for (const tree of shown) {
+            if (tree.repo !== repo) {
+              repo = tree.repo;
+              const head = document.createElement("div");
+              head.className = "crumb";
+              head.innerHTML = "<b>" + escape(repo) + "</b>";
+              rows.appendChild(head);
+            }
+            const row = document.createElement("button");
+            row.className = "row";
+            row.innerHTML =
+              '<span class="ico">' + (tree.main ? "★" : "▸") + "</span>" +
+              '<span class="nm">' + escape(tree.dir) + " — " + escape(tree.branch || "sin rama") + "</span>" +
+              (tree.taken ? '<span class="mk">abierta</span>' : "");
+            row.onclick = () => startSession(tree);
+            rows.appendChild(row);
+          }
+          return;
+        }
+        $("new-sub").textContent = "rama nueva desde la principal";
+        $("new-find").placeholder = "Nombre de la rama, por ejemplo tu-nombre/arreglo";
+        const branch = $("new-find").value.trim();
+        for (const repo of repos()) {
+          const row = document.createElement("button");
+          row.className = "row";
+          row.innerHTML =
+            '<span class="ico">+</span><span class="nm">' + escape(repo.name) + "</span>" +
+            (branch ? '<span class="mk">crear</span>' : "");
+          row.onclick = () => startBranch(repo, branch);
+          rows.appendChild(row);
+        }
+        const hint = document.createElement("div");
+        hint.className = "empty";
+        hint.textContent = branch
+          ? "Tocá el proyecto donde querés la rama " + branch + "."
+          : "Escribí el nombre de la rama y después tocá el proyecto.";
+        rows.appendChild(hint);
+      }
+
+      // Free chats: conversations outside any project, one folder each on the desktop.
+      function drawChats(needle) {
+        const rows = $("new-rows");
+        const name = $("new-find").value.trim();
+        $("new-sub").textContent = freeChats.length + " chats libres";
+        $("new-find").placeholder = "Nombre del chat nuevo, o filtrar los que hay";
+        if (name) {
+          const row = document.createElement("button");
+          row.className = "row";
+          row.innerHTML =
+            '<span class="ico">+</span><span class="nm">Nuevo chat: ' + escape(name) + "</span>" +
+            '<span class="mk">crear</span>';
+          row.onclick = () => startChat(name);
+          rows.appendChild(row);
+        }
+        const shown = freeChats.filter((chat) => !needle || chat.title.toLowerCase().includes(needle));
+        for (const chat of shown) {
+          const row = document.createElement("button");
+          row.className = "row";
+          row.innerHTML =
+            '<span class="ico">▸</span><span class="nm">' + escape(chat.title) + "</span>" +
+            (chat.taken ? '<span class="mk">abierta</span>' : "");
+          row.onclick = () => openChat(chat);
+          rows.appendChild(row);
+        }
+        if (!name && !shown.length) {
+          rows.innerHTML = '<div class="empty">Escribí un nombre para empezar un chat.</div>';
+        }
+      }
+
+      async function startChat(name) {
+        $("new-rows").innerHTML = '<div class="empty">Creando ' + escape(name) + "…</div>";
+        try {
+          await api("/api/chats", { method: "POST", body: JSON.stringify({ name }) });
+          await waitForNewSession();
+        } catch (e) {
+          $("new-rows").innerHTML = '<div class="empty">' + escape(e.message) + "</div>";
+        }
+      }
+
+      async function openChat(chat) {
+        $("new-rows").innerHTML = '<div class="empty">Abriendo ' + escape(chat.title) + "…</div>";
+        try {
+          await api("/api/chats/open", { method: "POST", body: JSON.stringify({ path: chat.path }) });
+          await waitForSession(chat.path);
+        } catch (e) {
+          $("new-rows").innerHTML = '<div class="empty">' + escape(e.message) + "</div>";
+        }
+      }
+
+      async function startSession(tree) {
+        $("new-rows").innerHTML = '<div class="empty">Abriendo la sesión…</div>';
+        try {
+          await api("/api/sessions", {
+            method: "POST",
+            body: JSON.stringify({ worktree: tree.path }),
+          });
+          await waitForSession(tree.path);
+        } catch (e) {
+          $("new-rows").innerHTML = '<div class="empty">' + escape(e.message) + "</div>";
+        }
+      }
+
+      async function startBranch(repo, branch) {
+        if (!branch) return;
+        $("new-rows").innerHTML = '<div class="empty">Creando ' + escape(branch) + "…</div>";
+        try {
+          await api("/api/worktrees", {
+            method: "POST",
+            body: JSON.stringify({ repo: repo.path, branch }),
+          });
+          // git fetches first, so this takes a few seconds and the session appears after it.
+          await waitForNewSession();
+        } catch (e) {
+          $("new-rows").innerHTML = '<div class="empty">' + escape(e.message) + "</div>";
+        }
+      }
+
+      // The window opens the session on its own tick, so the phone waits for it to show up.
+      async function waitForSession(path) {
+        const before = sessions.length;
+        for (let i = 0; i < 20; i++) {
+          await new Promise((r) => setTimeout(r, 500));
+          await tick(true);
+          const fresh = sessions.find((s) => s.cwd === path);
+          if (fresh) return goTo("#s=" + fresh.id);
+          if (sessions.length > before) return goTo("#s=" + newestSession().id);
+        }
+        goTo("");
+      }
+      async function waitForNewSession() {
+        const before = sessions.length;
+        for (let i = 0; i < 60; i++) {
+          await new Promise((r) => setTimeout(r, 1000));
+          await tick(true);
+          if (sessions.length > before) return goTo("#s=" + newestSession().id);
+        }
+        $("new-rows").innerHTML =
+          '<div class="empty">Sigue creándose. Volvé a la lista en un momento.</div>';
+      }
+      function newestSession() {
+        return [...sessions].sort((a, b) => a.idleMs - b.idleMs)[0];
+      }
+
+      // The worktree: the same tree the desktop shows, one tap deep at a time.
+      let treeSession = null;
+      let treePath = "";
+
+      async function openTree(id, path) {
+        treeSession = id;
+        treePath = path || "";
+        show("code");
+        markTab("tree");
+        headerFor(id, "Código");
+        drawCrumb();
+        $("rows").innerHTML = '<div class="empty">Leyendo…</div>';
+        try {
+          const tree = await api("/api/sessions/" + id + "/tree?path=" + encodeURIComponent(treePath));
+          drawTree(tree);
+        } catch (e) {
+          $("rows").innerHTML = '<div class="empty">' + escape(e.message) + "</div>";
+        }
+      }
+
+      function drawCrumb() {
+        const crumb = $("crumb");
+        crumb.innerHTML = "";
+        const parts = treePath ? treePath.split("/") : [];
+        const root = document.createElement("button");
+        root.innerHTML = "<b>raíz</b>";
+        root.onclick = () => goTo("#c=" + treeSession + ":");
+        crumb.appendChild(root);
+        let walked = "";
+        for (const part of parts) {
+          walked = walked ? walked + "/" + part : part;
+          const here = walked;
+          crumb.append(" / ");
+          const step = document.createElement("button");
+          step.innerHTML = "<b>" + escape(part) + "</b>";
+          step.onclick = () => goTo("#c=" + treeSession + ":" + encodeURIComponent(here));
+          crumb.appendChild(step);
+        }
+      }
+
+      function drawTree(tree) {
+        const rows = $("rows");
+        rows.innerHTML = "";
+        if (!tree.entries.length) {
+          rows.innerHTML = '<div class="empty">Carpeta vacía.</div>';
+          return;
+        }
+        for (const entry of tree.entries) {
+          const row = document.createElement("button");
+          row.className = "row" + (entry.dir ? " dir" : "") + (entry.secret ? " secret" : "");
+          row.innerHTML =
+            '<span class="ico">' + (entry.dir ? "▸" : "·") + "</span>" +
+            '<span class="nm">' + escape(entry.name) + "</span>" +
+            (entry.change ? '<span class="mk">' + escape(entry.change) + "</span>" : "") +
+            (entry.secret ? '<span class="mk">secreto</span>' : "");
+          row.onclick = () =>
+            entry.secret
+              ? null
+              : goTo(
+                  (entry.dir ? "#c=" : "#f=") + treeSession + ":" + encodeURIComponent(entry.path)
+                );
+          rows.appendChild(row);
+        }
+      }
+
+      function markTab(which) {
+        for (const [name, node] of [
+          ["tree", $("tab-tree")], ["changes", $("tab-changes")], ["commits", $("tab-commits")],
+        ]) {
+          node.classList.toggle("on", name === which);
+        }
+        $("grep-row").hidden = which !== "tree";
+        $("crumb").hidden = which !== "tree";
+      }
+      $("tab-tree").onclick = () => goTo("#c=" + treeSession + ":");
+      $("tab-changes").onclick = () => goTo("#d=" + treeSession);
+      $("tab-commits").onclick = () => goTo("#g=" + treeSession);
+
+      function headerFor(id, fallback) {
+        const session = sessions.find((s) => s.id === id);
+        $("code-title").textContent = session ? session.title : fallback;
+        $("code-sub").textContent = session
+          ? [session.project, session.branch].filter(Boolean).join(" · ")
+          : "";
+      }
+
+      // What this branch changed, committed or not, which is what the desktop's Cambios shows.
+      async function openChanges(id) {
+        treeSession = id;
+        show("code");
+        markTab("changes");
+        headerFor(id, "Cambios");
+        $("rows").innerHTML = '<div class="empty">Leyendo el diff…</div>';
+        try {
+          const changes = await api("/api/sessions/" + id + "/changes");
+          const rows = $("rows");
+          rows.innerHTML = "";
+          if (changes.note) rows.innerHTML = '<div class="empty">' + escape(changes.note) + "</div>";
+          if (!changes.files.length) {
+            rows.innerHTML = '<div class="empty">La rama no cambió nada todavía.</div>';
+            return;
+          }
+          for (const file of changes.files) {
+            const row = document.createElement("button");
+            row.className = "row";
+            row.innerHTML =
+              '<span class="ico ' + (file.status === "D" ? "del" : "add") + '">' + escape(file.status) + "</span>" +
+              '<span class="nm">' + escape(file.path) + "</span>";
+            row.onclick = () =>
+              goTo("#p=" + id + ":" + encodeURIComponent(file.path) + (file.untracked ? "&new=1" : ""));
+            rows.appendChild(row);
+          }
+        } catch (e) {
+          $("rows").innerHTML = '<div class="empty">' + escape(e.message) + "</div>";
+        }
+      }
+
+      // The branch's commits, and the files of the one he taps.
+      async function openCommits(id) {
+        treeSession = id;
+        show("code");
+        markTab("commits");
+        headerFor(id, "Commits");
+        $("rows").innerHTML = '<div class="empty">Leyendo el log…</div>';
+        try {
+          const log = await api("/api/sessions/" + id + "/commits");
+          const rows = $("rows");
+          rows.innerHTML = "";
+          if (!log.commits.length) {
+            rows.innerHTML = '<div class="empty">Sin commits en esta rama.</div>';
+            return;
+          }
+          for (const commit of log.commits) {
+            const row = document.createElement("button");
+            row.className = "hit";
+            row.innerHTML =
+              '<div class="what">' + escape(commit.subject) + "</div>" +
+              '<div class="where">' + escape(commit.short) + " · " + escape(commit.author) +
+              " · " + escape(commit.when) + "</div>";
+            row.onclick = () => showCommit(id, commit);
+            rows.appendChild(row);
+          }
+        } catch (e) {
+          $("rows").innerHTML = '<div class="empty">' + escape(e.message) + "</div>";
+        }
+      }
+
+      async function showCommit(id, commit) {
+        $("rows").innerHTML = '<div class="empty">Leyendo el commit…</div>';
+        try {
+          const detail = await api("/api/sessions/" + id + "/commits?sha=" + commit.sha);
+          const rows = $("rows");
+          rows.innerHTML = "";
+          const back = document.createElement("button");
+          back.className = "row";
+          back.innerHTML = '<span class="ico">‹</span><span class="nm">Volver a los commits</span>';
+          back.onclick = () => openCommits(id);
+          rows.appendChild(back);
+          const head = document.createElement("div");
+          head.className = "crumb";
+          head.textContent = commit.short + " · " + commit.subject;
+          rows.appendChild(head);
+          for (const file of detail.files) {
+            const row = document.createElement("button");
+            row.className = "row";
+            row.innerHTML =
+              '<span class="ico ' + (file.status === "D" ? "del" : "add") + '">' + escape(file.status) + "</span>" +
+              '<span class="nm">' + escape(file.path) + "</span>";
+            row.onclick = () =>
+              goTo("#p=" + id + ":" + encodeURIComponent(file.path) + "&sha=" + commit.sha);
+            rows.appendChild(row);
+          }
+        } catch (e) {
+          $("rows").innerHTML = '<div class="empty">' + escape(e.message) + "</div>";
+        }
+      }
+
+      // A diff, in the same viewer the files use.
+      async function openPatch(id, raw) {
+        const [path, ...rest] = raw.split("&");
+        const extras = new URLSearchParams(rest.join("&"));
+        show("file");
+        $("file-tools").hidden = true;
+        $("file-title").textContent = path.split("/").pop();
+        $("file-sub").textContent = extras.get("sha") ? "diff del commit" : "diff de la rama";
+        $("viewer").innerHTML = '<div class="empty">Leyendo el diff…</div>';
+        const query =
+          "path=" + encodeURIComponent(path) +
+          (extras.get("sha") ? "&sha=" + encodeURIComponent(extras.get("sha")) : "") +
+          (extras.get("new") ? "&new=1" : "");
+        try {
+          const found = await api("/api/sessions/" + id + "/patch?" + query);
+          const lines = (found.patch || "").split("\n");
+          const body = document.createElement("div");
+          body.className = "body";
+          body.innerHTML = lines
+            .map((line) => {
+              const kind =
+                line.startsWith("@@") ? "hunk" :
+                line.startsWith("+++") || line.startsWith("---") ? "meta" :
+                line.startsWith("+") ? "add" :
+                line.startsWith("-") ? "del" :
+                line.startsWith("diff ") || line.startsWith("index ") ? "meta" : "";
+              return '<div class="cl"><span class="tx ' + kind + '">' + (escape(line) || "&nbsp;") + "</span></div>";
+            })
+            .join("");
+          $("viewer").innerHTML = "";
+          $("viewer").appendChild(body);
+          $("file-sub").textContent = path + (found.truncated ? " · diff recortado" : "");
+          if (!found.patch) $("viewer").innerHTML = '<div class="empty">Sin diff para este archivo.</div>';
+        } catch (e) {
+          $("viewer").innerHTML = '<div class="empty">' + escape(e.message) + "</div>";
+        }
+      }
+
+      // Search inside the worktree, the desktop's F búsqueda.
+      let grepTimer = null;
+      $("grep").addEventListener("input", (event) => {
+        const needle = event.target.value.trim();
+        clearTimeout(grepTimer);
+        if (!needle) return openTree(treeSession, treePath);
+        grepTimer = setTimeout(() => runGrep(needle), 350);
+      });
+      $("grep-clear").onclick = () => {
+        $("grep").value = "";
+        openTree(treeSession, treePath);
+      };
+
+      async function runGrep(needle) {
+        if (!treeSession) return;
+        $("rows").innerHTML = '<div class="empty">Buscando…</div>';
+        try {
+          const [names, found] = await Promise.all([
+            api("/api/sessions/" + treeSession + "/find?q=" + encodeURIComponent(needle)),
+            api("/api/sessions/" + treeSession + "/grep?q=" + encodeURIComponent(needle)),
+          ]);
+          const rows = $("rows");
+          rows.innerHTML = "";
+          if (names.files.length) {
+            const head = document.createElement("div");
+            head.className = "crumb";
+            head.innerHTML = "<b>Archivos</b>";
+            rows.appendChild(head);
+            for (const file of names.files.slice(0, 12)) {
+              // The name first: a truncated path hides the only part that identifies the file.
+              const cut = file.path.lastIndexOf("/");
+              const row = document.createElement("button");
+              row.className = "hit";
+              row.innerHTML =
+                '<div class="what">' + escape(file.path.slice(cut + 1)) + "</div>" +
+                (cut > 0 ? '<div class="where">' + escape(file.path.slice(0, cut)) + "</div>" : "");
+              row.onclick = () => goTo("#f=" + treeSession + ":" + encodeURIComponent(file.path));
+              rows.appendChild(row);
+            }
+          }
+          if (found.error) rows.innerHTML += '<div class="empty">' + escape(found.error) + "</div>";
+          if (!found.hits.length && !names.files.length) {
+            rows.innerHTML = '<div class="empty">Sin resultados.</div>';
+            return;
+          }
+          if (found.hits.length) {
+            const head = document.createElement("div");
+            head.className = "crumb";
+            head.innerHTML = "<b>Dentro de los archivos</b>";
+            rows.appendChild(head);
+          }
+          for (const hit of found.hits) {
+            const row = document.createElement("button");
+            row.className = "hit";
+            row.innerHTML =
+              '<div class="what">' + escape(hit.text) + "</div>" +
+              '<div class="where">' + escape(hit.path) + ":" + hit.line + "</div>";
+            row.onclick = () =>
+              goTo("#f=" + treeSession + ":" + encodeURIComponent(hit.path) + "&l=" + hit.line);
+            rows.appendChild(row);
+          }
+          if (found.truncated) {
+            const more = document.createElement("div");
+            more.className = "empty";
+            more.textContent = "Hay más de " + found.hits.length + " resultados: afiná la búsqueda.";
+            rows.appendChild(more);
+          }
+        } catch (e) {
+          $("rows").innerHTML = '<div class="empty">' + escape(e.message) + "</div>";
+        }
+      }
+
+      // Colour, by walking the text instead of guessing with regexes: a string that holds a
+      // slash and a comment that holds a quote both survive, and a block comment or a template
+      // literal keeps its colour across lines.
+      const LANGS = {
+        ts: {
+          line: ["//"], block: true, template: true,
+          words: "abstract as async await break case catch class const constructor continue declare default delete do else enum export extends false finally for from function get if implements import in instanceof interface is keyof let new null of private protected public readonly return satisfies set static super switch this throw true try type typeof undefined var void while yield",
+          types: "string number boolean any unknown never object symbol bigint void Array Promise Record Partial Readonly Pick Omit Map Set Date RegExp Error",
+        },
+        rs: {
+          line: ["//"], block: true, template: false,
+          words: "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while",
+          types: "String str Vec Option Some None Result Ok Err Box Rc Arc RefCell HashMap PathBuf Path bool u8 u16 u32 u64 usize i8 i16 i32 i64 isize f32 f64",
+        },
+        py: {
+          line: ["#"], block: false, template: false,
+          words: "and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield",
+          types: "int str float bool list dict set tuple bytes object Exception",
+        },
+        sh: { line: ["#"], block: false, template: false, words: "if then else elif fi for while do done case esac function return export local source echo cd set unset", types: "" },
+        css: { line: [], block: true, template: false, words: "", types: "" },
+        json: { line: [], block: false, template: false, words: "true false null", types: "" },
+        plain: { line: [], block: false, template: false, words: "", types: "" },
+      };
+      LANGS.tsx = LANGS.ts; LANGS.js = LANGS.ts; LANGS.jsx = LANGS.ts; LANGS.mjs = LANGS.ts;
+      LANGS.cjs = LANGS.ts; LANGS.java = LANGS.ts; LANGS.go = LANGS.ts; LANGS.c = LANGS.ts;
+      LANGS.h = LANGS.ts; LANGS.cpp = LANGS.ts; LANGS.cs = LANGS.ts; LANGS.php = LANGS.ts;
+      LANGS.bash = LANGS.sh; LANGS.zsh = LANGS.sh; LANGS.yml = LANGS.sh; LANGS.yaml = LANGS.sh;
+      LANGS.toml = LANGS.sh; LANGS.scss = LANGS.css; LANGS.rust = LANGS.rs;
+      LANGS.python = LANGS.py; LANGS.typescript = LANGS.ts; LANGS.javascript = LANGS.ts;
+
+      const WORDS = new Map();
+      function lang(ext) {
+        const found = LANGS[(ext || "").toLowerCase()] || LANGS.plain;
+        if (!WORDS.has(found)) {
+          WORDS.set(found, {
+            words: new Set(found.words.split(" ").filter(Boolean)),
+            types: new Set((found.types || "").split(" ").filter(Boolean)),
+          });
+        }
+        return { rules: found, sets: WORDS.get(found) };
+      }
+
+      function piece(kind, text) {
+        const safe = escape(text);
+        return kind ? '<span class="' + kind + '">' + safe + "</span>" : safe;
+      }
+
+      // Returns one HTML string per line, keeping multi-line comments and templates coloured.
+      function highlight(text, ext) {
+        const { rules, sets } = lang(ext);
+        const lines = String(text).split("\n");
+        let inBlock = false;
+        let inTemplate = false;
+        return lines.map((line) => {
+          let out = "";
+          let i = 0;
+          while (i < line.length) {
+            if (inBlock) {
+              const end = line.indexOf("*/", i);
+              if (end === -1) { out += piece("c", line.slice(i)); i = line.length; }
+              else { out += piece("c", line.slice(i, end + 2)); i = end + 2; inBlock = false; }
+              continue;
+            }
+            if (inTemplate) {
+              const end = line.indexOf("`", i);
+              if (end === -1) { out += piece("s", line.slice(i)); i = line.length; }
+              else { out += piece("s", line.slice(i, end + 1)); i = end + 1; inTemplate = false; }
+              continue;
+            }
+            const rest = line.slice(i);
+            const comment = rules.line.find((mark) => rest.startsWith(mark));
+            if (comment) { out += piece("c", rest); break; }
+            if (rules.block && rest.startsWith("/*")) { inBlock = true; i += 2; out += piece("c", "/*"); continue; }
+            if (rules.template && rest[0] === "`") { inTemplate = true; i += 1; out += piece("s", "`"); continue; }
+            const quote = rest[0];
+            if (quote === '"' || quote === "'") {
+              let j = 1;
+              while (j < rest.length && rest[j] !== quote) j += rest[j] === "\\" ? 2 : 1;
+              out += piece("s", rest.slice(0, Math.min(j + 1, rest.length)));
+              i += Math.min(j + 1, rest.length);
+              continue;
+            }
+            if (/[0-9]/.test(quote) && !/[\w.]/.test(line[i - 1] || "")) {
+              const number = rest.match(/^[0-9][\w.]*/)[0];
+              out += piece("n", number);
+              i += number.length;
+              continue;
+            }
+            if (/[A-Za-z_$@#]/.test(quote)) {
+              const word = rest.match(/^[A-Za-z_$@#][\w$]*/)[0];
+              const after = rest.slice(word.length);
+              const kind = sets.words.has(word)
+                ? "k"
+                : sets.types.has(word) || /^[A-Z][a-zA-Z0-9]*$/.test(word)
+                  ? "y"
+                  : after.startsWith("(")
+                    ? "f"
+                    : "";
+              out += piece(kind, word);
+              i += word.length;
+              continue;
+            }
+            out += escape(quote);
+            i += 1;
+          }
+          return out || "&nbsp;";
+        });
+      }
+
+      // How code is read on a phone: wrap, size and the last file, all remembered.
+      let codeWrap = true;
+      let codeSize = 12;
+      try {
+        codeWrap = localStorage.getItem("hangar.wrap") !== "no";
+        codeSize = Number(localStorage.getItem("hangar.size")) || 12;
+      } catch (e) {}
+      let fileLines = [];
+      // The open file, kept because a save has to name the same path and send back the stamp it
+      // was read with. `whole` is false for a file shown cut off, which is never editable: saving
+      // the first 4000 lines would delete the rest.
+      let openedFile = { session: "", path: "", stamp: "", whole: false, writable: false };
+      let editing = false;
+
+      function paintCode() {
+        const viewer = $("viewer");
+        viewer.classList.toggle("wrap", codeWrap);
+        viewer.style.fontSize = codeSize + "px";
+        const area = $("edit-area");
+        area.classList.toggle("wrap", codeWrap);
+        area.style.fontSize = codeSize + "px";
+        $("file-wrap").textContent = codeWrap ? "sin ajuste" : "ajustar";
+        try {
+          localStorage.setItem("hangar.wrap", codeWrap ? "yes" : "no");
+          localStorage.setItem("hangar.size", String(codeSize));
+        } catch (e) {}
+      }
+
+      async function openFile(id, raw) {
+        const [path, lineAsked] = raw.split("&l=");
+        setEditing(false);
+        show("file");
+        $("file-title").textContent = path.split("/").pop();
+        $("file-sub").textContent = path;
+        $("file-tools").hidden = false;
+        $("viewer").innerHTML = '<div class="empty">Leyendo…</div>';
+        try {
+          const file = await api("/api/sessions/" + id + "/file?path=" + encodeURIComponent(path));
+          if (file.error) {
+            $("viewer").innerHTML = '<div class="empty">' + escape(file.error) + "</div>";
+            return;
+          }
+          const CAP = 4000;
+          fileLines = file.text.split("\n");
+          const shown = fileLines.slice(0, CAP);
+          const ext = (path.split(".").pop() || "").toLowerCase();
+          const coloured = highlight(shown.join("\n"), ext);
+          const body = document.createElement("div");
+          body.className = "body";
+          body.innerHTML = coloured
+            .map(
+              (line, i) =>
+                '<div class="cl" id="l' + (i + 1) + '"><span class="ln">' + (i + 1) +
+                '</span><span class="tx">' + line + "</span></div>"
+            )
+            .join("");
+          $("viewer").innerHTML = "";
+          $("viewer").appendChild(body);
+          if (fileLines.length > CAP) {
+            const more = document.createElement("div");
+            more.className = "empty";
+            more.textContent = "Muestro las primeras " + CAP + " de " + fileLines.length + " líneas.";
+            $("viewer").appendChild(more);
+          }
+          $("file-sub").textContent = path + " · " + fileLines.length + " líneas";
+          openedFile = {
+            session: id,
+            path,
+            stamp: file.stamp || "",
+            whole: fileLines.length <= CAP,
+            writable: file.writable !== false,
+          };
+          const canEdit = openedFile.whole && openedFile.writable && !!openedFile.stamp;
+          $("file-edit").hidden = !canEdit;
+          paintCode();
+          if (lineAsked) jumpToLine(Number(lineAsked));
+        } catch (e) {
+          $("viewer").innerHTML = '<div class="empty">' + escape(e.message) + "</div>";
+        }
+      }
+
+      function jumpToLine(number) {
+        const target = document.getElementById("l" + number);
+        if (!target) return;
+        for (const lit of document.querySelectorAll(".cl.lit")) lit.classList.remove("lit");
+        target.classList.add("lit");
+        target.scrollIntoView({ block: "center" });
+      }
+
+      // Tapping a line marks it, which is how a line is pointed at on a screen with no cursor.
+      // Tapping a coloured name follows it instead: those are the functions and types, which
+      // are the names worth following, and nothing else needs a gesture a thumb cannot make.
+      $("viewer").addEventListener("click", (event) => {
+        const name = event.target.closest(".f, .y");
+        if (name) {
+          define(name.textContent);
+          return;
+        }
+        const line = event.target.closest(".cl");
+        if (!line) return;
+        for (const lit of document.querySelectorAll(".cl.lit")) lit.classList.remove("lit");
+        line.classList.add("lit");
+      });
+
+      // Where a name is defined, the desktop's F12. The first lookup in a worktree builds the
+      // index, so it can take a moment; after that it answers at once.
+      async function define(word) {
+        if (!openedFile.session || editing) return;
+        const note = $("find-count");
+        const had = note.textContent;
+        note.textContent = "…";
+        try {
+          const found = await api(
+            "/api/sessions/" + openedFile.session + "/define?name=" + encodeURIComponent(word)
+          );
+          const hits = found.definitions || [];
+          note.textContent = had;
+          if (hits.length === 1) {
+            goTo("#f=" + openedFile.session + ":" + encodeURIComponent(hits[0].path) + "&l=" + hits[0].line);
+            return;
+          }
+          if (hits.length === 0) {
+            // Nothing by that name is defined here, so fall back to searching for it, which is
+            // what the desktop does when its index comes up empty.
+            treeSession = openedFile.session;
+            goTo("#c=" + openedFile.session + ":");
+            $("grep").value = word;
+            runGrep(word);
+            return;
+          }
+          // Several files define it, so the sheet lists them instead of guessing.
+          $("sheet-title").textContent = word;
+          const acts = $("sheet-acts");
+          acts.innerHTML = "";
+          for (const hit of hits) {
+            const go = document.createElement("button");
+            go.innerHTML =
+              "<b>" + escape(hit.kind) + " " + escape(word) + "</b><br>" +
+              '<span class="hintlabel">' + escape(hit.path) + ":" + hit.line + "</span>";
+            go.onclick = () => {
+              closeSheet();
+              goTo("#f=" + openedFile.session + ":" + encodeURIComponent(hit.path) + "&l=" + hit.line);
+            };
+            acts.appendChild(go);
+          }
+          $("sheet").hidden = false;
+        } catch (e) {
+          note.textContent = "";
+        }
+      }
+
+      $("file-wrap").onclick = () => { codeWrap = !codeWrap; paintCode(); };
+      $("size-up").onclick = () => { codeSize = Math.min(20, codeSize + 1); paintCode(); };
+      $("size-down").onclick = () => { codeSize = Math.max(9, codeSize - 1); paintCode(); };
+      $("file-copy").onclick = () => {
+        navigator.clipboard?.writeText(fileLines.join("\n")).then(
+          () => { $("file-copy").textContent = "copiado"; setTimeout(() => ($("file-copy").textContent = "copiar"), 1200); },
+          () => {}
+        );
+      };
+
+      // Editing: the field takes over the screen, and the reading bar is swapped for the one
+      // that saves. Leaving with changes asks first, because a phone's back button is one swipe.
+      function setEditing(on) {
+        editing = on;
+        $("edit-area").hidden = !on;
+        $("file-scroll").hidden = on;
+        $("edit-tools").hidden = !on;
+        $("file-tools").hidden = on;
+        if (!on) $("edit-note").textContent = "";
+      }
+
+      function startEdit() {
+        if (!openedFile.whole) return;
+        $("edit-area").value = fileLines.join("\n");
+        setEditing(true);
+        paintCode();
+      }
+
+      function dirty() {
+        return editing && $("edit-area").value !== fileLines.join("\n");
+      }
+
+      // Leaving with changes asks twice, the same way closing a session does: a modal dialog
+      // freezes the page, and a phone's back swipe is too easy to hit by accident.
+      let leaveArmed = 0;
+      function leaveEdit() {
+        if (dirty() && Date.now() > leaveArmed) {
+          leaveArmed = Date.now() + 4000;
+          $("edit-leave").textContent = "¿salir sin guardar?";
+          $("edit-note").textContent = "Tocá de nuevo para salir y perder los cambios.";
+          setTimeout(() => {
+            if (Date.now() > leaveArmed) return;
+            leaveArmed = 0;
+            $("edit-leave").textContent = "salir";
+            $("edit-note").textContent = "";
+          }, 4000);
+          return false;
+        }
+        leaveArmed = 0;
+        $("edit-leave").textContent = "salir";
+        setEditing(false);
+        return true;
+      }
+
+      async function saveEdit() {
+        const button = $("edit-save");
+        const text = $("edit-area").value;
+        button.disabled = true;
+        button.textContent = "guardando…";
+        try {
+          const reply = await api("/api/sessions/" + openedFile.session + "/save", {
+            method: "POST",
+            body: JSON.stringify({ path: openedFile.path, text, stamp: openedFile.stamp }),
+          });
+          openedFile.stamp = reply.stamp || openedFile.stamp;
+          fileLines = text.split("\n");
+          $("edit-note").textContent = "guardado";
+          setTimeout(() => ($("edit-note").textContent = ""), 1500);
+        } catch (e) {
+          // 409 is the one worth spelling out: the agent wrote the file while this tab was open.
+          $("edit-note").textContent = /cambió en disco/.test(e.message)
+            ? "El archivo cambió en disco. Copiá lo tuyo y volvé a abrirlo."
+            : e.message;
+        } finally {
+          button.disabled = false;
+          button.textContent = "guardar";
+        }
+      }
+
+      $("file-edit").onclick = startEdit;
+      $("edit-leave").onclick = leaveEdit;
+      $("edit-save").onclick = saveEdit;
+      $("edit-size-up").onclick = () => { codeSize = Math.min(20, codeSize + 1); paintCode(); };
+      $("edit-size-down").onclick = () => { codeSize = Math.max(9, codeSize - 1); paintCode(); };
+      // Find and replace, the `Ctrl+H` of the desktop editor: every occurrence, in one tap.
+      $("edit-all").onclick = () => {
+        const needle = $("edit-find").value;
+        if (!needle) return;
+        const area = $("edit-area");
+        const parts = area.value.split(needle);
+        area.value = parts.join($("edit-with").value);
+        $("edit-note").textContent = parts.length - 1 + " reemplazos";
+      };
+
+      // Search inside the open file, which is the one thing a phone cannot do by scrolling.
+      let marks = [];
+      let markAt = -1;
+      $("file-find").addEventListener("input", (event) => {
+        const needle = event.target.value.toLowerCase();
+        marks = [];
+        markAt = -1;
+        for (const line of document.querySelectorAll(".cl")) {
+          const hit = needle && line.textContent.toLowerCase().includes(needle);
+          line.classList.toggle("hitline", !!hit);
+          if (hit) marks.push(line);
+        }
+        $("find-count").textContent = needle ? marks.length + "" : "";
+        if (marks.length) stepMark(1);
+      });
+      function stepMark(by) {
+        if (!marks.length) return;
+        markAt = (markAt + by + marks.length) % marks.length;
+        marks[markAt].scrollIntoView({ block: "center" });
+        $("find-count").textContent = markAt + 1 + "/" + marks.length;
+      }
+      $("find-next").onclick = () => stepMark(1);
+      $("find-prev").onclick = () => stepMark(-1);
+
+      // A key goes straight into the terminal: Enter answers the account question, the arrows
+      // move through a menu, Esc backs out of one.
+      $("keys").addEventListener("click", async (event) => {
+        const key = event.target.closest("[data-key]");
+        if (!key || !open) return;
+        try {
+          await api("/api/sessions/" + open + "/key", {
+            method: "POST",
+            body: JSON.stringify({ key: key.dataset.key }),
+          });
+        } catch (e) {
+          note("No pude mandar esa tecla: " + e.message);
+        }
+        setTimeout(() => tick(true), 250);
+      });
+
+      // Sending
+      const say = $("say");
+      say.addEventListener("input", () => fitSay());
+      // What he sent shows at once, before the agent's transcript has it: typing it into the
+      // terminal and the transcript catching up take a few seconds he should not stare at.
+      let pendingSays = [];
+      function addPending(text, image) {
+        const node = document.createElement("div");
+        node.className = "turn user pending";
+        node.innerHTML =
+          '<div class="who">vos · enviando…</div>' +
+          '<div class="said">' + (text ? escape(text) : "") + (image ? (text ? "\n" : "") + "🖼 " + escape(image.name || "imagen") : "") + "</div>";
+        $("pending").appendChild(node);
+        const entry = { text, at: Date.now(), node };
+        pendingSays.push(entry);
+        const scroll = $("chat-scroll");
+        scroll.scrollTop = scroll.scrollHeight;
+        return entry;
+      }
+      // Its bubble goes when the transcript has the message, matched by its first words.
+      function settlePending(turns) {
+        const squash = (text) => text.replace(/\s+/g, " ").trim().slice(0, 60);
+        pendingSays = pendingSays.filter((entry) => {
+          if (entry.failed) return true;
+          const arrived = turns.some(
+            (t) =>
+              t.who === "user" &&
+              Date.parse(t.at) >= entry.at - 60000 &&
+              (!entry.text || squash(t.text).includes(squash(entry.text)))
+          );
+          if (arrived || Date.now() - entry.at > 120000) {
+            entry.node.remove();
+            return false;
+          }
+          return true;
+        });
+      }
+
+      function fitSay() {
+        say.style.height = "auto";
+        if (say.value) say.style.height = Math.min(say.scrollHeight, window.innerHeight * 0.4) + "px";
+      }
+      // What he was writing in each session stays when he goes to another one and back.
+      function draftKey(id) { return "hangar.draft." + id; }
+      function saveDraft(id) {
+        try {
+          if (say.value.trim()) localStorage.setItem(draftKey(id), say.value);
+          else localStorage.removeItem(draftKey(id));
+        } catch (e) {}
+      }
+      function readDraft(id) {
+        try { return localStorage.getItem(draftKey(id)) || ""; } catch (e) { return ""; }
+      }
+      say.addEventListener("input", () => { if (open) saveDraft(open); });
+
+      async function send() {
+        const text = say.value.trim();
+        if ((!text && !pending) || !open) return;
+        const id = open;
+        const image = pending;
+        const bubble = addPending(text, image);
+        say.value = "";
+        fitSay();
+        saveDraft(id);
+        dropImage();
+        note("");
+        try {
+          const answer = image
+            ? await api("/api/sessions/" + id + "/image", {
+                method: "POST",
+                body: JSON.stringify({ data: image.data, name: image.name, text }),
+              })
+            : await api("/api/sessions/" + id + "/say", {
+                method: "POST",
+                body: JSON.stringify({ text }),
+              });
+          bubble.node.querySelector(".who").textContent = "vos · enviado";
+          if (answer.waking) note("La sesión estaba dormida: la desperté y tu mensaje entra en unos segundos.");
+        } catch (e) {
+          bubble.failed = true;
+          bubble.node.classList.add("failed");
+          bubble.node.querySelector(".who").textContent = "vos · no se envió, tocá para reintentar";
+          bubble.node.onclick = () => {
+            bubble.node.remove();
+            pendingSays = pendingSays.filter((p) => p !== bubble);
+            if (!say.value.trim()) { say.value = text; fitSay(); }
+            say.focus();
+          };
+          note("No pude enviarlo: " + e.message);
+        }
+        // The message reaches the transcript a moment after the terminal gets it.
+        for (const wait of [300, 1200, 2600]) setTimeout(() => tick(true), wait);
+      }
+      $("send").onclick = send;
+      say.addEventListener("keydown", (event) => {
+        // A physical keyboard sends with Enter; on the phone Enter is a newline and the button sends.
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); send(); }
+      });
+
+      // The terminal. Only the window can read a terminal, so asking for one tells it to start
+      // reading that session on its tick, and this polls for what it published.
+      let termSession = null;
+      let termRows = 120;
+      let termWrap = false;
+      let termTimer = null;
+      let termSize = 11.5;
+
+      function paintTerm() {
+        const text = $("term-text");
+        text.classList.toggle("wrap", termWrap);
+        text.style.fontSize = termSize + "px";
+        $("term-wrap").textContent = termWrap ? "sin ajuste" : "ajustar";
+      }
+
+      function termEnd() {
+        const scroll = $("term-scroll");
+        scroll.scrollTop = scroll.scrollHeight;
+      }
+
+      async function openTerm(id) {
+        const fresh = termSession !== id;
+        termSession = id;
+        if (fresh) termRows = 120;
+        show("term");
+        const session = sessions.find((s) => s.id === id);
+        $("term-title").textContent = session ? session.title : "Terminal";
+        if (fresh) $("term-text").textContent = "Leyendo la terminal…";
+        paintTerm();
+        await readTerm(true);
+      }
+
+      async function readTerm(toEnd) {
+        if (!termSession || current !== "term") return;
+        try {
+          const found = await api(
+            "/api/sessions/" + termSession + "/screen?n=" + termRows
+          );
+          $("term-sub").textContent = found.asleep
+            ? "dormida · todavía no arrancó su shell"
+            : found.ready
+              ? termRows + " líneas"
+              : "esperando a la ventana…";
+          if (found.ready || found.text) {
+            // Replacing identical text would throw his place away on every poll.
+            if ($("term-text").textContent !== found.text) {
+              const scroll = $("term-scroll");
+              const atEnd =
+                scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 40;
+              $("term-text").textContent = found.text;
+              if (toEnd || atEnd) termEnd();
+            }
+          }
+          pulse(true);
+        } catch (e) {
+          $("term-sub").textContent = e.message;
+          pulse(false);
+        }
+      }
+
+      $("term-back").onclick = () => history.back();
+      $("term-end").onclick = termEnd;
+      $("term-wrap").onclick = () => { termWrap = !termWrap; paintTerm(); };
+      $("term-size-up").onclick = () => { termSize = Math.min(18, termSize + 1); paintTerm(); };
+      $("term-size-down").onclick = () => { termSize = Math.max(8, termSize - 1); paintTerm(); };
+      $("term-more").onclick = () => {
+        termRows = Math.min(400, termRows + 140);
+        $("term-more").hidden = termRows >= 400;
+        readTerm(false);
+      };
+
+      // The same ten keys the conversation offers, because answering a prompt is most of what
+      // a terminal is for from a phone.
+      $("term-keys").addEventListener("click", async (event) => {
+        const key = event.target.closest("[data-key]");
+        if (!key || !termSession) return;
+        try {
+          await api("/api/sessions/" + termSession + "/key", {
+            method: "POST",
+            body: JSON.stringify({ key: key.dataset.key }),
+          });
+        } catch (e) {
+          $("term-sub").textContent = "No pude mandar esa tecla: " + e.message;
+        }
+        setTimeout(() => readTerm(true), 300);
+      });
+
+      // The notifications panel, the desktop's `Ctrl+Shift+I`: the last fifty things a session
+      // did while he was looking elsewhere. The window keeps the list; this reads its copy.
+      let noticesUnread = 0;
+
+      async function openNotices() {
+        show("notices");
+        const list = $("notice-list");
+        try {
+          const found = await api("/api/notices");
+          noticesUnread = found.unread || 0;
+          paintBell();
+          $("notices-sub").textContent =
+            found.notices.length === 0
+              ? "nada por ahora"
+              : found.notices.length + " · " + noticesUnread + " sin leer";
+          list.innerHTML = "";
+          if (found.notices.length === 0) {
+            list.innerHTML = '<div class="empty">Nada por ahora.</div>';
+            return;
+          }
+          for (const notice of found.notices) {
+            const card = document.createElement("div");
+            card.className = "card " + notice.state;
+            const open = document.createElement("button");
+            open.className = "body";
+            open.innerHTML =
+              '<div class="name"' + (notice.read ? ' style="font-weight:500"' : "") + ">" +
+              escape(notice.summary) + "</div>" +
+              '<div class="meta">' + escape(notice.project) + "</div>";
+            open.onclick = () => goTo("#s=" + notice.session);
+            const right = document.createElement("button");
+            right.className = "right";
+            right.innerHTML =
+              '<span class="state ' + escape(notice.state) + '">' +
+              escape(STATES[notice.state] || notice.state) + "</span>" +
+              '<span class="age">' + age(Date.now() - notice.atMs) +
+              (notice.read ? "" : ' <span class="bell"></span>') + "</span>";
+            right.onclick = () => goTo("#s=" + notice.session);
+            card.append(open, right);
+            list.appendChild(card);
+          }
+        } catch (e) {
+          list.innerHTML = '<div class="empty">' + escape(e.message) + "</div>";
+        }
+      }
+
+      async function askNotices(what) {
+        try {
+          await api("/api/notices", { method: "POST", body: JSON.stringify({ do: what }) });
+        } catch (e) {}
+        // The window applies it on its next tick, so the list is read again a moment later.
+        setTimeout(openNotices, 700);
+      }
+
+      function paintBell() {
+        $("bell").textContent = noticesUnread > 0 ? "🔔 " + noticesUnread : "🔔";
+        $("bell").classList.toggle("hot", noticesUnread > 0);
+      }
+
+      $("bell").onclick = () => goTo("#i");
+      $("notices-back").onclick = () => history.back();
+      $("notices-read").onclick = () => askNotices("read");
+      $("notices-clear").onclick = () => askNotices("clear");
+
+      // The page can only ring while it is running, so this is the phone telling him
+      // a session turned, not a push from the laptop: that one still needs a key pair.
+      let ringing = false;
+      try { ringing = localStorage.getItem("hangar.ring") === "yes"; } catch (e) {}
+      let lastState = new Map();
+
+      function paintRing() {
+        const can = "Notification" in window;
+        $("ring").hidden = !can;
+        if (!can) return;
+        $("ring").textContent =
+          Notification.permission === "granted" && ringing
+            ? "avisos del teléfono ✓"
+            : "avisos del teléfono";
+      }
+
+      $("ring").onclick = async () => {
+        if (!("Notification" in window)) return;
+        if (Notification.permission !== "granted") {
+          const answer = await Notification.requestPermission();
+          if (answer !== "granted") return paintRing();
+          ringing = true;
+        } else {
+          ringing = !ringing;
+        }
+        try { localStorage.setItem("hangar.ring", ringing ? "yes" : "no"); } catch (e) {}
+        paintRing();
+      };
+
+      async function ring(session) {
+        const body = [session.project, session.branch].filter(Boolean).join(" · ");
+        const options = {
+          body,
+          tag: session.id,
+          icon: "/icon.svg",
+          badge: "/icon.svg",
+          data: { id: session.id },
+          vibrate: [40, 60, 40],
+        };
+        try {
+          const worker = await navigator.serviceWorker?.getRegistration();
+          if (worker) return worker.showNotification(session.title + " te necesita", options);
+          const notice = new Notification(session.title + " te necesita", options);
+          notice.onclick = () => { window.focus(); goTo("#s=" + session.id); };
+        } catch (e) {}
+      }
+
+      // Anything that turned to "te necesita" since the last poll, except the one he is reading.
+      function noticeTurns() {
+        const now = new Map(sessions.map((s) => [s.id, s.state]));
+        if (ringing && Notification.permission === "granted" && lastState.size) {
+          for (const session of sessions) {
+            const before = lastState.get(session.id);
+            if (before && before !== "needs-you" && session.state === "needs-you") {
+              if (!(current === "chat" && open === session.id)) ring(session);
+            }
+          }
+        }
+        lastState = now;
+        // The number on the icon of an installed app.
+        const waiting = sessions.filter((s) => s.state === "needs-you" || s.unread).length;
+        try {
+          if (waiting) navigator.setAppBadge?.(waiting);
+          else navigator.clearAppBadge?.();
+        } catch (e) {}
+      }
+
+      // Polling. Only what is on screen is asked for, and only while the page is visible.
+      function pulse(ok) {
+        for (const id of ["pulse", "chat-pulse", "term-pulse"]) {
+          $(id).classList.toggle("live", ok);
+          $(id).classList.toggle("lost", !ok);
+        }
+      }
+      let busy = false;
+      async function tick(force) {
+        if (!token) { show("gate"); return; }
+        if (busy && !force) return;
+        if (document.hidden && !force) return;
+        busy = true;
+        try {
+          const chatId = current === "chat" ? open : null;
+          const [list, chat] = await Promise.all([
+            api("/api/sessions"),
+            chatId
+              ? api("/api/sessions/" + chatId + "/chat?n=" + turnsWanted + "&known=" + chatVersion)
+              : null,
+          ]);
+          sessions = list.sessions;
+          saved = list.views || [];
+          noticesUnread = list.notices || 0;
+          paintBell();
+          noticeTurns();
+          // A link opened straight into the tree knows the id before it knows the session.
+          if (current === "code" && treeSession) {
+            const session = sessions.find((s) => s.id === treeSession);
+            if (session) {
+              $("code-title").textContent = session.title;
+              $("code-sub").textContent = [session.project, session.branch].filter(Boolean).join(" · ");
+            }
+          }
+          // On a wide screen the list is on screen even when it is not the current screen.
+          if (current === "list" || wide.matches) drawList();
+          if (current === "term" && termSession) await readTerm(false);
+          if (chat && !chat.same && current === "chat" && open === chatId) {
+            chatVersion = chat.version || "";
+            drawChat(chat);
+          }
+          pulse(true);
+        } catch (e) {
+          if (e.message !== "token") pulse(false);
+        } finally {
+          busy = false;
+        }
+      }
+
+      $("chat-code").onclick = () => { if (open) goTo("#c=" + open + ":"); };
+      $("chat-term").onclick = () => { if (open) goTo("#t=" + open); };
+      $("account").addEventListener("click", (event) => {
+        const pick = event.target.closest("button[data-digit]");
+        if (!pick || !open) return;
+        $("account").querySelectorAll("button").forEach((b) => (b.disabled = true));
+        answerAccount(open, pick.dataset.digit);
+      });
+      $("account-all").onclick = async () => {
+        const waiting = sessions.filter((s) => s.account);
+        $("account-all").disabled = true;
+        await Promise.all(waiting.map((s) => answerAccount(s.id, "")));
+        $("account-all").disabled = false;
+      };
+      $("asking-open").onclick = () => { if (open) goTo("#t=" + open); };
+
+      // The keyboard, for the same page open on a desktop browser.
+      document.addEventListener("keydown", (event) => {
+        const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName);
+        if (event.key === "Escape") {
+          if (!$("sheet").hidden) return closeSheet();
+          if (typing) return document.activeElement.blur();
+          if (current !== "list") history.back();
+          return;
+        }
+        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+          event.preventDefault();
+          goTo("");
+          setTimeout(() => $("find").focus(), 50);
+          return;
+        }
+        if (typing) return;
+        if (event.key === "\\" && wide.matches) {
+          event.preventDefault();
+          toggleList();
+          return;
+        }
+        if (event.key === "/") {
+          event.preventDefault();
+          if (current === "list") $("find").focus();
+          else if (current === "code") $("grep").focus();
+          else if (current === "file") $("file-find").focus();
+          return;
+        }
+        if (current === "list" && (event.key === "j" || event.key === "k")) {
+          const shown = visible();
+          if (!shown.length) return;
+          const at = shown.findIndex((s) => s.id === hover);
+          const next = Math.min(shown.length - 1, Math.max(0, at + (event.key === "j" ? 1 : -1)));
+          hover = shown[next].id;
+          drawList();
+          document.querySelector(".card.hover")?.scrollIntoView({ block: "nearest" });
+          return;
+        }
+        if (current === "list" && event.key === "Enter" && hover) goTo("#s=" + hover);
+        if (current === "list" && event.key === "n") goTo("#n");
+      });
+
+      // The session list beside what is open can be put away and brought back; the phone
+      // remembers which.
+      const NO_LIST = "hangar.nolist";
+      let noList = false;
+      try { noList = localStorage.getItem(NO_LIST) === "1"; } catch (e) {}
+      document.body.classList.toggle("nolist", noList);
+      function toggleList() {
+        noList = !noList;
+        document.body.classList.toggle("nolist", noList);
+        try { localStorage.setItem(NO_LIST, noList ? "1" : "0"); } catch (e) {}
+        if (!noList) drawList();
+      }
+      for (const header of document.querySelectorAll(".screen:not(#list):not(#gate) > header")) {
+        const side = document.createElement("button");
+        side.className = "side";
+        side.textContent = "☰";
+        side.title = "Mostrar u ocultar las sesiones (\\)";
+        side.onclick = toggleList;
+        header.prepend(side);
+      }
+
+      // Scrolling down to read puts the links row away; scrolling back up brings it.
+      let lastReadY = 0;
+      chatScroll.addEventListener("scroll", () => {
+        const y = chatScroll.scrollTop;
+        if (y > lastReadY + 40) {
+          document.body.classList.add("reading");
+          lastReadY = y;
+        } else if (y < lastReadY - 40 || y < 40) {
+          document.body.classList.remove("reading");
+          lastReadY = y;
+        }
+      }, { passive: true });
+
+      paintRing();
+      route();
+      tick(true);
+      // How often to ask depends on what is happening: a conversation being written to is worth
+      // two seconds, a quiet list is not worth more than ten.
+      function nextDelay() {
+        const here = sessions.find((s) => s.id === open);
+        if (current === "chat") return here && here.state === "working" ? 1800 : 3000;
+        if (current === "code" || current === "file") return 10000;
+        return sessions.some((s) => s.state === "working") ? 3000 : 8000;
+      }
+      (function loop() {
+        setTimeout(() => {
+          tick(false).finally(loop);
+        }, nextDelay());
+      })();
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(true); });
+
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.register("/sw.js").catch(() => {});
+      }
+    </script>
+  </body>
+</html>

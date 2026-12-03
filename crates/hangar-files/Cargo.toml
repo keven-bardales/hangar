@@ -1,0 +1,19 @@
+[package]
+name = "hangar-files"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+# The fuzzy matcher quick open shares with Ctrl+K, `read_dir`, git marks and the default branch.
+hangar-core.workspace = true
+# File-system events on Windows (ReadDirectoryChangesW), Linux (inotify) and macOS (FSEvents).
+notify = "8"
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,6 @@
+target/
+.linklibs/
+__pycache__/
+target-*/
+/.atl/
+/odd/

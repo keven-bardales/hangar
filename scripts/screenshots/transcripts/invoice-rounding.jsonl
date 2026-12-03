@@ -1,0 +1,4 @@
+{"type": "user", "message": {"role": "user", "content": "Invoices in EUR are off by one cent when they have more than 20 lines. Find out why and fix it."}}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "invoice/total.go"}}]}}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "package invoice\n\nfunc Total(lines []int64) int64 { ... }"}]}}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "The tax is rounded per line and then summed, so 23 lines can drift by a cent. Rounding once on the sum fixes it, but it changes the total of invoices already sent.\n\n**Should old invoices keep their total, or be recalculated?**"}]}}

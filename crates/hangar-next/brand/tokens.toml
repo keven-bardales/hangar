@@ -1,0 +1,225 @@
+# Hangar design tokens, read by the GPU client at startup.
+# DESIGN.md explains each value. Colors are "#RRGGBB" or "#RRGGBBAA" (sRGB, straight alpha).
+# Lengths are logical pixels at 100% scale; durations are milliseconds.
+
+schema = 1
+default_theme = "dark"
+
+[font.ui]
+family = "Inter"
+license = "OFL-1.1"
+weights = [400, 500, 600]
+italic = true
+fallback = ["Segoe UI Variable", "Segoe UI", "Cantarell", "Noto Sans", "sans-serif"]
+
+[font.mono]
+family = "JetBrains Mono"
+license = "OFL-1.1"
+weights = [400, 700]
+italic = true
+ligatures = false
+fallback = ["Cascadia Mono", "Consolas", "DejaVu Sans Mono", "Noto Sans Mono", "monospace"]
+
+[font.symbols]
+family = "Noto Sans Symbols 2"
+license = "OFL-1.1"
+
+# size, line_height, weight; mirrors src/typography.rs, which the views read
+[type]
+tiny    = { size = 10, line_height = 14, weight = 500 }
+micro   = { size = 11, line_height = 15, weight = 500 }
+small   = { size = 12, line_height = 17, weight = 400 }
+body    = { size = 13, line_height = 18, weight = 400 }
+strong  = { size = 13, line_height = 18, weight = 600 }
+read    = { size = 14, line_height = 23, weight = 400 }
+heading = { size = 16, line_height = 21, weight = 600 }
+title   = { size = 20, line_height = 26, weight = 600 }
+mono    = { size = 13, line_height = 18, weight = 400, family = "mono" }
+mono_ui = { size = 12, line_height = 16, weight = 400, family = "mono" }
+
+[space]
+scale = [2, 4, 6, 8, 12, 16, 20, 24, 32, 48]
+pane = 12
+terminal_y = 10
+terminal_x = 14
+
+[size]
+activitybar = 44
+sidebar = 370
+sidebar_min = 280
+sidebar_max = 520
+card_icon = 28
+hover_card = 440
+live_preview = 560
+options_popover = 600
+palette = 680
+tab = 34
+statusbar = 24
+row = 26
+control = 28
+icon = 16
+icon_activitybar = 20
+toast_width = 360
+
+[radius]
+xs = 3
+sm = 5
+md = 8
+lg = 12
+icon_ratio = 0.22
+
+[border]
+width = 1
+focus_width = 2
+focus_offset = 1
+
+[motion]
+instant = 80
+quick = 120
+panel = 160
+toast_in = 220
+toast_out = 160
+working_period = 2400
+working_min_opacity = 0.55
+needs_period = 1200
+needs_cycles = 3
+toast_dismiss = 5000
+# cubic-bezier control points (x1, y1, x2, y2)
+ease_standard = [0.2, 0.0, 0.0, 1.0]
+
+[theme.dark.bg]
+# A neutral black ramp, modeled on T3 Code: no blue in the surfaces, one step per layer.
+base = "#121212"
+panel = "#171717"
+elevated = "#1E1E1E"
+hover = "#242424"
+selected = "#2B2B2B"
+attention = "#2B2517"
+scrim = "#00000080"
+
+[theme.dark.border]
+subtle = "#1F1F1F"
+default = "#2B2B2B"
+strong = "#3D3D3D"
+focus = "#3B82F6"
+
+[theme.dark.text]
+primary = "#EDEDED"
+secondary = "#A8A8A8"
+tertiary = "#969696"
+disabled = "#5C5C5C"
+
+[theme.dark.accent]
+# The one blue: primary buttons, links, focus rings and the active item.
+default = "#3B82F6"
+hover = "#60A5FA"
+pressed = "#2563EB"
+on = "#121212"
+soft = "#3B82F624"
+
+[theme.dark.status]
+danger = "#F87171"
+on_danger = "#1A0B0B"
+on_needs = "#1A1306"
+
+[theme.dark.state]
+working = "#4FD18B"
+needs = "#F2B84B"
+done = "#A1A1AA"
+paused = "#A99BFF"
+
+[theme.dark.pr]
+open = "#4FD18B"
+draft = "#969696"
+merged = "#A99BFF"
+closed = "#F87171"
+
+[theme.dark.diff]
+hunk_bg = "#3B82F614"
+added_bg = "#4FD18B1A"
+added_fg = "#84E6B4"
+removed_bg = "#F871711A"
+removed_fg = "#FF9A94"
+
+[theme.dark.shadow]
+# y offset, blur radius, color
+e1 = { y = 4, blur = 16, color = "#00000066" }
+e2 = { y = 8, blur = 24, color = "#00000073" }
+e3 = { y = 16, blur = 48, color = "#0000008C" }
+
+[theme.dark.terminal]
+background = "#121212"
+foreground = "#E5E5E5"
+cursor = "#B4CBFF"
+selection = "#3A404D"
+ansi = [
+  "#1E1E1E", "#F87171", "#4FD18B", "#F2B84B", "#60A5FA", "#C79BFF", "#5CCFD6", "#D4D4D4",
+  "#808080", "#FF9A94", "#84E6B4", "#FFD27A", "#93C5FD", "#DBBDFF", "#8BE3E8", "#F5F5F5",
+]
+
+[theme.light.bg]
+base = "#FBFBFD"
+panel = "#F3F4F7"
+elevated = "#FFFFFF"
+hover = "#E9EBF0"
+selected = "#DFE4F0"
+attention = "#EAE6E3"
+scrim = "#1A1E2633"
+
+[theme.light.border]
+subtle = "#E6E8ED"
+default = "#D3D8E0"
+strong = "#B9C0CC"
+focus = "#2563EB"
+
+[theme.light.text]
+primary = "#1A1E26"
+secondary = "#4A5263"
+tertiary = "#586070"
+disabled = "#A0A7B4"
+
+[theme.light.accent]
+default = "#2563EB"
+hover = "#1D4ED8"
+pressed = "#1E40AF"
+on = "#FFFFFF"
+soft = "#2563EB1F"
+
+[theme.light.status]
+danger = "#BF3A3E"
+on_danger = "#FFFFFF"
+on_needs = "#FFFFFF"
+
+[theme.light.state]
+working = "#0F6B41"
+needs = "#7F4900"
+done = "#4C5668"
+paused = "#5A3DBF"
+
+[theme.light.pr]
+open = "#0F6B41"
+draft = "#586070"
+merged = "#5A3DBF"
+closed = "#BF3A3E"
+
+[theme.light.diff]
+hunk_bg = "#2563EB12"
+added_bg = "#0F6B411A"
+added_fg = "#0F6B41"
+removed_bg = "#BF3A3E1A"
+removed_fg = "#BF3A3E"
+
+[theme.light.shadow]
+e1 = { y = 4, blur = 16, color = "#1A1E261F" }
+e2 = { y = 8, blur = 24, color = "#1A1E2624" }
+e3 = { y = 16, blur = 48, color = "#1A1E262E" }
+
+[theme.light.terminal]
+background = "#FBFBFD"
+foreground = "#252A33"
+cursor = "#2563EB"
+selection = "#D6E2FB"
+ansi = [
+  "#1A1E26", "#BF3A3E", "#0F6B41", "#7F4900", "#2563EB", "#7A36B0", "#0A6577", "#586070",
+  "#626A7A", "#C0392F", "#16804F", "#9A5A00", "#1D4ED8", "#8F44CC", "#0A7486", "#252A33",
+]

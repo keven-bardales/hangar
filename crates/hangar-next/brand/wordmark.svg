@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 492 128" width="492" height="128">
+  <title>Hangar</title>
+  <!-- App icon at 128 px. -->
+  <g transform="scale(0.25)">
+    <rect x="4" y="4" width="504" height="504" rx="110" fill="#171717" stroke="#2B2B2B" stroke-width="8"/>
+    <path d="M112 429V257a144 144 0 0 1 288 0v172" fill="none" stroke="#EDEDED" stroke-width="60"/>
+    <rect x="218" y="271" width="76" height="158" rx="6" fill="#3B82F6"/>
+  </g>
+  <!-- "hangar" as monoline lowercase; h, n and r reuse the logo's arch. text.primary for dark backgrounds. -->
+  <g transform="translate(156 5)" fill="none" stroke="#EDEDED" stroke-width="10">
+    <path d="M5 4V84M5 59a20 20 0 0 1 40 0v25"/>
+    <circle cx="83" cy="59" r="20"/><path d="M103 34V84"/>
+    <path d="M121 34V84M121 59a20 20 0 0 1 40 0v25"/>
+    <circle cx="199" cy="59" r="20"/><path d="M219 34V94a20 20 0 0 1-20 20h-13"/>
+    <circle cx="257" cy="59" r="20"/><path d="M277 34V84"/>
+    <path d="M295 34V84M295 59a20 20 0 0 1 20-20h8"/>
+  </g>
+</svg>

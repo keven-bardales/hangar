@@ -1,0 +1,19 @@
+[package]
+name = "hangar-lsp"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# `platform::command`, so a language server never opens a console window on Windows.
+hangar-core.workspace = true
+serde_json.workspace = true
+
+[features]
+# `fake`: a language server in a thread that answers fixed results, for other crates' tests.
+fake = []
+
+[lints]
+workspace = true

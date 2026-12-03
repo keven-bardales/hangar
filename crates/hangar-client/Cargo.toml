@@ -1,0 +1,19 @@
+[package]
+name = "hangar-client"
+description = "Connects a window to hangard: handshake, reconnect, session list and attached terminals."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The grid each attached screen is drawn from; already under hangar-core.
+alacritty_terminal.workspace = true
+hangar-core.workspace = true
+hangar-proto.workspace = true
+interprocess.workspace = true
+# A window's config travels as JSON so the daemon can merge it field by field.
+serde_json.workspace = true
+
+[lints]
+workspace = true

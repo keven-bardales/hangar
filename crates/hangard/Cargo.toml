@@ -1,0 +1,38 @@
+[package]
+name = "hangard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The Hangar session daemon: owns every terminal so sessions outlive the window."
+# `hangardw` only starts it without a console window.
+default-run = "hangard"
+
+[dependencies]
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+hangar-core.workspace = true
+# `hangar media` and `hangar tasks` read a session's conversation the way the clients do.
+hangar-chat = { path = "../hangar-chat" }
+# Each worktree's file index, watcher and review, and the language servers, live in the daemon.
+hangar-files = { path = "../hangar-files" }
+hangar-lsp = { path = "../hangar-lsp" }
+hangar-proto.workspace = true
+interprocess.workspace = true
+polling.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# The pipe's security descriptor is parsed from SDDL text, which interprocess takes as UTF-16;
+# widestring is already in the build as interprocess's own dependency.
+[target.'cfg(windows)'.dependencies]
+widestring = "1"
+# A watchdog cancels the read of a client that never says hello; pipes have no read timeout.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_IO"] }
+
+[dev-dependencies]
+# A language server in a thread, so the daemon's language requests are tested without one.
+hangar-lsp = { path = "../hangar-lsp", features = ["fake"] }
+
+[lints]
+workspace = true

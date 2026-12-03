@@ -1,0 +1,42 @@
+HANGAR PARA LINUX
+
+Hangar corre varias sesiones de agentes de código a la vez, cada una en su carpeta o en su
+worktree de git, y te muestra cuál está trabajando, cuál terminó y cuál te necesita. Las
+sesiones siguen vivas aunque cierres la ventana, porque las corre un programa aparte, hangard.
+
+
+ANTES DE INSTALAR
+
+1. Un Linux de escritorio de 64 bits (x86_64) con glibc 2.35 o más nuevo (Ubuntu 22.04,
+   Debian 12, Fedora 36 o posteriores).
+2. git.
+3. Un agente de código que ya corra en tu terminal, como Claude Code.
+4. WebKitGTK 4.1, para abrir las páginas de artefactos en su propia ventana:
+   apt install libwebkit2gtk-4.1-0, dnf install webkit2gtk4.1 o pacman -S webkit2gtk-4.1.
+
+
+INSTALAR (sin root)
+
+1. Descomprimí el archivo:  tar xf Hangar-linux-*.tar.gz
+2. Corré:                   ./Hangar-linux-*/install.sh
+3. Abrí Hangar desde el menú de aplicaciones, o corré hangar-open.
+
+Los programas quedan en ~/.local/lib/hangar, los enlaces en ~/.local/bin, y hangard queda como
+servicio de usuario de systemd que arranca en cada inicio de sesión. El instalador también
+agrega los hooks de Claude Code a ~/.claude/settings.json, con una copia de respaldo; con
+--no-hooks no lo hace.
+
+Para actualizar, corré el install.sh de un archivo más nuevo.
+
+
+DESINSTALAR
+
+~/.local/lib/hangar/uninstall.sh
+
+Tu configuración y tus conversaciones quedan en ~/.config/hangar y ~/.local/state/hangar.
+
+
+SI ALGO FALLA
+
+- La ventana no se conecta con hangard: systemctl --user status hangard
+- Lo que escribe hangard: journalctl --user -u hangard

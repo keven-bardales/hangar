@@ -257,6 +257,23 @@ pub struct SessionDetail {
     /// cannot erase them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<LinkInfo>,
+    /// The agent's last finished turn, for the window to read aloud (`docs/voice.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnInfo>,
+}
+
+/// A turn the agent finished: what it answered and what it was asked.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnInfo {
+    /// Changes once per turn and never repeats in a session.
+    pub id: String,
+    /// When it ended, in milliseconds since the epoch.
+    pub at_ms: u64,
+    /// The answer as the agent wrote it, cut to a few thousand characters.
+    pub text: String,
+    /// The user's message the turn answered, when known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub asked: String,
 }
 
 /// A browser a session's tools started, as [`DaemonMessage::Browsers`] lists it.

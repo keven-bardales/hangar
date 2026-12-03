@@ -30,7 +30,8 @@ use hangar_core::terminal::session::{Size, text_between};
 use hangar_core::usage::{self, Usage};
 use hangar_core::view::{self, Candidate};
 use hangar_proto::{
-    DaemonMessage, LogEvent, OUTPUT_CHUNK, PhoneSettings, Request, SessionDetail, Snapshot, What,
+    DaemonMessage, LogEvent, OUTPUT_CHUNK, PhoneSettings, Request, SessionDetail, Snapshot,
+    TurnInfo, What,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -91,6 +92,12 @@ pub struct Entry {
     /// The state the last snapshot found, to log its changes.
     last_state: Option<State>,
     footer: Footer,
+    /// What the user typed, for the request a screen read turn answers.
+    typed: hangar_core::speech::turn::Typed,
+    /// A turn that ended and waits for its text.
+    turn_watch: hangar_core::speech::turn::Watch,
+    /// The last turn published, for the windows to read aloud.
+    turn: Option<TurnInfo>,
     /// Opened with a conversation id it has not started yet, so its first start runs
     /// `command` (`--session-id`) rather than trying to resume a conversation not written.
     fresh: bool,
@@ -108,6 +115,8 @@ struct Footer {
     estado: Option<String>,
     from_transcript: Option<Usage>,
     from_statusline: Option<Usage>,
+    /// The transcript's last reply.
+    reply: Option<hangar_core::speech::turn::Reply>,
 }
 
 impl Entry {
@@ -147,6 +156,9 @@ impl Entry {
             typist: None,
             last_state: None,
             footer: Footer::default(),
+            typed: Default::default(),
+            turn_watch: Default::default(),
+            turn: None,
             fresh: false,
         }
     }
@@ -479,6 +491,7 @@ impl Daemon {
             entry.typist = Some(client);
             entry.typed_ms = now_ms();
             entry.bell_ms = 0;
+            entry.typed.feed(&bytes);
             (entry.live.clone(), entry.sizes.get(&client).copied())
         };
         let Some(live) = live else { return };
@@ -1222,6 +1235,7 @@ impl Daemon {
             });
             entry.was_working = state == State::Working;
             let before = entry.last_state.replace(state);
+            publish_turn(entry, before, state, screen, now);
             let what = match state {
                 State::NeedsYou => What::Asked { need: entry.footer.need.clone() },
                 _ => What::Finished { estado: entry.footer.estado.clone() },
@@ -1458,6 +1472,7 @@ impl Daemon {
                             links.attached.iter().chain(&links.found).cloned().collect();
                         inner.titles.store.shared(id, &all)
                     },
+                    turn: entry.turn.clone(),
                 }
             })
             .collect()
@@ -1622,16 +1637,24 @@ impl Daemon {
     pub fn refresh_footers(&self) {
         let now = now_ms();
         let statuslines = usage::statusline_dir();
-        let wanted: Vec<(String, Option<String>, Option<PathBuf>, u64)> = self
+        type Wanted = (String, Option<String>, Option<PathBuf>, u64, Option<u64>);
+        let wanted: Vec<Wanted> = self
             .lock()
             .sessions
             .iter()
             .map(|e| {
                 let transcript = e.transcript.clone();
-                (e.record.id.clone(), e.record.claude_session.clone(), transcript, e.footer.read_ms)
+                let ended = e.turn_watch.ended();
+                (
+                    e.record.id.clone(),
+                    e.record.claude_session.clone(),
+                    transcript,
+                    e.footer.read_ms,
+                    ended,
+                )
             })
             .collect();
-        for (id, claude, transcript, read_ms) in wanted {
+        for (id, claude, transcript, read_ms, ended) in wanted {
             let Some(claude) = claude else { continue };
             let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
             let line_file = usage::statusline_file(&statuslines, &claude);
@@ -1645,7 +1668,9 @@ impl Daemon {
             let line = (line_modified != seen_line)
                 .then(|| line_modified.and_then(|_| usage::read_statusline(&statuslines, &claude)));
             let due = now.saturating_sub(read_ms) >= FOOTER_EVERY_MS;
-            let read = (due && transcript_modified != seen_transcript)
+            // A turn that ended waits for its reply, so it is read at once, once.
+            let waiting = ended.is_some_and(|ended| read_ms < ended);
+            let read = ((due && transcript_modified != seen_transcript) || waiting)
                 .then(|| transcript.as_deref().map(read_footer))
                 .flatten();
             let mut inner = self.lock();
@@ -1654,7 +1679,7 @@ impl Daemon {
                 entry.footer.statusline_modified = line_modified;
                 entry.footer.from_statusline = line;
             }
-            let Some((need, estado, from_transcript)) = read else { continue };
+            let Some((need, estado, from_transcript, reply)) = read else { continue };
             let footer = &mut entry.footer;
             let logged = footer.read && estado.is_some() && estado != footer.estado;
             footer.transcript_modified = transcript_modified;
@@ -1663,6 +1688,7 @@ impl Daemon {
             footer.need = need;
             footer.estado = estado.clone();
             footer.from_transcript = from_transcript;
+            footer.reply = reply;
             if let (true, Some(text)) = (logged, estado) {
                 let event = LogEvent {
                     at_ms: now,
@@ -1873,11 +1899,73 @@ fn changed(before: &PrStatus, after: &PrStatus) -> bool {
     before.number != after.number || key(before) != key(after)
 }
 
-/// The need and Estado lines of a transcript's last reply, and the context it used.
-fn read_footer(path: &Path) -> (Option<String>, Option<String>, Option<Usage>) {
+/// What [`read_footer`] reads.
+type FooterReading =
+    (Option<String>, Option<String>, Option<Usage>, Option<hangar_core::speech::turn::Reply>);
+
+/// The need and Estado lines of a transcript's last reply, the context it used, and the reply.
+fn read_footer(path: &Path) -> FooterReading {
     let turns = hangar_core::chat::read(path, 2).unwrap_or_default();
     let need = hangar_core::chat::last_need(&turns).map(|n| n.label());
-    (need, hangar_core::chat::last_estado(&turns), usage::read_transcript(path))
+    let reply = hangar_core::speech::turn::transcript_reply(&turns);
+    (need, hangar_core::chat::last_estado(&turns), usage::read_transcript(path), reply)
+}
+
+/// How long a Claude turn that ended waits for its reply in the transcript before it is
+/// dropped, so a turn with no words does not hold the next one.
+const REPLY_WAIT_MS: u64 = 30_000;
+
+/// Follows a session's state for its turns and publishes the one that ended once its text is
+/// known: Claude's reply from its transcript, any other agent's screen once it is quiet.
+fn publish_turn(
+    entry: &mut Entry,
+    before: Option<State>,
+    state: State,
+    screen: Option<&(String, u64, bool)>,
+    now: u64,
+) {
+    use hangar_core::speech::turn::{Source, screen_reply};
+    let source = match entry.transcript.is_some() {
+        true => Source::Transcript,
+        false => Source::Screen,
+    };
+    entry.turn_watch.observe(source, before, state, now);
+    let Some(ended) = entry.turn_watch.ended() else { return };
+    let asked = entry.typed.last.clone();
+    let text = match source {
+        Source::Screen => {
+            let Some((visible, last_output, _)) = screen else { return };
+            if !entry.turn_watch.screen_ready(now.saturating_sub(*last_output)) {
+                return;
+            }
+            entry.turn_watch.take();
+            screen_reply(visible, &asked)
+        }
+        Source::Transcript => {
+            let reply = entry.footer.reply.clone().filter(|_| entry.footer.read_ms >= ended);
+            let fresh = reply.filter(|r| entry.turn.as_ref().is_none_or(|t| t.id != r.at));
+            match fresh {
+                Some(reply) => {
+                    entry.turn_watch.take();
+                    entry.turn = Some(TurnInfo {
+                        id: reply.at,
+                        at_ms: ended,
+                        text: reply.text,
+                        asked: reply.asked,
+                    });
+                    return;
+                }
+                None if now.saturating_sub(ended) > REPLY_WAIT_MS => {
+                    entry.turn_watch.take();
+                    return;
+                }
+                None => return,
+            }
+        }
+    };
+    if !text.trim().is_empty() {
+        entry.turn = Some(TurnInfo { id: ended.to_string(), at_ms: ended, text, asked });
+    }
 }
 
 fn pass_notices(daemon: std::sync::Weak<Daemon>, rx: Receiver<(String, Notice)>) {
@@ -2207,5 +2295,47 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn another_agents_turn_is_its_quiet_screen_after_the_last_line_typed() {
+        let mut entry = Entry::new(record("a", &std::env::temp_dir(), None), "codex".into());
+        entry.typed.feed(b"arregla el build\r");
+        let quiet = hangar_core::control::QUIET_READY_MS;
+        let screen = ("> arregla el build\nListo, el build pasa.\n>".to_string(), 1_000, false);
+        publish_turn(&mut entry, Some(State::Done), State::Working, Some(&screen), 1_000);
+        publish_turn(&mut entry, Some(State::Working), State::Done, Some(&screen), 1_100);
+        assert!(entry.turn.is_none(), "the screen has not been quiet long enough");
+        publish_turn(&mut entry, Some(State::Done), State::Done, Some(&screen), 1_000 + quiet);
+        let turn = entry.turn.clone().unwrap();
+        assert_eq!(
+            (turn.text.as_str(), turn.asked.as_str()),
+            ("Listo, el build pasa.", "arregla el build")
+        );
+        assert_eq!(turn.id, "1100");
+        publish_turn(&mut entry, Some(State::Done), State::Done, Some(&screen), 9_000 + quiet);
+        assert_eq!(entry.turn.unwrap().id, "1100", "one turn, published once");
+    }
+
+    #[test]
+    fn a_claude_turn_waits_for_its_reply_in_the_transcript() {
+        let mut entry = Entry::new(record("a", &std::env::temp_dir(), Some("c")), "claude".into());
+        entry.transcript = Some(std::env::temp_dir().join("t.jsonl"));
+        let reply = |at: &str| hangar_core::speech::turn::Reply {
+            at: at.into(),
+            text: "Hecho.".into(),
+            asked: "¿Y?".into(),
+        };
+        entry.footer.reply = Some(reply("old"));
+        entry.footer.read_ms = 500;
+        publish_turn(&mut entry, Some(State::Working), State::Done, None, 1_000);
+        assert!(entry.turn.is_none(), "the transcript was read before the turn ended");
+        entry.footer.reply = Some(reply("new"));
+        entry.footer.read_ms = 1_200;
+        publish_turn(&mut entry, Some(State::Done), State::Done, None, 1_300);
+        let turn = entry.turn.clone().unwrap();
+        assert_eq!((turn.id.as_str(), turn.at_ms, turn.text.as_str()), ("new", 1_000, "Hecho."));
+        publish_turn(&mut entry, Some(State::Working), State::NeedsYou, None, 2_000);
+        assert!(entry.turn_watch.ended().is_none(), "a permission mid-turn ends nothing");
     }
 }

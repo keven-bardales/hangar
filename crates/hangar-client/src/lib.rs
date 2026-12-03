@@ -627,13 +627,19 @@ impl Inner {
 
     /// Sends the window's latest config as request `id`, when it differs from the base.
     fn send_settings(&self, id: u64) -> bool {
+        self.send_settings_when(id, false)
+    }
+
+    /// [`Inner::send_settings`], and with `idle` only when no save waits for its answer: a save
+    /// made just before the welcome was already written to this connection.
+    fn send_settings_when(&self, id: u64, idle: bool) -> bool {
         let frame = {
             let mut settings = lock(&self.settings);
             let (Some(base), Some(wanted)) = (settings.base.clone(), settings.wanted.clone())
             else {
                 return false;
             };
-            if base == wanted {
+            if base == wanted || (idle && !settings.sending.is_empty()) {
                 return false;
             }
             settings.sending.insert(id, wanted.clone());
@@ -1252,6 +1258,8 @@ fn connect_loop(weak: Weak<Inner>) {
             Err(e) => e.to_string(),
         };
         inner.fail_code(&reason);
+        // The daemon that went away never answers its saves; the next connection sends again.
+        lock(&inner.settings).sending.clear();
         if lock(&inner.stream).take().is_some() || !told {
             inner.emit(Event::Disconnected { reason });
             told = true;
@@ -1296,7 +1304,7 @@ fn session(inner: &Arc<Inner>, delay: &mut Duration) -> io::Result<String> {
     }
     inner.queue(Frame::Message(ClientMessage::List { id: inner.id() }));
     // A save that could not reach the daemon while it was away goes now.
-    inner.send_settings(inner.id());
+    inner.send_settings_when(inner.id(), true);
     loop {
         if inner.stopped.load(Ordering::Acquire) {
             return Ok("detenido".into());

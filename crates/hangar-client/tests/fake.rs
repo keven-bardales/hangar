@@ -133,6 +133,42 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 #[test]
+fn a_save_the_daemon_never_answered_goes_again_to_the_next_daemon() {
+    let scratch = scratch("unanswered");
+    let listener = listen(&scratch.endpoint);
+    let (client, _rx) = start(&scratch.endpoint);
+    let peer = welcome(&listener);
+    let config = |font: &str| -> hangar_core::config::Config {
+        serde_json::from_value(serde_json::json!({
+            "repos": [], "workspaces_dir": "", "command": "x", "font": font
+        }))
+        .unwrap()
+    };
+    client.config_loaded(&config("Mono 11"));
+    client.save_config(&config("Mono 14"));
+    peer.expect("the save", |f| {
+        matches!(f, Frame::Message(ClientMessage::SaveConfig { .. })).then_some(())
+    });
+    drop(peer);
+
+    let next = welcome(&listener);
+    // Read on another thread: without the fix nothing more is sent and the read never returns.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let font = next.expect("the save again", |f| match f {
+            Frame::Message(ClientMessage::SaveConfig { config, .. }) => {
+                config["font"].as_str().map(str::to_string)
+            }
+            _ => None,
+        });
+        let _ = tx.send(font);
+    });
+    let font = rx.recv_timeout(WAIT).expect("the unanswered save reaches the next daemon");
+    assert_eq!(font, "Mono 14");
+    client.stop();
+}
+
+#[test]
 fn a_setting_put_back_before_the_daemon_answers_still_reaches_the_daemon() {
     let scratch = scratch("revert");
     let listener = listen(&scratch.endpoint);

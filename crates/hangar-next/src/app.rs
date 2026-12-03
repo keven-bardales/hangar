@@ -4232,7 +4232,7 @@ impl App {
         }
         if let Some(say) = self.speech.observe(&self.details, on_screen, &record) {
             let profile = self.profile.clone();
-            let spawn = terminal::may_start_programs();
+            let spawn = crate::speech::may_use_audio();
             match say.as_is {
                 true => self.speech.enqueue(say, &record, profile.as_deref(), spawn),
                 false => self.speech.start(say, &record, profile.as_deref(), spawn),
@@ -4248,7 +4248,7 @@ impl App {
         let record = self.speech_record();
         if let Some(say) = self.speech.opened(id, &self.details, &record) {
             let profile = self.profile.clone();
-            self.speech.start(say, &record, profile.as_deref(), terminal::may_start_programs());
+            self.speech.start(say, &record, profile.as_deref(), crate::speech::may_use_audio());
         }
     }
 
@@ -4318,6 +4318,9 @@ impl App {
             false => "Te escucho…",
         };
         self.converse_note(id, Some(note));
+        if !crate::speech::may_use_audio() {
+            return Task::none();
+        }
         let session = id.to_string();
         background(move || {
             let heard = crate::speech::hear(
@@ -4382,7 +4385,7 @@ impl App {
         let profile = self.profile.clone();
         let say =
             crate::speech::Say { session: id.into(), message, asked: String::new(), as_is: true };
-        self.speech.enqueue(say, &record, profile.as_deref(), terminal::may_start_programs());
+        self.speech.enqueue(say, &record, profile.as_deref(), crate::speech::may_use_audio());
     }
 
     /// The agent's messages in a conversation's chat changed: the new ones are said in order.
@@ -4419,7 +4422,7 @@ impl App {
             ..crate::speech::Say::default()
         };
         let profile = self.profile.clone();
-        self.speech.start(say, &record, profile.as_deref(), terminal::may_start_programs());
+        self.speech.start(say, &record, profile.as_deref(), crate::speech::may_use_audio());
     }
 }
 

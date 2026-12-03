@@ -18,6 +18,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Whether the speakers and the microphone may be used. Never in tests: a test that played
+/// or listened would make sound on the machine running it.
+pub fn may_use_audio() -> bool {
+    !cfg!(test)
+}
+
 /// What plays now, as the listening thread sees it: its stop and whether it ended.
 pub type NowPlaying = Arc<Mutex<Option<(Arc<Stop>, Arc<AtomicBool>)>>>;
 
@@ -438,6 +444,11 @@ mod tests {
         assert!(speech.opened("b", &now, &on).is_none(), "once");
         let off = SpeechRecord::default();
         assert!(speech.observe(&details(&[("a", "3"), ("b", "2")]), Some("a"), &off).is_none());
+    }
+
+    #[test]
+    fn tests_never_reach_the_speakers_or_the_microphone() {
+        assert!(!may_use_audio());
     }
 
     #[test]

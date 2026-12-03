@@ -73,6 +73,9 @@ pub const USAGE: &str = "usage:
                          read and change Hangar's settings by name (appearance.theme,
                          agents.default...), as the settings screen does; `hangar config
                          help` says how, and docs/config.md lists every key
+  hangar voice on|off [<id|query>]
+                         read each agent's finished turn aloud, for every session or, with
+                         one named, turn it off or back on for that session alone
   hangar projects        list the projects Hangar knows: name and folder
   hangar add-project <folder>
                          add a git repository to those projects, for `hangar new --project`
@@ -192,6 +195,7 @@ pub fn run(args: &[String]) -> Option<u8> {
         Some("send") => control::cli::send(&args[1..]),
         Some("new") => control::cli::new(&args[1..]),
         Some("config") => settings::run(&args[1..]),
+        Some("voice") => settings::voice(&args[1..]),
         Some("projects") => control::cli::projects(&args[1..]),
         Some("add-project") => control::cli::add_project(&args[1..]),
         Some("pause") => control::cli::pause(&args[1..]),

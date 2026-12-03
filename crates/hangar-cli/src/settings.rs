@@ -21,6 +21,49 @@ pub const USAGE: &str = "usage:
   hangar config agents remove <id>
 keys are dotted, like appearance.theme; docs/config.md lists them all";
 
+pub const VOICE_USAGE: &str = "usage: hangar voice on|off [<id|query>]
+  with no session, turns reading turns aloud on or off for every session;
+  with one, only for that session (the global switch still has to be on)";
+
+/// `hangar voice on|off [session]`: the switches of reading turns aloud.
+pub fn voice(args: &[String]) -> u8 {
+    let (on, session) = match args.split_first() {
+        Some((word, rest)) if word == "on" || word == "off" => (word == "on", rest.join(" ")),
+        _ => {
+            eprintln!("{VOICE_USAGE}");
+            return 2;
+        }
+    };
+    let result = match session.trim() {
+        "" => change(|doc| settings::set(doc, &settings::find("speech.enabled")?, &on.to_string())),
+        query => hangar_core::control::cli::session_id(query)
+            .and_then(|id| change(|doc| set_muted(doc, &id, !on))),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// Adds `session` to the sessions read in silence, or takes it out.
+fn set_muted(doc: &mut Value, session: &str, muted: bool) -> Result<(), String> {
+    let mut config = settings::read(doc)?;
+    match muted {
+        true => _ = config.speech.muted.insert(session.to_string()),
+        false => _ = config.speech.muted.remove(session),
+    }
+    let speech = serde_json::to_value(&config.speech).map_err(|e| e.to_string())?;
+    let fields = doc.as_object_mut().ok_or("config.json no es un objeto JSON")?;
+    match config.speech.is_default() {
+        true => _ = fields.remove("speech"),
+        false => _ = fields.insert("speech".into(), speech),
+    }
+    Ok(())
+}
+
 /// `hangar config ...`.
 pub fn run(args: &[String]) -> u8 {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -386,6 +429,16 @@ fn remove_agent(id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muting_a_session_adds_it_and_unmuting_takes_the_section_away() {
+        let mut doc = serde_json::json!({"repos": [], "workspaces_dir": "/w", "command": "claude"});
+        let before = doc.clone();
+        set_muted(&mut doc, "abc", true).unwrap();
+        assert_eq!(doc["speech"]["muted"], serde_json::json!(["abc"]));
+        set_muted(&mut doc, "abc", false).unwrap();
+        assert_eq!(doc, before);
+    }
 
     #[test]
     fn an_editor_setting_keeps_quoted_words_and_a_path_with_spaces_together() {

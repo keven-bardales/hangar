@@ -436,6 +436,11 @@ fn named_project(ctx: &Context, name: &str) -> Result<PathBuf, String> {
     find_repo(ctx, &crate::config::Config::load_or_seed().repos, name)
 }
 
+/// The id of the session `query` names, among the ones the caller may see.
+pub fn session_id(query: &str) -> Result<String, String> {
+    named(&Context::from_env(), query).map(|s| s.id)
+}
+
 fn usage(text: &str) -> String {
     format!("usage: hangar {text}")
 }

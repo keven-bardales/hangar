@@ -79,20 +79,25 @@ jobs:
             mingw-w64-ucrt-x86_64-rust
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-pkgconf
-            git
+      # Hangar on Windows runs Git for Windows, which the runner has, not the MSYS2 git: that
+      # one writes linked worktrees as /c/... paths and expands braces in arguments like ^{commit}.
       - name: Git identity for the tests that commit
         run: |
+          export PATH="$PATH:/c/Program Files/Git/cmd"
+          git --version
           git config --global user.name ci
           git config --global user.email ci@example.invalid
       - name: Test
-        run: cargo test --locked --workspace --no-fail-fast
+        run: |
+          export PATH="$PATH:/c/Program Files/Git/cmd"
+          cargo test --locked --workspace --no-fail-fast
       - name: Build the four programs
         run: cargo build --release --locked -p hangard -p hangar-next -p hangar-view -p hangar-cli
       - run: ./target/release/hangar-cli.exe --help
 
   macos:
     name: macOS
-    runs-on: macos-14
+    runs-on: macos-15
     # The macOS build is new and its tests have not passed on a Mac yet; a failure here shows
     # in the run without blocking a pull request until they do.
     continue-on-error: true

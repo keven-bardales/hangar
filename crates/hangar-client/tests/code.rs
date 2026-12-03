@@ -180,10 +180,19 @@ fn a_client_opens_files_reviews_a_session_and_its_marks_outlive_the_daemon() {
         std::thread::sleep(Duration::from_millis(300));
         std::fs::write(writing, "export {};\n").unwrap();
     });
-    let watch = CodeRequest::Watch { worktree: repo.clone(), since: generation, wait_ms: 20_000 };
-    let CodeAnswer::Changed { paths, .. } = ask(&client, watch) else { panic!() };
+    // A batch from the edits above can still arrive first, as it does on Linux; wait past it.
+    let mut since = generation;
+    let until = Instant::now() + WAIT;
+    loop {
+        let watch = CodeRequest::Watch { worktree: repo.clone(), since, wait_ms: 20_000 };
+        let CodeAnswer::Changed { generation, paths, .. } = ask(&client, watch) else { panic!() };
+        if paths.iter().any(|p| p == "src/late.ts") {
+            break;
+        }
+        assert!(Instant::now() < until, "src/late.ts never showed: {paths:?}");
+        since = generation;
+    }
     writer.join().unwrap();
-    assert!(paths.iter().any(|p| p == "src/late.ts"), "{paths:?}");
     std::fs::remove_file(repo.join("src/late.ts")).unwrap();
 
     let notes = CodeRequest::Definition {

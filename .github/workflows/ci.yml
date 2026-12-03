@@ -58,7 +58,7 @@ jobs:
       - name: Lint
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
       - name: Build the four programs
         run: cargo build --release --locked -p hangard -p hangar-next -p hangar-view -p hangar-cli
 
@@ -85,7 +85,7 @@ jobs:
           git config --global user.name ci
           git config --global user.email ci@example.invalid
       - name: Test
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
       - name: Build the four programs
         run: cargo build --release --locked -p hangard -p hangar-next -p hangar-view -p hangar-cli
       - run: ./target/release/hangar-cli.exe --help
@@ -105,6 +105,6 @@ jobs:
           git config --global user.email ci@example.invalid
       - uses: Swatinem/rust-cache@v2
       - name: Test
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
       - name: Build the four programs
         run: cargo build --release --locked -p hangard -p hangar-next -p hangar-view -p hangar-cli

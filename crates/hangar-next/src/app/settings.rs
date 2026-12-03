@@ -8,6 +8,7 @@ use crate::icons::Icon;
 use crate::keymap::{KeyName, Stroke};
 use crate::typography as ty;
 use hangar_core::settings::{self as rules, Found};
+use hangar_core::speech::key::{self, Service};
 use iced::widget::{
     Space, button, column, container, pick_list, row, scrollable, text, text_input,
 };
@@ -67,6 +68,15 @@ mod words {
     pub const CLI: &str = "Desde la terminal: hangar config list, hangar config set \
         <clave> <valor>, hangar config edit.";
     pub const HINT: &str = "Enter guarda un campo · Esc cierra";
+    pub const VOICE_INTRO: &str = "Hangar lee en voz alta el final de cada turno de un agente: \
+        una respuesta corta tal cual, una larga resumida. Una sesión se silencia sola desde \
+        el menú de su tarjeta o con hangar voice off.";
+    pub const KEY: &str = "Clave de API";
+    pub const KEY_NONE: &str = "Sin clave guardada.";
+    pub const KEY_ENV: &str = "Se usa la de la variable de entorno; la de acá no hace falta.";
+    pub const KEY_SAVED: &str = "Guardada, termina en";
+    pub const KEY_WHERE: &str = "Se guarda en un archivo que solo tu usuario puede leer, nunca \
+        en config.json. Dejalo vacío y Guardar la borra.";
     pub const PROBLEM: &str = "config.json tiene un problema";
 }
 
@@ -79,16 +89,18 @@ pub enum Section {
     Workspaces,
     Behavior,
     Phone,
+    Voice,
     Advanced,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [
+    pub const ALL: [Section; 7] = [
         Section::Appearance,
         Section::Agents,
         Section::Workspaces,
         Section::Behavior,
         Section::Phone,
+        Section::Voice,
         Section::Advanced,
     ];
 
@@ -99,6 +111,7 @@ impl Section {
             Section::Workspaces => "Espacios de trabajo",
             Section::Behavior => "Comportamiento",
             Section::Phone => "Teléfono",
+            Section::Voice => "Voz",
             Section::Advanced => "Avanzado",
         }
     }
@@ -119,6 +132,8 @@ pub struct Screen {
     hooks: Option<Result<(usize, usize, PathBuf), String>>,
     hooks_busy: bool,
     confirm_reset: bool,
+    /// Where each speech service's key is, read when the voice section opens.
+    keys: Vec<(Service, key::Found)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -184,7 +199,21 @@ fn choice_label(value: &str) -> &'static str {
         "terminal" => "Terminal",
         "cómoda" => "Cómoda",
         "compacta" => "Compacta",
+        "system" => "Del sistema",
+        "gemini" => "Gemini",
+        "vertex" => "Vertex AI",
+        "elevenlabs" => "ElevenLabs",
+        "command" => "Un comando",
+        "none" => "Ninguno, las primeras frases",
         _ => "",
+    }
+}
+
+/// The draft name of a service's key field.
+fn key_field(service: Service) -> &'static str {
+    match service {
+        Service::Gemini => "key.gemini",
+        Service::ElevenLabs => "key.elevenlabs",
     }
 }
 
@@ -198,6 +227,7 @@ impl App {
         if let Some(section) = section {
             screen.section = section;
         }
+        screen.keys = self.read_keys();
         self.overlay = Overlay::Settings(Box::new(screen));
         read_hooks()
     }
@@ -228,6 +258,23 @@ impl App {
                 if let Some(screen) = self.screen() {
                     screen.drafts.insert(name, value);
                     screen.errors.remove(name);
+                }
+            }
+            Msg::Commit(name) if name.starts_with("key.") => {
+                let service = Service::ALL.into_iter().find(|s| name == key_field(*s));
+                let typed = self.screen().and_then(|s| s.drafts.remove(name)).unwrap_or_default();
+                let Some(service) = service else { return Task::none() };
+                let file = service.file_in(&self.config_dir());
+                let stored = key::store(&file, &typed).map_err(|e| format!("{e:#}"));
+                let keys = self.read_keys();
+                if let Some(screen) = self.screen() {
+                    screen.keys = keys;
+                    match stored {
+                        Ok(()) => screen.saved = Some(format!("{}: {}", words::SAVED, words::KEY)),
+                        Err(e) => {
+                            screen.errors.insert(name, e);
+                        }
+                    }
                 }
             }
             Msg::Commit(name) => {
@@ -383,6 +430,111 @@ impl App {
         self.logo_caches.values().for_each(iced::widget::canvas::Cache::clear);
     }
 
+    /// The folder of this window's `config.json`, where the key files live too.
+    fn config_dir(&self) -> PathBuf {
+        hangar_core::config::roots(self.profile.as_deref()).config
+    }
+
+    fn read_keys(&self) -> Vec<(Service, key::Found)> {
+        let dir = self.config_dir();
+        Service::ALL.into_iter().map(|s| (s, s.found_in(&dir))).collect()
+    }
+
+    /// "Voz": the switch, the voice and its provider's settings, the key, and the summary.
+    fn voice<'a>(
+        &'a self,
+        screen: &'a Screen,
+        config: &'a hangar_core::config::Config,
+        doc: &Value,
+    ) -> Element<'a, Message> {
+        let p = &self.palette;
+        let speech = &config.speech;
+        let mut items = vec![
+            text(words::VOICE_INTRO).size(ty::SMALL).color(color(p.text.secondary)).into(),
+            self.yes_no(screen, "speech.enabled", doc),
+            self.choices(screen, "speech.provider", doc, hangar_core::speech::PROVIDERS),
+        ];
+        let provider = speech.provider();
+        if provider != "command" {
+            items.push(self.field(screen, "speech.voice", doc));
+        }
+        match provider {
+            "gemini" | "vertex" | "elevenlabs" => {
+                items.push(self.field(screen, "speech.model", doc))
+            }
+            "command" => items.push(self.field(screen, "speech.command", doc)),
+            _ => {}
+        }
+        let summarizer = speech.summarizer();
+        if provider == "vertex" || summarizer == "vertex" {
+            items.push(self.field(screen, "speech.vertex_project", doc));
+            items.push(self.field(screen, "speech.vertex_location", doc));
+        }
+        if provider == "gemini" || summarizer == "gemini" {
+            items.push(self.key_field(screen, Service::Gemini));
+        }
+        if provider == "elevenlabs" {
+            items.push(self.key_field(screen, Service::ElevenLabs));
+        }
+        items.push(self.field(screen, "speech.language", doc));
+        items.push(self.choices(
+            screen,
+            "speech.summarizer",
+            doc,
+            hangar_core::speech::SUMMARIZERS,
+        ));
+        match summarizer {
+            "gemini" | "vertex" => items.push(self.field(screen, "speech.summarizer_model", doc)),
+            "command" => items.push(self.field(screen, "speech.summarizer_command", doc)),
+            _ => {}
+        }
+        self.section(items)
+    }
+
+    /// A service's API key: a hidden field that saves to its private file, and where the key
+    /// in use comes from, never the key itself.
+    fn key_field<'a>(&'a self, screen: &'a Screen, service: Service) -> Element<'a, Message> {
+        let p = &self.palette;
+        let name = key_field(service);
+        let typed = screen.drafts.get(name).cloned().unwrap_or_default();
+        let input = text_input("", &typed)
+            .id(iced::widget::Id::from(field_id(name)))
+            .secure(true)
+            .on_input(move |typed| Message::Settings(Msg::Draft(name, typed)))
+            .on_submit(Message::Settings(Msg::Commit(name)))
+            .size(ty::BODY)
+            .padding([6, 10])
+            .style(move |_, status| controls::input(p, status));
+        let save = controls::labelled(
+            text(words::SAVE).size(ty::SMALL),
+            controls::Kind::Secondary,
+            controls::SMALL,
+            Some(Message::Settings(Msg::Commit(name))),
+            p,
+        );
+        let found = screen.keys.iter().find(|(s, _)| *s == service).map(|(_, f)| f.clone());
+        let status = match found.unwrap_or(key::Found::None) {
+            key::Found::None => words::KEY_NONE.to_string(),
+            key::Found::Env => format!("{} ({})", words::KEY_ENV, service.env()),
+            key::Found::File(hint) => format!("{} {hint}.", words::KEY_SAVED),
+        };
+        let label = match service {
+            Service::Gemini => format!("{} de Gemini", words::KEY),
+            Service::ElevenLabs => format!("{} de ElevenLabs", words::KEY),
+        };
+        let mut item = column![
+            text(label).font(UI_MEDIUM).size(ty::BODY),
+            row![input, save].spacing(8).align_y(iced::Alignment::Center),
+            text(status).size(ty::SMALL).color(color(p.text.secondary)),
+            text(words::KEY_WHERE).size(ty::MICRO).color(color(p.text.tertiary)),
+        ]
+        .spacing(6);
+        if let Some(error) = screen.errors.get(name) {
+            item = item.push(text(error.clone()).size(ty::SMALL).color(color(p.status.danger)));
+        }
+        item.into()
+    }
+
     /// The `config.json` this window reads.
     fn config_file(&self) -> PathBuf {
         hangar_core::config::roots(self.profile.as_deref()).config.join("config.json")
@@ -488,6 +640,7 @@ impl App {
                     Section::Workspaces => self.workspaces(screen, config, &doc),
                     Section::Behavior => self.behavior(screen, &doc),
                     Section::Phone => self.phone(),
+                    Section::Voice => self.voice(screen, config, &doc),
                     Section::Advanced => self.advanced(screen),
                 }
             }

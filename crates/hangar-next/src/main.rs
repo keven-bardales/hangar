@@ -30,6 +30,7 @@ mod screen;
 mod script;
 mod scroll;
 mod single;
+mod speech;
 mod supervise;
 mod terminal_view;
 #[cfg(windows)]

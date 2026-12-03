@@ -681,6 +681,8 @@ pub enum ChatMsg {
     Quote(String),
     /// "Responder" under an answer: the whole answer, as a quote, into the box.
     Reply(String, TurnId),
+    /// "Escuchar" under an answer: reads it aloud, or "Detener" stops it.
+    Listen(String, TurnId),
     /// The media button: the panel of what the conversation shared.
     ToggleMedia(String),
     /// Shows or hides the rails beside the column, saved with the chat settings.
@@ -1590,6 +1592,18 @@ impl App {
                 }
                 return Task::none();
             }
+            ChatMsg::Listen(id, turn) => {
+                let Some(chat) = self.chats.get(&id) else { return Task::none() };
+                let said = chat
+                    .thread()
+                    .index_of(turn)
+                    .map(|at| chat.thread().turns[at].turn.text.clone());
+                if let Some(said) = said {
+                    // Cut the way the daemon cuts a finished turn, so both play one cached audio.
+                    self.replay(&id, &hangar_core::speech::turn::clip(said.trim()));
+                }
+                return Task::none();
+            }
             ChatMsg::Copy(id, turn) => {
                 let Some(chat) = self.chats.get_mut(&id) else { return Task::none() };
                 let said = chat
@@ -2019,6 +2033,7 @@ impl App {
         }
         let said = said.to_string();
         chat.recall = None;
+        self.speech.stop_session(id);
         // Claude Code's own list opens a picker the conversation cannot show; Hangar's view
         // of the session's artifacts answers it instead.
         if matches!(said.trim(), "/artifacts" | "/artifact") {
@@ -3436,6 +3451,27 @@ impl App {
                         tip_box("Citar esta respuesta en el cuadro para contestarle", p),
                         tooltip::Position::Top,
                     ))
+                    .push(match self.speech_record().enabled {
+                        true => {
+                            let playing = self
+                                .speech
+                                .plays(&hangar_core::speech::turn::clip(view.turn.text.trim()));
+                            let (label, tip) = match playing {
+                                true => ("Detener", "Dejar de leer esta respuesta"),
+                                false => ("Escuchar", "Leer esta respuesta en voz alta"),
+                            };
+                            Element::from(hover_tip(
+                                action(
+                                    label.into(),
+                                    ChatMsg::Listen(id.to_string(), view.id),
+                                    color(if playing { p.state.working } else { p.text.tertiary }),
+                                ),
+                                tip_box(tip, p),
+                                tooltip::Position::Top,
+                            ))
+                        }
+                        false => Space::new().into(),
+                    })
                     .push(match main {
                         true => Element::from(hover_tip(
                             action(

@@ -845,6 +845,13 @@ impl App {
                 Some(Message::Pin(card.id.clone())),
             ),
         ]);
+        let speech = self.speech_record();
+        if speech.enabled {
+            let muted = speech.muted.contains(&card.id);
+            let label = if muted { "Leer sus turnos en voz alta" } else { "Silenciar su voz" };
+            entries.push(MenuEntry::Heading("Voz"));
+            entries.push(row(label, Some(Message::SpeechMute(card.id.clone(), !muted))));
+        }
         entries
     }
 

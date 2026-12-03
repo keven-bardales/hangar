@@ -81,6 +81,8 @@ mod ui_tests_shell;
 #[cfg(test)]
 mod ui_tests_snapshots;
 #[cfg(test)]
+mod ui_tests_speech;
+#[cfg(test)]
 mod ui_tests_strip;
 #[cfg(test)]
 mod ui_tests_subagents;
@@ -314,6 +316,8 @@ pub enum Message {
     CloseAsk(String),
     OpenUrl(String),
     Notice(Option<String>),
+    /// A session's own voice switch: `true` silences it.
+    SpeechMute(String, bool),
     /// Starts a program of `platform::outside_programs` on a folder.
     External(&'static str, &'static [&'static str], PathBuf),
     PaletteInput(String),
@@ -715,6 +719,8 @@ pub struct App {
     recent: Vec<String>,
     /// What the daemon knows of each session beyond its state: PR checks, servers, snooze.
     details: HashMap<String, hangar_proto::SessionDetail>,
+    /// Turns read aloud: what plays and which turns were heard.
+    speech: crate::speech::Speech,
     /// "No molestar", while it is on.
     quiet: Option<hangar_proto::QuietRecord>,
     /// The newest event when "No molestar" began: what it held shows when it ends.
@@ -1113,6 +1119,7 @@ impl App {
             preview: None,
             recent: Vec::new(),
             details: HashMap::new(),
+            speech: crate::speech::Speech::default(),
             quiet: None,
             quiet_from_seq: 0,
             quiet_picker: false,
@@ -1443,6 +1450,8 @@ impl App {
         crate::toast::withdraw(&id);
         #[cfg(not(windows))]
         crate::notify_desktop::withdraw(&id);
+        self.speech.stop_other_than(&id);
+        self.say_opened(&id);
         self.recent.retain(|r| *r != id);
         self.recent.insert(0, id);
         self.recent.truncate(RECENT);
@@ -1778,6 +1787,16 @@ impl App {
                 });
             }
             Message::Notice(notice) => self.notice = notice,
+            Message::SpeechMute(id, mute) => {
+                self.menu = None;
+                if mute {
+                    self.speech.stop_session(&id);
+                }
+                self.save(|config| match mute {
+                    true => _ = config.speech.muted.insert(id),
+                    false => _ = config.speech.muted.remove(&id),
+                });
+            }
             Message::Settings(msg) => return self.settings_update(msg),
             // Settings' phone row opens the pairing screen in its place.
             Message::ConnectPhone => return self.phone_open(),
@@ -2510,6 +2529,7 @@ impl App {
                 self.records = records.into_iter().map(|r| (r.id.clone(), r)).collect();
                 self.prune_tabs(&snapshot.sessions);
                 self.details = details.into_iter().map(|d| (d.session.clone(), d)).collect();
+                self.speak_turns(&snapshot.sessions, on_screen.as_deref());
                 self.quiet_changed(quiet);
                 self.merge_records();
                 for session in &snapshot.sessions {
@@ -3955,6 +3975,10 @@ impl App {
         if let Some(bytes) = bytes {
             attached.screen.select_clear();
             attached.screen.scroll_to_bottom();
+            if pressed == Pressed::Named(Key::Enter) {
+                // A new message cuts the reading of the last answer.
+                self.speech.stop_session(&id);
+            }
             self.send(|l| l.input(&id, &bytes));
             self.typed_in_terminal(&id);
             if let Some(attached) = self.attached.get_mut(&id) {
@@ -4147,6 +4171,56 @@ fn shift_enter_bytes() -> &'static [u8] {
 /// space.
 fn typed_path(path: &std::path::Path) -> String {
     crate::app::terminal::paste::for_shell(path, hangar_core::platform::Os::CURRENT)
+}
+
+impl App {
+    /// The `speech` settings as last read.
+    fn speech_record(&self) -> hangar_core::speech::SpeechRecord {
+        self.config.as_ref().map(|c| c.speech.clone()).unwrap_or_default()
+    }
+
+    /// Says a turn that ended on screen, cuts a reading whose session went back to work, and
+    /// shows a failed reading once.
+    fn speak_turns(&mut self, sessions: &[hangar_core::control::Session], on_screen: Option<&str>) {
+        let record = self.speech_record();
+        if let Some(playing) = self.speech.playing().map(|p| p.session.clone())
+            && sessions.iter().any(|s| s.id == playing && s.state == State::Working.slug())
+        {
+            self.speech.stop();
+        }
+        if let Some(say) = self.speech.observe(&self.details, on_screen, &record) {
+            let profile = self.profile.clone();
+            self.speech.start(say, &record, profile.as_deref(), terminal::may_start_programs());
+        }
+        if let Some(error) = self.speech.take_error() {
+            self.set_notice(error);
+        }
+    }
+
+    /// The user opened `id`: says the turn it ended while he was elsewhere.
+    fn say_opened(&mut self, id: &str) {
+        let record = self.speech_record();
+        if let Some(say) = self.speech.opened(id, &self.details, &record) {
+            let profile = self.profile.clone();
+            self.speech.start(say, &record, profile.as_deref(), terminal::may_start_programs());
+        }
+    }
+
+    /// Plays an agent's message again, or stops it when it is the one playing.
+    pub(crate) fn replay(&mut self, session: &str, message: &str) {
+        if self.speech.plays(message) {
+            self.speech.stop();
+            return;
+        }
+        let record = self.speech_record();
+        let say = crate::speech::Say {
+            session: session.into(),
+            message: message.into(),
+            asked: String::new(),
+        };
+        let profile = self.profile.clone();
+        self.speech.start(say, &record, profile.as_deref(), terminal::may_start_programs());
+    }
 }
 
 /// Runs `work` on a thread of its own and hands its message to the window, for `git` and the

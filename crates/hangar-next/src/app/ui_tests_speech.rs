@@ -107,6 +107,10 @@ fn the_voice_section_saves_its_switch_and_keeps_the_key_out_of_the_config() {
     assert!(ui(&app).find("Leer en voz alta el final de cada turno").is_ok());
     let _ = app.update(Message::Settings(Msg::Pick("speech.enabled", "true".into())));
     let _ = app.update(Message::Settings(Msg::Pick("speech.provider", "elevenlabs".into())));
+    assert!(ui(&app).find("Quién escucha en una conversación").is_ok());
+    let _ = app.update(Message::Settings(Msg::Pick("speech.listen", "command".into())));
+    assert!(ui(&app).find("Comando que transcribe").is_ok());
+    let _ = app.update(Message::Settings(Msg::Pick("speech.listen", "elevenlabs".into())));
     let saved = fake.saved().last().cloned().expect("saved through the daemon");
     assert!(saved.speech.enabled && saved.speech.provider() == "elevenlabs");
     assert!(ui(&app).find("Clave de API de ElevenLabs").is_ok());
@@ -192,6 +196,34 @@ fn a_spoken_conversation_listens_sends_what_was_said_and_listens_again() {
     let _ = app.update(Message::Heard("a".into(), held, Err("sin micrófono".into())));
     assert!(!app.speech.conversing.contains_key("a"), "a failing microphone ends it");
     assert!(app.notice.as_deref().is_some_and(|n| n.contains("sin micrófono")));
+}
+
+#[test]
+#[ignore = "writes pictures; run with HANGAR_SNAPSHOTS set"]
+fn snapshots_of_the_voice_section_and_escuchar() {
+    let Some(folder) = std::env::var_os("HANGAR_SNAPSHOTS").map(std::path::PathBuf::from) else {
+        return;
+    };
+    let folder = folder.join("voice");
+    std::fs::create_dir_all(&folder).expect("the folder is made");
+    let (mut app, _) = two_tabs();
+    let mut config = speaking();
+    config.speech.provider = "gemini".into();
+    config.speech.summarizer = "gemini".into();
+    app.config = Some(config);
+    let _ = app.update(Message::Key(ctrl_comma()));
+    let _ = app.update(Message::Settings(Msg::Section(Section::Voice)));
+    super::ui_tests_snapshots::save(&app, &folder, "ajustes-voz");
+
+    let (mut app, _scratch) = chatting(&[
+        said("¿Pasan los tests?"),
+        answered("Sí, pasan los 12. ¿Querés que abra el pull request?"),
+    ]);
+    app.config = Some(speaking());
+    super::ui_tests_snapshots::save(&app, &folder, "chat-escuchar");
+    let answer = app.chats["a"].main.turns[1].id;
+    let _ = app.update(Message::Chat(ChatMsg::Listen("a".into(), answer)));
+    super::ui_tests_snapshots::save(&app, &folder, "chat-detener");
 }
 
 fn f8(pressed: bool) -> keyboard::Event {

@@ -7,7 +7,7 @@ use super::ui_tests::{shown, two_tabs, ui};
 use super::ui_tests_chat::{answered, chatting, said};
 use super::*;
 
-fn save(app: &App, folder: &std::path::Path, name: &str) {
+pub(super) fn save(app: &App, folder: &std::path::Path, name: &str) {
     let path = folder.join(name);
     let _ = std::fs::remove_file(path.with_extension("png"));
     // The renderer names its file after itself; an old one would be compared, not replaced.

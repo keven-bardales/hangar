@@ -70,7 +70,7 @@ mod words {
     pub const HINT: &str = "Enter guarda un campo · Esc cierra";
     pub const VOICE_INTRO: &str = "Hangar lee en voz alta el final de cada turno de un agente: \
         una respuesta corta tal cual, una larga resumida. Una sesión se silencia sola desde \
-        el menú de su tarjeta o con hangar voice off.";
+        el menú de su tarjeta o con hangar voice off. \"Conversar por voz\", en ese mismo menú,         te escucha y le manda lo que decís; quién te escucha se elige al final.";
     pub const KEY: &str = "Clave de API";
     pub const KEY_NONE: &str = "Sin clave guardada.";
     pub const KEY_ENV: &str = "Se usa la de la variable de entorno; la de acá no hace falta.";
@@ -466,14 +466,16 @@ impl App {
             _ => {}
         }
         let summarizer = speech.summarizer();
-        if provider == "vertex" || summarizer == "vertex" {
+        let listener = speech.listener();
+        let uses = |name: &str| [provider, summarizer, listener].contains(&name);
+        if uses("vertex") {
             items.push(self.field(screen, "speech.vertex_project", doc));
             items.push(self.field(screen, "speech.vertex_location", doc));
         }
-        if provider == "gemini" || summarizer == "gemini" {
+        if uses("gemini") {
             items.push(self.key_field(screen, Service::Gemini));
         }
-        if provider == "elevenlabs" {
+        if uses("elevenlabs") {
             items.push(self.key_field(screen, Service::ElevenLabs));
         }
         items.push(self.field(screen, "speech.language", doc));
@@ -486,6 +488,14 @@ impl App {
         match summarizer {
             "gemini" | "vertex" => items.push(self.field(screen, "speech.summarizer_model", doc)),
             "command" => items.push(self.field(screen, "speech.summarizer_command", doc)),
+            _ => {}
+        }
+        items.push(self.choices(screen, "speech.listen", doc, hangar_core::speech::LISTENERS));
+        match listener {
+            "gemini" | "vertex" | "elevenlabs" => {
+                items.push(self.field(screen, "speech.listen_model", doc))
+            }
+            "command" => items.push(self.field(screen, "speech.listen_command", doc)),
             _ => {}
         }
         self.section(items)

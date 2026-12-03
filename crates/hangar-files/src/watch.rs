@@ -169,11 +169,13 @@ mod tests {
     #[test]
     fn a_burst_of_writes_arrives_as_one_batch() {
         let root = crate::test_repo::scratch("watch");
+        // Made before watching: inotify sees files in a new folder only once it watches that
+        // folder, so files written right after creating it can go unnamed on Linux.
+        std::fs::create_dir_all(root.join("src")).unwrap();
         let seen: Arc<Mutex<Vec<Batch>>> = Arc::default();
         let for_watcher = seen.clone();
         let watcher = watch(&root, move |batch| for_watcher.lock().unwrap().push(batch)).unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        std::fs::create_dir_all(root.join("src")).unwrap();
         for n in 0..5 {
             std::fs::write(root.join(format!("src/f{n}.ts")), "x").unwrap();
         }

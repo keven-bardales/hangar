@@ -134,7 +134,10 @@ fn edit_keeps_a_valid_change_and_refuses_an_invalid_one() {
         write(&script, &format!("#!/bin/sh\n{body}\n"));
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
-    make(r#"sed -i 's/"command": "claude-wrapper"/"command": "edited"/' "$1""#);
+    // BSD sed on macOS needs an argument after -i and GNU sed refuses one, so no -i.
+    make(
+        r#"sed 's/"command": "claude-wrapper"/"command": "edited"/' "$1" > "$1.new" && mv "$1.new" "$1""#,
+    );
     let good = profile.command(&["edit"]).env("EDITOR", &script).output().unwrap();
     assert!(good.status.success(), "{good:?}");
     assert_eq!(stdout(&profile.run(&["get", "agents.command"])), "edited");

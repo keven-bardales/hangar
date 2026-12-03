@@ -64,7 +64,8 @@ pub fn post(
         crate::config::write_atomic(&file, &text).context("could not write the request")?;
     }
     let mut command = crate::platform::command("curl");
-    command.args(["-sS", "--max-time", "170", "-K", "-", "-w"]);
+    // `-q` first: a user's `.curlrc` with `verbose` or `trace` would print the key headers.
+    command.args(["-q", "-sS", "--max-time", "170", "-K", "-", "-w"]);
     command.arg(format!("{}%{{http_code}}", String::from_utf8_lossy(STATUS_MARK)));
     let result = stop.run(&mut command, config(url, headers, payload, &file).as_bytes());
     let _ = std::fs::remove_file(&file);
@@ -76,7 +77,7 @@ pub fn post(
     };
     let status: u16 = String::from_utf8_lossy(status).trim().parse().unwrap_or(0);
     if !out.ok || status == 0 {
-        bail!("curl failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        bail!("curl failed: {}", curl_error(&out.stderr));
     }
     if !(200..300).contains(&status) {
         let json: Value = serde_json::from_slice(answer).unwrap_or(Value::Null);
@@ -90,6 +91,19 @@ pub fn post(
         bail!(HttpError { status, message });
     }
     Ok(answer.to_vec())
+}
+
+/// curl's error text without request or header lines, which could carry a key.
+fn curl_error(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .filter(|line| !line.starts_with(['>', '<', '*', '{', '}']))
+        .filter(|line| !line.to_ascii_lowercase().contains("key"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(300)
+        .collect()
 }
 
 /// [`post`] for an answer in JSON.
@@ -128,6 +142,18 @@ impl std::error::Error for HttpError {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_curl_error_keeps_no_header_or_key_line() {
+        let stderr = b"* Trying 1.2.3.4
+> x-goog-api-key: AIzaSECRET
+< HTTP/2 401
+curl: (6) Could not resolve host: example.invalid
+";
+        let text = super::curl_error(stderr);
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(text.contains("Could not resolve host"), "{text}");
+    }
+
     use super::*;
 
     #[test]

@@ -103,7 +103,10 @@ pub fn store(file: &Path, key: &str) -> Result<()> {
         };
     }
     crate::config::write_atomic(file, key.as_bytes()).context("could not write the key file")?;
-    restrict(file)
+    restrict(file).inspect_err(|_| {
+        // A key nobody could make private is not left readable on disk.
+        let _ = std::fs::remove_file(file);
+    })
 }
 
 #[cfg(unix)]

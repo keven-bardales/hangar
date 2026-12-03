@@ -15,7 +15,9 @@ pub const CUE_EVERY_MS: u64 = 30_000;
 
 /// What the user said, as sent to the agent.
 pub fn message(said: &str) -> String {
-    format!("{} {NOTE}", said.trim())
+    // A newline would press Enter mid-message in a terminal session.
+    let said: String = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{said} {NOTE}")
 }
 
 /// A message without the note, as the chat shows it.
@@ -69,6 +71,13 @@ impl Cue {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_spoken_message_is_one_line() {
+        let sent = super::message("arregla el test\ny despues\r\nabre el PR");
+        assert!(!sent.contains(['\n', '\r']), "{sent}");
+        assert!(sent.starts_with("arregla el test y despues abre el PR "), "{sent}");
+    }
+
     use super::*;
 
     #[test]

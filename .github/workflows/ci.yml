@@ -47,9 +47,11 @@ jobs:
             libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev \
             libxi-dev libvulkan-dev libfontconfig1-dev
       - uses: actions/checkout@v5
+      # rustup puts a rust-analyzer on PATH even without the component, and the language
+      # server tests start whatever is on PATH.
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rust-analyzer
       - name: Git identity for the tests that commit
         run: |
           git config --global user.name ci
@@ -87,6 +89,8 @@ jobs:
           git --version
           git config --global user.name ci
           git config --global user.email ci@example.invalid
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: |
           export PATH="$PATH:/c/Program Files/Git/cmd"
@@ -104,11 +108,15 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rust-analyzer
       - name: Git identity for the tests that commit
         run: |
           git config --global user.name ci
           git config --global user.email ci@example.invalid
       - uses: Swatinem/rust-cache@v2
+      - name: Lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked --workspace --no-fail-fast
       - name: Build the four programs

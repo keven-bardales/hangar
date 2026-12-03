@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(commands(&settings, "Stop"), ["say listo", "hangar status done || true"]);
         assert_eq!(
             commands(&settings, "UserPromptSubmit"),
-            ["hangar status working || true", "'/opt/h/lib/hangar-session-name' || true"]
+            ["hangar status working || true".to_string(), ours(SCRIPT)]
         );
         assert_eq!(
             settings["hooks"]["Notification"][0]["matcher"],
@@ -407,6 +407,12 @@ mod tests {
 
     const SCRIPT: &str = "/opt/h/lib/hangar-session-name";
 
+    /// The session-name hook this platform installs for `script`; macOS adds its python check.
+    fn ours(script: &str) -> String {
+        let run = format!("'{script}' || true");
+        if cfg!(target_os = "macos") { format!("{MACOS_PYTHON_CHECK} && {run}") } else { run }
+    }
+
     #[test]
     fn the_session_name_hook_runs_the_installed_script_by_its_full_path() {
         let mut settings = json!({ "hooks": { "UserPromptSubmit": [
@@ -420,7 +426,7 @@ mod tests {
         );
         assert_eq!(
             commands(&settings, "UserPromptSubmit"),
-            ["hangar status working || true", "'/opt/h/lib/hangar-session-name' || true"],
+            ["hangar status working || true".to_string(), ours(SCRIPT)],
             "no other way of running the script is left"
         );
 
@@ -439,11 +445,17 @@ mod tests {
     #[test]
     fn a_script_path_is_quoted_for_the_shell() {
         assert_eq!(
-            session_name_command(Path::new("/Users/o'neil/Hangar $x/hangar-session-name")),
+            session_name_command_for(
+                Path::new("/Users/o'neil/Hangar $x/hangar-session-name"),
+                false
+            ),
             r"'/Users/o'\''neil/Hangar $x/hangar-session-name' || true"
         );
         assert_eq!(
-            session_name_command(Path::new(r"\\?\C:\Users\a b\Hangar\bin\cli\hangar-session-name")),
+            session_name_command_for(
+                Path::new(r"\\?\C:\Users\a b\Hangar\bin\cli\hangar-session-name"),
+                false
+            ),
             "'C:/Users/a b/Hangar/bin/cli/hangar-session-name' || true"
         );
     }

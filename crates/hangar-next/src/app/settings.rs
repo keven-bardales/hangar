@@ -70,7 +70,8 @@ mod words {
     pub const HINT: &str = "Enter guarda un campo · Esc cierra";
     pub const VOICE_INTRO: &str = "Hangar lee en voz alta el final de cada turno de un agente: \
         una respuesta corta tal cual, una larga resumida. Una sesión se silencia sola desde \
-        el menú de su tarjeta o con hangar voice off. \"Conversar por voz\", en ese mismo menú,         te escucha y le manda lo que decís; quién te escucha se elige al final.";
+        el menú de su tarjeta o con hangar voice off. \"Conversar por voz\", en ese mismo \
+        menú, te escucha y le manda lo que decís; quién te escucha se elige al final.";
     pub const KEY: &str = "Clave de API";
     pub const KEY_NONE: &str = "Sin clave guardada.";
     pub const KEY_ENV: &str = "Se usa la de la variable de entorno; la de acá no hace falta.";

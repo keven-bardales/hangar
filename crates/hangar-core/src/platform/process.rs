@@ -140,9 +140,37 @@ impl Processes for ProcDir<'_> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn system() -> ProcDir<'static> {
     ProcDir(Path::new("/proc"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn system() -> macos::Libproc {
+    macos::Libproc
+}
+
+/// The arguments and environment in a macOS `KERN_PROCARGS2` buffer: the argument count as a
+/// native `int`, the executable's path, zeros up to the first argument, then every argument
+/// and every `NAME=value` entry each ended by a zero, the environment ending at an empty one.
+#[cfg(any(target_os = "macos", test))]
+pub fn split_procargs(buffer: &[u8]) -> Option<(Vec<String>, Vec<u8>)> {
+    let count = usize::try_from(i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?)).ok()?;
+    let rest = &buffer[4..];
+    let path_end = rest.iter().position(|b| *b == 0)?;
+    let first = path_end + rest[path_end..].iter().position(|b| *b != 0)?;
+    let mut strings = rest[first..].split(|b| *b == 0);
+    let args: Vec<String> =
+        strings.by_ref().take(count).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    if args.len() < count {
+        return None;
+    }
+    let mut environ = Vec::new();
+    for entry in strings.take_while(|e| !e.is_empty()) {
+        environ.extend_from_slice(entry);
+        environ.push(0);
+    }
+    Some((args, environ))
 }
 
 #[cfg(windows)]
@@ -185,6 +213,91 @@ pub fn hang_up(pid: i32) {
             eprintln!("hangar: no pude cerrar el proceso {pid}: {error}");
         }
     });
+}
+
+/// macOS has no `/proc`: libproc lists processes and `sysctl` gives what each started with.
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::{Process, Processes, split_procargs};
+    use std::ffi::{c_int, c_void};
+
+    pub struct Libproc;
+
+    impl Processes for Libproc {
+        fn all(&self) -> Vec<Process> {
+            // SAFETY: a null buffer of size 0 only asks how many processes there are.
+            let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+            let Ok(count) = usize::try_from(count) else { return Vec::new() };
+            // Room for processes started between the two calls.
+            let mut pids: Vec<c_int> = vec![0; count + 64];
+            let bytes = c_int::try_from(std::mem::size_of_val(pids.as_slice())).unwrap_or(0);
+            // SAFETY: the buffer is live and `bytes` is its size.
+            let found = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+            let Ok(found) = usize::try_from(found) else { return Vec::new() };
+            pids.truncate(found.min(pids.len()));
+            pids.into_iter()
+                .filter_map(|pid| u32::try_from(pid).ok())
+                .filter_map(|pid| self.one(pid))
+                .collect()
+        }
+
+        fn one(&self, pid: u32) -> Option<Process> {
+            // SAFETY: proc_bsdinfo is plain data, so zeroed is valid.
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+            let target = c_int::try_from(pid).ok()?;
+            let flavor = libc::PROC_PIDTBSDINFO;
+            let into = (&raw mut info).cast::<c_void>();
+            // SAFETY: the buffer is one live proc_bsdinfo and `size` is its size.
+            let read = unsafe { libc::proc_pidinfo(target, flavor, 0, into, size) };
+            if read != size {
+                return None;
+            }
+            let text = |field: &[libc::c_char]| {
+                let bytes: Vec<u8> = field.iter().map(|c| c.to_ne_bytes()[0]).collect();
+                let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+                String::from_utf8_lossy(&bytes[..end]).into_owned()
+            };
+            let long = text(&info.pbi_name);
+            let name = if long.is_empty() { text(&info.pbi_comm) } else { long };
+            Some(Process { pid, parent: info.pbi_ppid, name })
+        }
+
+        fn environ(&self, pid: u32) -> Option<Vec<u8>> {
+            // Another user's process refuses the read, which is fine: it is not the user's session.
+            Some(split_procargs(&procargs(pid)?)?.1)
+        }
+
+        fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
+            Some(split_procargs(&procargs(pid)?)?.0)
+        }
+    }
+
+    /// The `KERN_PROCARGS2` buffer of `pid`, at most `KERN_ARGMAX` bytes.
+    fn procargs(pid: u32) -> Option<Vec<u8>> {
+        let mut max: c_int = 0;
+        let mut size = std::mem::size_of::<c_int>();
+        let mut name = [libc::CTL_KERN, libc::KERN_ARGMAX];
+        let into = (&raw mut max).cast::<c_void>();
+        // SAFETY: `name` holds two ints and `max` is one live int whose size `size` gives.
+        let asked =
+            unsafe { libc::sysctl(name.as_mut_ptr(), 2, into, &mut size, std::ptr::null_mut(), 0) };
+        if asked != 0 {
+            return None;
+        }
+        let mut buffer = vec![0u8; usize::try_from(max).ok()?];
+        let mut size = buffer.len();
+        let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, c_int::try_from(pid).ok()?];
+        let into = buffer.as_mut_ptr().cast::<c_void>();
+        // SAFETY: `name` holds three ints and the buffer is live with its length in `size`.
+        let read =
+            unsafe { libc::sysctl(name.as_mut_ptr(), 3, into, &mut size, std::ptr::null_mut(), 0) };
+        if read != 0 {
+            return None;
+        }
+        buffer.truncate(size);
+        Some(buffer)
+    }
 }
 
 #[cfg(windows)]
@@ -389,6 +502,19 @@ mod tests {
     fn this_process_reads_its_own_command_line() {
         let args = system().cmdline(std::process::id()).expect("own command line");
         assert!(args[0].contains("hangar_core"), "{args:?}");
+    }
+
+    #[test]
+    fn a_macos_argument_buffer_gives_arguments_and_environment() {
+        let mut buffer = 2i32.to_ne_bytes().to_vec();
+        buffer.extend_from_slice(b"/usr/bin/claude\0\0\0\0claude\0--resume\0A=1\0B=x y\0\0\0junk");
+        let (args, environ) = split_procargs(&buffer).unwrap();
+        assert_eq!(args, vec!["claude", "--resume"]);
+        assert_eq!(environ, b"A=1\0B=x y\0");
+        assert_eq!(split_procargs(&3i32.to_ne_bytes()), None, "no path");
+        let mut short = 3i32.to_ne_bytes().to_vec();
+        short.extend_from_slice(b"/bin/x\0x\0");
+        assert_eq!(split_procargs(&short), None, "fewer arguments than counted");
     }
 
     #[test]

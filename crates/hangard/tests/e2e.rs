@@ -216,6 +216,9 @@ fn resident_bytes(pid: u32) -> Option<u64> {
         let kb: String = field.chars().filter(|c| c.is_ascii_digit()).collect();
         return kb.parse::<u64>().ok().map(|kb| kb * 1024);
     }
+    if cfg!(target_os = "macos") {
+        return hangar_core::runs::system::process_bytes(pid);
+    }
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
     let kb: String = line.chars().filter(|c| c.is_ascii_digit()).collect();

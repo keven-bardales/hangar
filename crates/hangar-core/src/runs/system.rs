@@ -1,5 +1,5 @@
 //! What the machine says about its processes, memory and processor, for [`super::Tracker`].
-//! Linux reads `/proc`; Windows asks the system; macOS answers `None` for now.
+//! Linux reads `/proc`; Windows and macOS ask the system. macOS gives no processor use yet.
 
 use crate::platform::process::{Process, Processes};
 use std::collections::{HashMap, HashSet};
@@ -64,7 +64,7 @@ impl Probe {
     }
 }
 
-/// The resident memory of one process in bytes: its working set on Windows, its RSS on Linux.
+/// The resident memory of one process in bytes: its working set on Windows, its RSS elsewhere.
 pub fn process_bytes(pid: u32) -> Option<u64> {
     imp::process_bytes(pid)
 }
@@ -207,7 +207,48 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::ffi::{c_int, c_void};
+
+    pub fn process_bytes(pid: u32) -> Option<u64> {
+        // SAFETY: proc_taskinfo is plain data, so zeroed is valid.
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = c_int::try_from(std::mem::size_of::<libc::proc_taskinfo>()).ok()?;
+        let into = (&raw mut info).cast::<c_void>();
+        let pid = c_int::try_from(pid).ok()?;
+        // SAFETY: the buffer is one live proc_taskinfo and `size` is its size.
+        let read = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, into, size) };
+        (read == size).then_some(info.pti_resident_size)
+    }
+
+    /// Total memory, and the share of it `kern.memorystatus_level` says is free to use, in MB.
+    pub fn memory() -> Option<(u64, u64)> {
+        let total: u64 = by_name(c"hw.memsize")?;
+        let level: c_int = by_name(c"kern.memorystatus_level")?;
+        let level = u64::try_from(level).ok()?.min(100);
+        const MB: u64 = 1024 * 1024;
+        Some((total / MB, total / MB * level / 100))
+    }
+
+    /// Processor ticks need the Mach host port, which the `libc` crate no longer offers.
+    pub fn cpu_times() -> Option<(u64, u64)> {
+        None
+    }
+
+    /// A number `sysctlbyname` gives, read into a `T` of exactly the size it answers with.
+    fn by_name<T: Default>(name: &std::ffi::CStr) -> Option<T> {
+        let mut value = T::default();
+        let mut size = std::mem::size_of::<T>();
+        let into = (&raw mut value).cast::<c_void>();
+        // SAFETY: `name` ends with a zero and `value` is one live T whose size `size` gives.
+        let asked =
+            unsafe { libc::sysctlbyname(name.as_ptr(), into, &mut size, std::ptr::null_mut(), 0) };
+        (asked == 0 && size == std::mem::size_of::<T>()).then_some(value)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod imp {
     pub fn process_bytes(_pid: u32) -> Option<u64> {
         None

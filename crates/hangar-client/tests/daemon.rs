@@ -307,6 +307,11 @@ fn threads(pid: u32) -> usize {
             .expect("powershell answers");
         return String::from_utf8_lossy(&out.stdout).trim().parse().expect("a thread count");
     }
+    if cfg!(target_os = "macos") {
+        // One line per thread after the header.
+        let out = Command::new("ps").args(["-M", "-p", &pid.to_string()]).output().unwrap();
+        return String::from_utf8_lossy(&out.stdout).lines().count().saturating_sub(1);
+    }
     std::fs::read_dir(format!("/proc/{pid}/task")).expect("the process is there").count()
 }
 

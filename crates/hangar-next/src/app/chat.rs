@@ -45,6 +45,8 @@ use iced::widget::text::LineHeight;
 
 /// The media panel's width beside the turns, as `media.rs` draws it.
 const MEDIA_PANEL: f32 = 300.0;
+/// The tallest the spoken presentation above the box grows; a taller visual scrolls.
+const PRESENTATION_HEIGHT: f32 = 420.0;
 /// How far above and below the viewport turns are still drawn.
 const OVERDRAW: f32 = 900.0;
 /// The viewport assumed before the list first reports its size.
@@ -1594,13 +1596,19 @@ impl App {
             }
             ChatMsg::Listen(id, turn) => {
                 let Some(chat) = self.chats.get(&id) else { return Task::none() };
-                let said = chat
-                    .thread()
-                    .index_of(turn)
-                    .map(|at| chat.thread().turns[at].turn.text.clone());
-                if let Some(said) = said {
+                let turns = &chat.thread().turns;
+                let found = chat.thread().index_of(turn).map(|at| {
+                    let asked = turns[..at]
+                        .iter()
+                        .rev()
+                        .find(|v| v.turn.speaker == hangar_chat::Speaker::User)
+                        .map(|v| v.turn.text.clone())
+                        .unwrap_or_default();
+                    (turns[at].turn.text.clone(), asked)
+                });
+                if let Some((said, asked)) = found {
                     // Cut the way the daemon cuts a finished turn, so both play one cached audio.
-                    self.replay(&id, &hangar_core::speech::turn::clip(said.trim()));
+                    self.replay(&id, &hangar_core::speech::turn::clip(said.trim()), &asked);
                 }
                 return Task::none();
             }
@@ -2168,6 +2176,10 @@ impl App {
         typed.sent_at = at_ms;
         if !said.is_empty() {
             let alone = staged.is_empty() && pasted.is_empty();
+            let said = match self.voice_note_for(id, &said) {
+                true => hangar_core::speech::script::message(&said),
+                false => said,
+            };
             let typed = if alone { said } else { format!("{said} ") };
             let bytes = match bracketed && typed.contains('\n') {
                 true => hangar_core::terminal::keys::paste(&typed, true),
@@ -2196,6 +2208,42 @@ impl App {
             false => later(enter_delay(length), to_app(ChatMsg::Enter(id.to_string()))),
         };
         Task::batch([end, enter])
+    }
+
+    /// Whether a message to `id` carries the voice mode's note, which asks its agent for a
+    /// spoken script: the voice is on for it, it is not a spoken conversation (whose own note
+    /// asks for spoken replies) and it is not a command.
+    pub(super) fn voice_note_for(&self, id: &str, said: &str) -> bool {
+        let command = said.trim_start().starts_with('/');
+        self.speech_record().speaks_for(id) && !self.speech.conversing.contains_key(id) && !command
+    }
+
+    /// The presentation of what the voice is saying in `id`: the segment's visual, or its words
+    /// when it shows nothing, and where it is among the rest.
+    fn presentation<'a>(&'a self, id: &str) -> Option<Element<'a, Message>> {
+        let p = &self.palette;
+        let showing = self.speech.showing(id)?;
+        let segment = showing.current()?.clone();
+        let total = showing.segments.len();
+        let at = showing.at.min(total.saturating_sub(1)) + 1;
+        let header = text(format!("Mostrando mientras te hablo · {at} de {total}"))
+            .size(11)
+            .color(color(p.text.tertiary));
+        let body: Element<'a, Message> = match &segment.show {
+            Some(show) => self
+                .visual(id, hangar_chat::components::LANGUAGE, show)
+                .unwrap_or_else(|| text(segment.say.clone()).size(ty::READ).into()),
+            None => text(segment.say.clone()).size(ty::READ).color(color(p.text.secondary)).into(),
+        };
+        let card = column![header, scrollable(body).height(Length::Shrink)].spacing(6);
+        Some(
+            container(card)
+                .padding([8, 10])
+                .width(Length::Fill)
+                .max_height(PRESENTATION_HEIGHT)
+                .style(move |_| panel_box(p))
+                .into(),
+        )
     }
 
     /// Marks the bubble of this one send as not sent, so it stops saying "enviando…".
@@ -4973,6 +5021,9 @@ impl App {
                 chips = chips.push(chip(self::clip(&first_line(said), 60), false, p));
             }
             inner = inner.push(chips.wrap());
+        }
+        if let Some(shown) = self.presentation(id) {
+            inner = inner.push(shown);
         }
         if let Some(said) = &chat.note {
             inner = inner.push(text(said.clone()).size(11).color(color(p.text.tertiary)));

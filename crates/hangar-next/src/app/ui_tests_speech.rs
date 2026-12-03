@@ -6,10 +6,11 @@
 use super::chat::ChatMsg;
 use super::settings::{Msg, Section, field_id};
 use super::ui_tests::{run, session, shown, two_tabs, ui};
-use super::ui_tests_chat::{answered, chatting, said};
+use super::ui_tests_chat::{answered, chatting, chatting_bracketed, said};
 use super::*;
 use hangar_client::Event;
 use hangar_proto::{SessionDetail, TurnInfo};
+use iced::widget::text_editor;
 
 const FAKE_KEY: &str = "fake-key-for-tests-1234wxyz";
 
@@ -152,6 +153,80 @@ fn escuchar_reads_an_answer_and_detener_stops_it() {
     assert_eq!(playing(&app), None);
     app.config = Some(hangar_core::config::Config::defaults());
     assert!(ui(&app).find("Escuchar").is_err(), "hidden while the voice is off");
+}
+
+/// An answer whose agent wrote a spoken script with a visual for its first segment.
+const SCRIPTED: &str = "Agregué el campo al endpoint.\n\n```hangar\n{\"type\":\"voice\",\
+    \"segments\":[{\"say\":\"Hace falta el ticket porque la API no manda el total.\",\
+    \"show\":{\"type\":\"callout\",\"text\":\"La API no manda el total\"}},\
+    {\"say\":\"Con el cambio la pantalla lo muestra.\"}]}\n```";
+
+#[test]
+fn a_scripted_answer_hides_its_script_and_shows_each_segment_while_it_plays() {
+    let (mut app, _scratch) =
+        chatting(&[said("¿para qué el ticket de backend?"), answered(SCRIPTED)]);
+    app.config = Some(speaking());
+    let blocks = &app.chats["a"].main.turns[1].blocks;
+    assert_eq!(blocks.len(), 1, "only the prose is drawn: {blocks:?}");
+    assert!(ui(&app).find("La API no manda el total").is_err(), "the script is not in the chat");
+    let answer = app.chats["a"].main.turns[1].id;
+    let _ = app.update(Message::Chat(ChatMsg::Listen("a".into(), answer)));
+    assert_eq!(playing(&app).as_deref(), Some("a"));
+    {
+        let mut shown = ui(&app);
+        assert!(shown.find("Mostrando mientras te hablo · 1 de 2").is_ok());
+        assert!(shown.find("La API no manda el total").is_ok(), "the first segment's visual");
+    }
+    let showing = app.speech.playing().map(|p| p.showing.clone()).expect("a presentation");
+    showing.lock().unwrap().at = 1;
+    {
+        let mut shown = ui(&app);
+        assert!(shown.find("Mostrando mientras te hablo · 2 de 2").is_ok(), "it moved on");
+        assert!(shown.find("Con el cambio la pantalla lo muestra.").is_ok(), "its words");
+    }
+    let _ = app.update(Message::Chat(ChatMsg::Listen("a".into(), answer)));
+    assert!(ui(&app).find("Mostrando mientras te hablo · 2 de 2").is_err(), "a stop ends it");
+}
+
+#[test]
+fn only_the_session_on_screen_is_heard_or_shown() {
+    let (mut app, _) = two_tabs();
+    app.config = Some(speaking());
+    let _ = app.update(listed(&[("a", "1"), ("b", "1")], &[]));
+    let _ = app.update(listed(&[("a", "1"), ("b", "2")], &[]));
+    assert_eq!(playing(&app), None, "b's turn waits while a is on screen");
+    let _ = app.update(listed(&[("a", "2"), ("b", "2")], &[]));
+    assert_eq!(playing(&app).as_deref(), Some("a"));
+    let focus = app.focus;
+    if let Some(slot) = app.panes.get_mut(focus) {
+        slot.session = None;
+    }
+    let _ = app.update(listed(&[("a", "2"), ("b", "2")], &[]));
+    assert_eq!(playing(&app), None, "a went quiet when it left the screen");
+    assert!(app.speech.showing("a").is_none() && app.speech.showing("b").is_none());
+}
+
+#[test]
+fn with_the_voice_on_a_message_asks_its_agent_for_a_spoken_script() {
+    let (mut app, fake, _scratch) = chatting_bracketed();
+    app.config = Some(speaking());
+    app.chats.get_mut("a").unwrap().draft = text_editor::Content::with_text("¿y el build?");
+    let _ = app.update(Message::Chat(ChatMsg::Send("a".into())));
+    let note = hangar_core::speech::script::NOTE;
+    assert!(
+        fake.said().iter().any(|s| *s == format!("input a ¿y el build? {note}")),
+        "{:?}",
+        fake.said()
+    );
+    assert!(ui(&app).find("¿y el build?").is_ok(), "his bubble shows his words");
+    assert!(ui(&app).find(note).is_err(), "not the note");
+    app.chats.get_mut("a").unwrap().draft = text_editor::Content::with_text("/clear");
+    let _ = app.update(Message::Chat(ChatMsg::Send("a".into())));
+    assert_eq!(fake.said().iter().filter(|s| s.contains(note)).count(), 1, "not on a command");
+    app.config = Some(hangar_core::config::Config::defaults());
+    app.chats.get_mut("a").unwrap().draft = text_editor::Content::with_text("otra");
+    let _ = app.update(Message::Chat(ChatMsg::Send("a".into())));
+    assert_eq!(fake.said().iter().filter(|s| s.contains(note)).count(), 1, "voice off: none");
 }
 
 #[test]

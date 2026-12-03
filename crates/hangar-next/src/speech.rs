@@ -12,6 +12,7 @@ use hangar_core::speech::pipeline::{self, Parts, Request};
 use hangar_core::speech::play::{Stop, SystemPlayer};
 use hangar_core::speech::provider::{self, Env};
 use hangar_core::speech::rules::Heard;
+use hangar_core::speech::script;
 use hangar_proto::{SessionDetail, TurnInfo};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -38,6 +39,33 @@ pub struct Playing {
     pub stop: Arc<Stop>,
     /// Set by its thread when the queue ran out.
     pub done: Arc<AtomicBool>,
+    /// What the message playing shows as it talks, when its script has visuals.
+    pub showing: Arc<Mutex<Showing>>,
+}
+
+/// The presentation of a message whose agent wrote a script with visuals
+/// ([`hangar_core::speech::script`]): each segment's words and the `hangar` block shown
+/// while they are said, and the segment playing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Showing {
+    pub segments: Vec<script::Segment>,
+    pub at: usize,
+}
+
+impl Showing {
+    /// The presentation of `message`: its script's segments when any shows something.
+    pub fn of(message: &str) -> Showing {
+        let segments = script::find(message)
+            .filter(script::Script::has_visuals)
+            .map(|s| s.segments)
+            .unwrap_or_default();
+        Showing { segments, at: 0 }
+    }
+
+    /// The segment on screen now.
+    pub fn current(&self) -> Option<&script::Segment> {
+        self.segments.get(self.at.min(self.segments.len().saturating_sub(1)))
+    }
 }
 
 /// What the microphone listens for now.
@@ -86,6 +114,8 @@ pub struct Say {
     pub asked: String,
     /// Read as written, summarizing only a long one: replies in a conversation and the cue.
     pub as_is: bool,
+    /// The language the user spoke in, when known: a conversation's.
+    pub language: String,
 }
 
 impl Speech {
@@ -167,6 +197,13 @@ impl Speech {
         }
     }
 
+    /// What the message playing in `session` shows now, when it has a presentation.
+    pub fn showing(&self, session: &str) -> Option<Showing> {
+        let playing = self.playing().filter(|p| p.session == session)?;
+        let showing = playing.showing.lock().ok()?.clone();
+        (!showing.segments.is_empty()).then_some(showing)
+    }
+
     /// Whether `message` is the one playing.
     pub fn plays(&self, message: &str) -> bool {
         let key = cache::message_key(message);
@@ -200,12 +237,14 @@ impl Speech {
         let done = Arc::new(AtomicBool::new(false));
         let message = Arc::new(Mutex::new(cache::message_key(&say.message)));
         let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let showing = Arc::new(Mutex::new(Showing::of(&say.message)));
         self.playing = Some(Playing {
             session: say.session.clone(),
             message: message.clone(),
             queue: queue.clone(),
             stop: stop.clone(),
             done: done.clone(),
+            showing: showing.clone(),
         });
         if let Ok(mut now) = self.now.lock() {
             *now = Some((stop.clone(), done.clone()));
@@ -222,15 +261,27 @@ impl Speech {
             std::thread::Builder::new().name("hangar-next speech".into()).spawn(move || {
                 let voice = provider::voice(&record, &env);
                 let summarizer = provider::summarizer(&record, &env);
+                let segment = |at: usize| {
+                    if let Ok(mut showing) = showing.lock() {
+                        showing.at = at;
+                    }
+                };
                 let parts = Parts {
                     voice: voice.as_ref(),
                     summarizer: summarizer.as_ref(),
                     player: &SystemPlayer,
+                    segment: &segment,
                 };
                 let mut next = Some(say);
+                let mut first = true;
                 while let Some(say) = next.take() {
                     if let Ok(mut playing) = message.lock() {
                         *playing = cache::message_key(&say.message);
+                    }
+                    if !std::mem::replace(&mut first, false)
+                        && let Ok(mut shown) = showing.lock()
+                    {
+                        *shown = Showing::of(&say.message);
                     }
                     let request = Request {
                         message: say.message,
@@ -238,6 +289,7 @@ impl Speech {
                         record: record.clone(),
                         cache_dir: cache_dir.clone(),
                         as_is: say.as_is,
+                        language: say.language,
                     };
                     if let Err(e) = pipeline::run(&request, &parts, &stop)
                         && !stop.stopped()
@@ -399,6 +451,7 @@ fn say(details: &HashMap<String, SessionDetail>, session: &str) -> Option<Say> {
         message: turn.text.clone(),
         asked: turn.asked.clone(),
         as_is: false,
+        language: String::new(),
     })
 }
 

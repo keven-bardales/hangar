@@ -1795,7 +1795,7 @@ fn the_rails_links_say_a_pull_requests_state_under_its_name() {
 }
 
 /// Session `a` as a conversation whose terminal asked for bracketed paste, as Claude Code does.
-fn chatting_bracketed() -> (App, std::sync::Arc<super::ui_tests::Fake>, Scratch) {
+pub(super) fn chatting_bracketed() -> (App, std::sync::Arc<super::ui_tests::Fake>, Scratch) {
     let (mut app, fake) = two_tabs();
     let scratch = Scratch::new();
     let path = scratch.0.join("s.jsonl");

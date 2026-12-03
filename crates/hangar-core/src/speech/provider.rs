@@ -13,6 +13,8 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// What a voice produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -328,10 +330,10 @@ fn google_call(
             vec![("x-goog-api-key".into(), env.key(Service::Gemini)?)],
         )),
         Google::Vertex => {
-            let token = gcloud(&["auth", "print-access-token"], stop)
+            let token = remembered_gcloud(&["auth", "print-access-token"], TOKEN_KEEP, stop)
                 .context("run `gcloud auth login` first")?;
             let project = match record.vertex_project.trim() {
-                "" => gcloud(&["config", "get-value", "project"], stop)
+                "" => remembered_gcloud(&["config", "get-value", "project"], PROJECT_KEEP, stop)
                     .context("set speech.vertex_project or `gcloud config set project <id>`")?,
                 project => project.to_string(),
             };
@@ -360,6 +362,44 @@ pub fn vertex_url(project: &str, location: &str, model: &str) -> String {
         "https://{host}/v1/projects/{project}/locations/{location}/publishers/google/models/\
          {model}:generateContent"
     )
+}
+
+/// How long a `gcloud` access token is reused. Google's last an hour; starting `gcloud` takes
+/// 1.5 to 2.5 seconds on Windows, paid before every request when it is not kept.
+const TOKEN_KEEP: Duration = Duration::from_secs(45 * 60);
+
+/// How long the `gcloud` project is reused before it is asked again.
+const PROJECT_KEEP: Duration = Duration::from_secs(10 * 60);
+
+/// What `gcloud` printed lately, by its arguments, and when.
+static GCLOUD_SAID: Mutex<Vec<(String, String, Instant)>> = Mutex::new(Vec::new());
+
+/// [`gcloud`]'s line for `args`, reused for `keep` after it was read.
+fn remembered_gcloud(args: &[&str], keep: Duration, stop: &Stop) -> Result<String> {
+    remembered(&args.join(" "), keep, || gcloud(args, stop))
+}
+
+/// The value kept for `key` while younger than `keep`, else `read`'s, kept on success.
+fn remembered(key: &str, keep: Duration, read: impl FnOnce() -> Result<String>) -> Result<String> {
+    let kept = GCLOUD_SAID.lock().ok().and_then(|said| {
+        said.iter().find(|(k, _, at)| k == key && at.elapsed() < keep).map(|(_, v, _)| v.clone())
+    });
+    if let Some(value) = kept {
+        return Ok(value);
+    }
+    let value = read()?;
+    if let Ok(mut said) = GCLOUD_SAID.lock() {
+        said.retain(|(k, _, _)| k != key);
+        said.push((key.to_string(), value.clone(), Instant::now()));
+    }
+    Ok(value)
+}
+
+/// Drops the kept `gcloud` lines, so a token Google refused is read again.
+fn forget_gcloud() {
+    if let Ok(mut said) = GCLOUD_SAID.lock() {
+        said.clear();
+    }
 }
 
 /// One line `gcloud` prints. On Windows it is a `.cmd`, which only `cmd` runs.
@@ -395,6 +435,10 @@ fn google_post(
     loop {
         match http::post_json(url, &headers, &Payload::Json(body), &env.scratch, stop) {
             Err(e) => {
+                let status = e.downcast_ref::<http::HttpError>().map(|h| h.status);
+                if status == Some(401) {
+                    forget_gcloud();
+                }
                 let limited = e.downcast_ref::<http::HttpError>().is_some_and(|h| {
                     h.status == 429 && !h.message.to_lowercase().contains("per_day")
                 });
@@ -506,7 +550,7 @@ impl Summarize for GeminiText {
         let (url, headers) = google_call(self.google, &self.record, &self.env, model, &stop)?;
         let body = json!({
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.3, "maxOutputTokens": 300},
+            "generationConfig": {"temperature": 0.3, "maxOutputTokens": 2048},
         });
         gemini_text(&google_post(&url, &headers, &body, &self.env, &stop)?)
     }
@@ -741,6 +785,25 @@ fn or_default<'a>(value: &'a str, default: &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gcloud_line_is_read_once_while_it_is_fresh() {
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let read = || {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("token-1".to_string())
+        };
+        let keep = Duration::from_secs(60);
+        assert_eq!(remembered("test only: kept", keep, read).unwrap(), "token-1");
+        assert_eq!(remembered("test only: kept", keep, read).unwrap(), "token-1");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1, "gcloud ran once");
+        assert_eq!(remembered("test only: stale", Duration::ZERO, read).unwrap(), "token-1");
+        assert_eq!(remembered("test only: stale", Duration::ZERO, read).unwrap(), "token-1");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 3, "an old one is read again");
+        let failed = remembered("test only: failed", keep, || bail!("no login"));
+        assert!(failed.is_err());
+        assert_eq!(remembered("test only: failed", keep, read).unwrap(), "token-1", "not kept");
+    }
 
     fn env(name: &str) -> Env {
         let base =

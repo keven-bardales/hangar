@@ -93,12 +93,14 @@ pub fn normalize(code: &str) -> Option<String> {
     ((2..=3).contains(&base.len()) && base.chars().all(|c| c.is_ascii_lowercase())).then_some(base)
 }
 
-/// The language to speak in: the forced one when it is a language, else the answer's, else
-/// the request's, else [`FALLBACK`].
-pub fn pick(forced: &str, answer: &str, asked: &str) -> String {
+/// The language to speak in: the forced one when it is a language, else the one the user
+/// writes or speaks in (`user`), else the answer's, else [`FALLBACK`]. The user's comes first
+/// because an agent often answers in English, or mostly in English words, to a user who
+/// wrote in Spanish, and he wants to hear his own language.
+pub fn pick(forced: &str, user: &str, answer: &str) -> String {
     normalize(forced)
+        .or_else(|| detect(user).map(str::to_string))
         .or_else(|| detect(answer).map(str::to_string))
-        .or_else(|| detect(asked).map(str::to_string))
         .unwrap_or_else(|| FALLBACK.to_string())
 }
 
@@ -136,9 +138,18 @@ mod tests {
         assert_eq!(normalize("PT_br").as_deref(), Some("pt"));
         assert_eq!(normalize(""), None);
         assert_eq!(normalize("español"), None);
-        assert_eq!(pick("fr", "Listo, arreglé el build y los tests.", ""), "fr");
-        assert_eq!(pick("", "Listo, arreglé el build y los tests.", ""), "es");
-        assert_eq!(pick("x1", "cargo test", "¿qué hiciste con el build?"), "es");
-        assert_eq!(pick("", "cargo test", "ok"), FALLBACK);
+        assert_eq!(pick("fr", "", "Listo, arreglé el build y los tests."), "fr");
+        assert_eq!(pick("", "", "Listo, arreglé el build y los tests."), "es");
+        assert_eq!(pick("x1", "¿qué hiciste con el build?", "cargo test"), "es");
+        assert_eq!(pick("", "ok", "cargo test"), FALLBACK);
+    }
+
+    #[test]
+    fn he_hears_the_language_he_wrote_in_even_when_the_agent_answered_in_english() {
+        let asked = "¿para qué ocupamos un ticket de backend?";
+        let answer = "We need a backend ticket because the API does not return the card total.";
+        assert_eq!(detect(answer), Some("en"));
+        assert_eq!(pick("", asked, answer), "es");
+        assert_eq!(pick("en", asked, answer), "en", "speech.language still wins");
     }
 }

@@ -2314,8 +2314,11 @@ impl App {
             .daemon()
             .and_then(|l| l.since_pong())
             .is_some_and(|silent| silent >= crate::context::SILENT_AFTER);
+        // A spoken presentation moves to its next segment as the voice reaches it.
+        let presenting = self.focused().is_some_and(|id| self.speech.showing(id).is_some());
         pulsing
             || silent
+            || presenting
             || self.quiet.is_some()
             || self.quiet_picker
             || self.dictation.is_some()
@@ -4223,6 +4226,10 @@ impl App {
     /// shows a failed reading once.
     fn speak_turns(&mut self, sessions: &[hangar_core::control::Session], on_screen: Option<&str>) {
         let record = self.speech_record();
+        // Only the session on screen is ever heard: one he moved away from goes quiet.
+        if self.speech.playing().is_some_and(|p| Some(p.session.as_str()) != on_screen) {
+            self.speech.stop();
+        }
         // A conversation's agent keeps talking while it works; any other reading is cut.
         if let Some(playing) = self.speech.playing().map(|p| p.session.clone())
             && !self.speech.conversing.contains_key(&playing)
@@ -4383,8 +4390,15 @@ impl App {
     fn say_in_conversation(&mut self, id: &str, message: String) {
         let record = self.speech_record();
         let profile = self.profile.clone();
-        let say =
-            crate::speech::Say { session: id.into(), message, asked: String::new(), as_is: true };
+        let language =
+            self.speech.conversing.get(id).map(|t| t.language.clone()).unwrap_or_default();
+        let say = crate::speech::Say {
+            session: id.into(),
+            message,
+            asked: String::new(),
+            as_is: true,
+            language,
+        };
         self.speech.enqueue(say, &record, profile.as_deref(), crate::speech::may_use_audio());
     }
 
@@ -4409,8 +4423,9 @@ impl App {
         }
     }
 
-    /// Plays an agent's message again, or stops it when it is the one playing.
-    pub(crate) fn replay(&mut self, session: &str, message: &str) {
+    /// Plays an agent's message again, or stops it when it is the one playing. `asked` is the
+    /// user's message it answered, which tells the language to say it in.
+    pub(crate) fn replay(&mut self, session: &str, message: &str, asked: &str) {
         if self.speech.plays(message) {
             self.speech.stop();
             return;
@@ -4419,6 +4434,7 @@ impl App {
         let say = crate::speech::Say {
             session: session.into(),
             message: message.into(),
+            asked: asked.into(),
             ..crate::speech::Say::default()
         };
         let profile = self.profile.clone();

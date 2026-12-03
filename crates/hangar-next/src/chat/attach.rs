@@ -164,6 +164,7 @@ pub fn file_uris(list: &str) -> Vec<PathBuf> {
 }
 
 /// A Windows bitmap (a `.bmp` file's bytes) as a PNG.
+#[cfg(any(windows, test))]
 pub fn bmp_to_png(bmp: &[u8]) -> Option<Vec<u8>> {
     let picture = image::load_from_memory_with_format(bmp, image::ImageFormat::Bmp).ok()?;
     let mut png = Vec::new();
@@ -189,12 +190,12 @@ pub enum Dialog {
 
 /// The Linux file dialog to run: GNOME's `zenity`, else KDE's `kdialog`, by what `found` says
 /// is installed. `None` when neither is.
-#[cfg(any(not(windows), test))]
+#[cfg(test)]
 pub fn linux_picker(found: impl Fn(&str) -> bool) -> Option<(&'static str, Vec<String>)> {
     linux_dialog(&Dialog::File, PICK_TITLE, found)
 }
 
-/// [`linux_picker`] for any kind of dialog, titled `title`.
+/// The Linux file dialog (`zenity`, else `kdialog`) for any kind of dialog, titled `title`.
 #[cfg(any(not(windows), test))]
 pub fn linux_dialog(
     kind: &Dialog,

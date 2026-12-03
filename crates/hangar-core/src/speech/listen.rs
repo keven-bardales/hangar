@@ -295,8 +295,8 @@ impl Mic for ProgramMic {
             }
             n += 1;
         }
-        for (slot, pair) in samples.iter_mut().zip(bytes[..n].chunks_exact(2)) {
-            *slot = i16::from_le_bytes([pair[0], pair[1]]);
+        for (slot, pair) in samples.iter_mut().zip(bytes[..n].as_chunks::<2>().0) {
+            *slot = i16::from_le_bytes(*pair);
         }
         Ok(n / 2)
     }

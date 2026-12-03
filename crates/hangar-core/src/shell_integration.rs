@@ -12,6 +12,11 @@
 /// prints lands inside the `C` mark, whose extra fields readers ignore. An empty Enter prints
 /// no `PS0`, so it adds no command. The prompt function re-wraps `PS1`
 /// each time because themes (starship, oh-my-posh) rebuild it in their own `PROMPT_COMMAND`.
+///
+/// Bash before 4.4, such as the 3.2 macOS ships as `/bin/bash`, has no `PS0`. There a `DEBUG`
+/// trap writes `C`, armed when the prompt is drawn and spent on the first command after it; the
+/// prompt's own `__hangar_before` spends it without marking, which is what an empty Enter runs.
+/// A `DEBUG` trap the user already set is kept, and then that bash gets no `C` or `D`.
 pub const BASH: &str = r#"[ -f ~/.bashrc ] && . ~/.bashrc
 if [ -z "$__hangar_marks" ]; then
 __hangar_marks=1
@@ -26,9 +31,20 @@ __hangar_after() {
     *'133;B'*) ;;
     *) PS1='\[\033]133;A\007\]'"$PS1"'\[\033]133;B\007\]' ;;
   esac
+  __hangar_ready=1
 }
 PROMPT_COMMAND="__hangar_before;${PROMPT_COMMAND:+$PROMPT_COMMAND;}__hangar_after"
 PS0=$'\033]133;C;''${__hangar_ran:=1}'$'\007'"$PS0"
+if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 404 )) && [ -z "$(trap -p DEBUG)" ]; then
+__hangar_debug() {
+  [ -n "$__hangar_ready" ] || return 0
+  __hangar_ready=
+  case "$BASH_COMMAND" in __hangar_before*) return 0 ;; esac
+  __hangar_ran=1
+  printf '\033]133;C\007'
+}
+trap '__hangar_debug' DEBUG
+fi
 fi
 "#;
 
@@ -97,16 +113,28 @@ mod tests {
     /// command, an empty line and a passing one, and reads the marks it wrote.
     #[test]
     fn bash_marks_each_command_and_its_exit_code() {
+        bash_marks(BASH, "ps0");
+    }
+
+    /// The `DEBUG` trap bash before 4.4 uses, made to run on whatever bash this machine has.
+    #[test]
+    fn bash_without_ps0_marks_each_command_through_its_debug_trap() {
+        let hooks = BASH.replace("< 404 ))", "< 100000 ))").replace("PS0=", "__hangar_no_ps0=");
+        assert_ne!(hooks, BASH);
+        bash_marks(&hooks, "debug");
+    }
+
+    fn bash_marks(hooks: &str, tag: &str) {
         let program = match crate::platform::shell() {
             crate::platform::Shell::Bash(program) => program,
             crate::platform::Shell::PowerShell(_) => return,
         };
-        let dir = std::env::temp_dir().join(format!("hangar-marks-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hangar-marks-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a temporary folder");
         let rc = dir.join("rc");
         // The user's own PROMPT_COMMAND, which must keep running.
         std::fs::write(dir.join(".bashrc"), "PROMPT_COMMAND='printf mine'\n").expect("writes");
-        std::fs::write(&rc, BASH).expect("writes the hooks");
+        std::fs::write(&rc, hooks).expect("writes the hooks");
         let output = std::process::Command::new(&program)
             .arg("--rcfile")
             .arg(rc.to_string_lossy().replace('\\', "/"))
@@ -130,9 +158,10 @@ mod tests {
             .iter()
             .filter_map(|s| if let Sequence::Done(c) = s { Some(*c) } else { None })
             .collect();
-        assert_eq!(ended, [Some(1), Some(0)], "the empty line ran nothing: {marks:?}");
+        let text = String::from_utf8_lossy(&bytes);
+        assert_eq!(ended, [Some(1), Some(0)], "the empty line ran nothing: {marks:?} {text:?}");
         let prompts = marks.iter().filter(|s| **s == Sequence::Prompt).count();
-        assert_eq!(prompts, 4, "one prompt per line read: {marks:?}");
+        assert_eq!(prompts, 4, "one prompt per line read: {marks:?} {text:?}");
         assert!(String::from_utf8_lossy(&bytes).contains("mine"), "their PROMPT_COMMAND ran");
     }
 

@@ -88,6 +88,8 @@ pub fn watch(root: &Path, mut on_batch: impl FnMut(Batch) + Send + 'static) -> R
     watcher
         .watch(root, RecursiveMode::Recursive)
         .with_context(|| format!("could not watch {}", root.display()))?;
+    // macOS reports events by the real path (`/private/var/...` for `/var/...`).
+    let real = std::fs::canonicalize(root).ok().filter(|real| real != root);
     let root = root.to_path_buf();
     std::thread::Builder::new()
         .name("hangar-files-watch".into())
@@ -95,12 +97,12 @@ pub fn watch(root: &Path, mut on_batch: impl FnMut(Batch) + Send + 'static) -> R
             // Ends when the watcher is dropped, which drops the sender.
             while let Ok(first) = rx.recv() {
                 let mut batch = Batch::default();
-                add(&root, &mut batch, first);
+                add(&root, real.as_deref(), &mut batch, first);
                 let started = Instant::now();
                 loop {
                     let left = MAX_BATCH_WAIT.saturating_sub(started.elapsed());
                     match rx.recv_timeout(DEBOUNCE.min(left)) {
-                        Ok(event) => add(&root, &mut batch, event),
+                        Ok(event) => add(&root, real.as_deref(), &mut batch, event),
                         Err(RecvTimeoutError::Timeout) => break,
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
@@ -117,7 +119,16 @@ pub fn watch(root: &Path, mut on_batch: impl FnMut(Batch) + Send + 'static) -> R
     Ok(Watcher { _watcher: watcher })
 }
 
-fn add(root: &Path, batch: &mut Batch, event: notify::Result<notify::Event>) {
+/// `path` spelled under `root` when the system reported it under `real`, the same folder with
+/// its links resolved, so receivers match it against the paths they know.
+fn as_given(root: &Path, real: Option<&Path>, path: PathBuf) -> PathBuf {
+    match real.and_then(|real| path.strip_prefix(real).ok()) {
+        Some(rel) if !path.starts_with(root) => root.join(rel),
+        _ => path,
+    }
+}
+
+fn add(root: &Path, real: Option<&Path>, batch: &mut Batch, event: notify::Result<notify::Event>) {
     let Ok(event) = event else {
         batch.overflow = true;
         return;
@@ -129,6 +140,7 @@ fn add(root: &Path, batch: &mut Batch, event: notify::Result<notify::Event>) {
         return;
     }
     for path in event.paths {
+        let path = as_given(root, real, path);
         match classify(root, &path) {
             Interest::Git => batch.git_changed = true,
             Interest::Noise => {}
@@ -164,6 +176,18 @@ mod tests {
             Interest::Worktree,
             "a name, not a folder"
         );
+    }
+
+    #[test]
+    fn an_event_under_the_real_path_is_named_under_the_watched_one() {
+        let root = Path::new("/var/w");
+        let real = Some(Path::new("/private/var/w"));
+        let given = as_given(root, real, PathBuf::from("/private/var/w/src/a.ts"));
+        assert_eq!(given, PathBuf::from("/var/w/src/a.ts"));
+        assert_eq!(classify(root, &given), Interest::Worktree);
+        let same = as_given(root, real, PathBuf::from("/var/w/src/a.ts"));
+        assert_eq!(same, PathBuf::from("/var/w/src/a.ts"));
+        assert_eq!(as_given(root, None, PathBuf::from("/x/a")), PathBuf::from("/x/a"));
     }
 
     #[test]

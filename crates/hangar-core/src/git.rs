@@ -490,9 +490,14 @@ mod tests {
 
     #[test]
     fn parses_main_and_linked_worktrees() {
-        let text =
-            "worktree /\nHEAD abc\nbranch refs/heads/main\n\nworktree /tmp\nHEAD def\ndetached\n\n";
-        let wts = parse_porcelain(text);
+        // Folders that exist on every system, since a listed folder that is gone is skipped.
+        let (main, linked) = (std::env::current_dir().unwrap(), std::env::temp_dir());
+        let text = format!(
+            "worktree {}\nHEAD abc\nbranch refs/heads/main\n\nworktree {}\nHEAD def\ndetached\n\n",
+            main.display(),
+            linked.display()
+        );
+        let wts = parse_porcelain(&text);
         assert_eq!(wts.len(), 2);
         assert_eq!(wts[0].branch.as_deref(), Some("main"));
         assert!(wts[0].is_main);

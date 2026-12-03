@@ -97,16 +97,23 @@ microphone is not drawn at all.
 ## Turns read aloud
 
 When an agent finishes a turn, Hangar can say what it answered, so you can follow a session
-without reading it. A short answer, up to 200 characters, is read as written, with code blocks,
-tables and links left out, a path said by its file name and a commit hash not said at all. A
-longer one is summarized in one or two sentences, in the first person, ending on the question
-the agent asked you. With no summarizer the first sentences are read instead.
+without reading it. What is said is written by the agent itself: while the voice is on for a
+session, every message you send it from the conversation box carries a note asking it to end
+its reply with a spoken script (see "The agent's spoken script" below). Hangar says that script
+word for word.
+
+A reply with no script falls back to Hangar's own retelling. A short answer, up to 200
+characters, already in your language is read as written, with code blocks, tables and links
+left out, a path said by its file name and a commit hash not said at all. A longer one, or one
+in another language, is retold by the summarizer (see "Summaries"). With no summarizer the first
+sentences are read instead.
 
 It is off until you turn it on: Ajustes, Voz, or `hangar voice on`.
 
 ### When it speaks
 
-- A turn that ends in the session on screen is said at once.
+- Only the session on screen is ever heard. A turn that ends there is said at once; when you
+  move to another session or to no session, what was playing stops.
 - A turn that ends in another session waits. Opening that session says its latest turn, once;
   older turns of it are skipped.
 - Sending a new message in that session, opening another session, or silencing the session
@@ -123,8 +130,49 @@ the last reply in its transcript. Any other agent's turn ends when its screen go
 Hangar already decides it is ready for a message, and its text is what the screen shows below
 the last line you typed.
 
-The language is read from the answer, Spanish, English, Portuguese, French, German or Italian;
-`speech.language` forces one.
+The language is the one you speak to the session: read from the message the turn answered
+(without the notes Hangar adds to it), or, in a spoken conversation, from what you last said.
+Only when your words do not tell, it is read from the answer. Spanish, English, Portuguese,
+French, German and Italian are told apart. An answer written in another language than yours is
+retold in yours by the summarizer rather than read as written. `speech.language` forces one.
+
+### The agent's spoken script
+
+While the voice is on for a session (the switch on and the session not silenced) and it is not
+a spoken conversation, each message sent from the conversation box goes with a note, on the
+same line, that asks the agent to end its reply with a block like this:
+
+````markdown
+```hangar
+{"type":"voice","say":"Te cuento: el total de la tarjeta sale en cero porque la API no lo manda..."}
+```
+````
+
+The note asks for what a person would tell a colleague out loud: what the agent is doing, how
+it is going, what it needs from you and which decisions are pending or were made, in the
+language of your message, naming the concrete things (which problem, what breaks today, what the
+change does, what it means for you) and explaining terms in plain words. It is not a reading or a
+summary of the reply. Commands (a message starting with `/`) go without the note. Any agent can
+answer it, since it is plain text in the message; the conversation shows your words without it,
+and it never shows the block, which is for the ears.
+
+The script can also show things while it talks. Instead of `say`, it lists segments, each with
+its words and what to show meanwhile: any `hangar` block (callout, steps, diff, flow, kv,
+chart, tree, image...) or the path of a picture such as a screenshot:
+
+```json
+{"type":"voice","segments":[
+  {"say":"Mirá, este es el error que sale hoy.","show":"C:/Users/you/shot.png"},
+  {"say":"El cambio agrega el campo y la pantalla ya lo muestra.",
+   "show":{"type":"callout","tone":"ok","text":"El total ya llega"}}]}
+```
+
+While such a script plays, the session's conversation shows "Mostrando mientras te hablo" above
+the box, with the current segment's visual, or its words when it shows nothing, and moves to the
+next segment as its voice starts. It follows the same rules as the voice: it is only there while
+the reply plays in the session on screen, a cut ends it, and "Escuchar" plays it again from the
+start. A JSON block wrapped by a narrow terminal still reads, since agents read from the screen
+show it that way.
 
 ### Voices
 
@@ -148,8 +196,20 @@ prints, and the region in `speech.vertex_location`, `global` by default. The tok
 
 ### Summaries
 
-`speech.summarizer` picks who shortens a long answer: `gemini` or `vertex` with a text model
-(`speech.summarizer_model`, `gemini-flash-latest` by default), `command`, or `none`.
+`speech.summarizer` picks who retells an answer that came with no script: `gemini` or
+`vertex` with a text model (`speech.summarizer_model`, `gemini-flash-latest` by default),
+`command`, or `none`. It is asked to talk like the agent explaining its work to a colleague, in
+your language, with the context needed to follow it and a length that fits the answer: a few
+sentences for a small one, a short spoken paragraph or two for a big one.
+
+### How soon it starts
+
+What is said is cut into pieces of at most 240 characters at sentence ends, and the first piece
+into at most 120, so the voice starts after the first sentence is made while the rest is made
+as it plays. A script skips the summarizer entirely. With Vertex, the `gcloud` token is kept for
+45 minutes and the project for 10 instead of running `gcloud` before every request: starting it
+takes 1.5 to 2.5 seconds on Windows, and it used to run twice for each piece and for the
+summary.
 
 ### API keys
 

@@ -1638,3 +1638,34 @@ said. Replies are read as written; only a very long one is summarized.
 would also change the sessions typed into.
 
 **Would change if:** agents gain a way to receive a per-message instruction out of band.
+
+## The agent writes what is spoken, in a block the chat hides
+
+**Problem:** a separate summarizer retold long answers in one or two sentences and lost the
+context: asked why a backend ticket was needed, the voice said "to close a gap in the backend"
+without saying which gap. Only the agent knows what matters in its own work.
+
+**Decision:** while the voice is on, each message sent from the conversation box ends with
+`script::NOTE`, asking the agent to end its reply with a `hangar` block of type `voice`: a
+spoken script in the user's language, or segments that each show a `hangar` block or a picture
+while they are said. Hangar says it word for word and the Markdown reader drops the block. The
+summarizer stays as the fallback for replies with no script, with a conversational prompt.
+
+**Not chosen:** a Claude Code hook, which only Claude Code would run and which would also
+change sessions typed into directly; a second model call to write the script, which costs time
+before every reply and knows less than the agent.
+
+**Would change if:** agents gain a way to receive a per-message instruction out of band.
+
+## The spoken language follows the user, not the answer
+
+**Problem:** the language was read from the answer first, so an agent that replied in English
+to a user writing in Spanish was spoken in English, and a short English reply was read as
+written.
+
+**Decision:** `speech.language` first, then the language of the user's message (without
+Hangar's notes) or the one he spoke in a conversation, then the answer's. A reply in another
+language than the one chosen goes through the summarizer to be retold in it.
+
+**Would change if:** users mix languages within a session often enough that the last message
+is a poor guide.

@@ -1,10 +1,15 @@
-# Dictation
+# Voice
+
+Two features use the voice: dictation, which turns what you say into text, and reading turns
+aloud, which says what an agent answered. They are set up apart.
+
+## Dictation
 
 The microphone in the conversation pane turns speech into text without anything leaving this
 machine. The phone page gets dictation free from the browser; the desktop has no such thing, so
 Hangar runs a local engine and only shows the button when that engine is really installed.
 
-## What it is made of
+### What it is made of
 
 | Piece | What it does |
 | ----- | ------------- |
@@ -16,7 +21,7 @@ Hangar runs a local engine and only shows the button when that engine is really 
 Nothing is uploaded and nothing is kept: the recording is a wav under the state folder and it is
 deleted the moment it has been read.
 
-## Installing it
+### Installing it
 
 No `sudo` anywhere. CMake is a user-local copy because the system has none, and everything lands
 under the data folder, which is where Hangar looks when the config says nothing:
@@ -53,7 +58,7 @@ Check it before expecting the button:
 ./build/bin/whisper-cli -m models/ggml-small.bin -l en -t 6 -nt -np -f samples/jfk.wav
 ```
 
-## How it behaves
+### How it behaves
 
 Click the microphone and it records; click it again and it stops, reads what it heard and puts
 the words **in the box**, after whatever is already written. They are never typed into the
@@ -74,7 +79,7 @@ Spanish, which is why `small` is the default.
 The recorder is stopped with `SIGINT`, not killed: `pw-record` writes the length into the wav
 header as it closes, and a killed recorder leaves a file the engine hears nothing in.
 
-## Changing it
+### Changing it
 
 `config.json` takes a `voice` block when the defaults are not what you want:
 
@@ -88,3 +93,99 @@ header as it closes, and a killed recorder leaves a file the engine hears nothin
 
 Leave a field out and it falls back to the install above. With no binary or no model on disk the
 microphone is not drawn at all.
+
+## Turns read aloud
+
+When an agent finishes a turn, Hangar can say what it answered, so you can follow a session
+without reading it. A short answer, up to 200 characters, is read as written, with code blocks,
+tables and links left out, a path said by its file name and a commit hash not said at all. A
+longer one is summarized in one or two sentences, in the first person, ending on the question
+the agent asked you. With no summarizer the first sentences are read instead.
+
+It is off until you turn it on: Ajustes, Voz, or `hangar voice on`.
+
+### When it speaks
+
+- A turn that ends in the session on screen is said at once.
+- A turn that ends in another session waits. Opening that session says its latest turn, once;
+  older turns of it are skipped.
+- Sending a new message in that session, opening another session, or silencing the session
+  cuts what is being said.
+- "Escuchar", under every answer in the conversation, says it again from the cache, with no new
+  call to the provider; while it plays the button reads "Detener" and stops it.
+
+A session is silenced alone from its card's menu ("Silenciar su voz") or with
+`hangar voice off <id|query>`; `hangar voice on <id|query>` brings it back. With no session,
+`hangar voice on|off` is the switch for every session.
+
+Any agent works. Claude Code's turn ends when its `Stop` hook reports it done, and its text is
+the last reply in its transcript. Any other agent's turn ends when its screen goes quiet, as
+Hangar already decides it is ready for a message, and its text is what the screen shows below
+the last line you typed.
+
+The language is read from the answer, Spanish, English, Portuguese, French, German or Italian;
+`speech.language` forces one.
+
+### Voices
+
+| `speech.provider` | What speaks | What it needs |
+| --- | --- | --- |
+| `system` | The voices the system has: SAPI on Windows, `say` on macOS, `espeak-ng` or `spd-say` on Linux | Nothing on Windows and macOS; `espeak-ng` or `speech-dispatcher` on Linux |
+| `gemini` | Gemini's speech model through Google AI Studio | An API key |
+| `vertex` | The same model through Vertex AI on Google Cloud | `gcloud auth login` and a project |
+| `elevenlabs` | ElevenLabs' text to speech | An ElevenLabs API key |
+| `command` | Any program you name | The program |
+
+Gemini and Vertex default to the model `gemini-3.8-flash-tts` and the voice `Achird`;
+`speech.model` and `speech.voice` change them. ElevenLabs defaults to the model
+`eleven_flash_v2_5` and the voice `JBFqnCBsd6RMkjVDRZzb`; `speech.voice` takes a voice id from
+your ElevenLabs library. On Linux and macOS `speech.voice` names a system voice; on Windows any
+part of an installed voice's name picks it.
+
+Vertex uses the project in `speech.vertex_project`, or the one `gcloud config get-value project`
+prints, and the region in `speech.vertex_location`, `global` by default. The token comes from
+`gcloud auth print-access-token` for every call, so nothing is stored.
+
+### Summaries
+
+`speech.summarizer` picks who shortens a long answer: `gemini` or `vertex` with a text model
+(`speech.summarizer_model`, `gemini-flash-latest` by default), `command`, or `none`.
+
+### API keys
+
+A Gemini key is read from `GEMINI_API_KEY`, an ElevenLabs key from `ELEVENLABS_API_KEY`. Without
+the variable, the key is read from a file Ajustes writes when you paste it into Voz:
+`speech/gemini_key` or `speech/elevenlabs_key` beside `config.json`. The file is readable only by
+your user (mode `0600` on Linux and macOS; on Windows an access list with your account alone and
+nothing inherited). The key is never written to `config.json` or to a log, and the screen shows
+only its last four characters. Saving the field empty deletes the file.
+
+### The `command` contract
+
+`speech.command` is a shell line, run with `sh -c` on Linux and macOS and with the shell Hangar's
+sessions use on Windows. For each piece of speech:
+
+- The text arrives on standard input.
+- `HANGAR_SPEECH_LANG` holds the language code, `HANGAR_SPEECH_VOICE` the value of
+  `speech.voice`, and `HANGAR_SPEECH_WAV` a path where the program may write its audio.
+- The program either writes a WAV file and prints its path as the last line of its output, or
+  writes the WAV at `HANGAR_SPEECH_WAV`, or plays the speech itself and prints nothing.
+- Exiting with a code other than 0 is a failure; its error output is shown.
+
+A WAV is kept in the cache and played by Hangar, so "Escuchar" plays it again without running
+the program; speech the program played itself is not kept. Stopping kills the program and
+everything it started.
+
+```bash
+# Piper, a local neural voice, as the command provider
+piper --model ~/voices/es_ES-davefx-medium.onnx --output_file "$HANGAR_SPEECH_WAV"
+```
+
+`speech.summarizer_command` works the same way: it gets the whole instruction and the answer on
+standard input, `HANGAR_SPEECH_LANG` in its environment, and prints the summary.
+
+### The cache
+
+What was said for each answer, its text and its audio, is kept under the state folder in
+`speech/`, up to 128 MB; past that the oldest files go first. Changing the provider, the voice,
+the model or the language says it anew.

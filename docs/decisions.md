@@ -1544,3 +1544,64 @@ sessions depend on the daemon, and the renamed copy keeps everything for the use
 
 **Would change if:** the config gets a schema version and a migration path; a file from a newer
 version would then be told apart from a broken one.
+
+## The daemon finds turn ends, the window decides when to speak
+
+**Problem:** reading turns aloud needs to know when an agent finished and what it said, for
+Claude Code and for agents with no hooks, and to speak only where the user is looking.
+
+**Decision:** `hangard` publishes each session's last finished turn in `SessionDetail.turn`.
+Claude's turn ends on `Stop` (working to done, so a permission prompt mid-turn is not an end)
+and its text is the transcript's last reply, read once as soon as the turn ends. Any other
+agent's turn ends when its screen state leaves working and stays quiet for `QUIET_READY_MS`;
+its text is the screen below the last line typed into the session, which the daemon already
+sees in `input`. The window keeps which turns were heard (`speech::rules::Heard`) and speaks
+the one on screen, or the latest unheard one when its session opens. A turn the switches
+silence counts as heard, so turning the voice on later does not play a backlog.
+
+**Not chosen:** speaking from the daemon. It has no idea which session is on screen per
+window, and two windows would speak twice.
+
+**Would change if:** agents other than Claude Code get a hook that reports their reply.
+
+## Speech providers are programs and HTTPS calls behind two small traits
+
+**Problem:** the user wants the system voices, Gemini, Vertex AI, ElevenLabs and anything else,
+and tests must never call a real service or play audio.
+
+**Decision:** `speech::provider::Voice` (text to audio) and `Summarize` (text to text), with
+`Transcribe` shaped the same for speech to text. One match arm per provider builds them from the
+`speech` settings; `command` lets anything else plug in through stdin and environment
+variables. HTTPS goes through the system's `curl` with its config on stdin, so the API key is
+never on a command line. `pipeline::run` makes the next piece of speech while the current one
+plays, stops everything within 25 ms through one `Stop`, and keeps each finished answer's audio
+so a replay costs no call. Tests fake `Voice`, `Summarize` and `Play`.
+
+**Not chosen:** an HTTP crate (none is in the workspace, and `curl` ships with Windows 10+,
+macOS and every Linux desktop); an audio crate for playback (`PlaySound` on Windows and the
+system's player elsewhere play a WAV with no new dependency).
+
+**Would change if:** low latency needs streaming audio as it arrives, which `curl` to a file
+cannot do.
+
+## API keys live in a private file, not in config.json
+
+**Problem:** `config.json` is copied between machines, pasted into issues and read by every
+`hangar` command; a key there leaks.
+
+**Decision:** each key is read from its environment variable, else from
+`<config folder>/speech/<service>_key`, written by Ajustes with mode `0600` or, on Windows, a
+protected access list naming only the current user. The screen shows the last four characters
+and where the key comes from, never the key.
+
+**Not chosen:** the system keychain. It needs a new dependency per platform and a session bus
+on Linux, which a headless daemon may not have.
+
+**Would change if:** a keychain crate lands in the workspace for another reason.
+
+## "Escuchar" shows only while the voice is on
+
+**Decision:** the replay button under each answer appears when `speech.enabled` is on, so the
+row stays as it was for users who never use the voice.
+
+**Would change if:** users ask to hear one answer without turning on reading every turn.

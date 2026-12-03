@@ -239,6 +239,16 @@ State lives in one `Mutex` (`daemon.rs`). Nothing takes a grid lock while holdin
 terminal threads never take it: their title, bell and exit notices go through a channel to a
 thread of their own. That keeps the two locks from ever being waited on in opposite orders.
 
+### Turns read aloud
+
+Each survey also follows every session's turns (`hangar_core::speech::turn`): what the user
+typed reaches `Daemon::input`, a turn ends when the state leaves working, and its text, Claude's
+last reply or the quiet screen of another agent, goes out as `SessionDetail.turn`. The window
+decides what to say (`speech::rules`) and runs `speech::pipeline` on a thread of its own per
+utterance, so a network call or a playing sound never holds `update`; a new utterance, a new
+prompt or another session sets that utterance's `Stop`, which kills its programs and silences
+it. See [voice.md](voice.md).
+
 ### The window as a client
 
 `hangar-client` (`crates/hangar-client`) is what a window uses to talk to `hangard`. One thread

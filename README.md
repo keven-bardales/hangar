@@ -43,6 +43,11 @@ is in progress.
   diff for the session's worktree.
 - **Agents that drive Hangar.** The `hangar` command lets an agent list, read, start, rename and
   close sessions, and report its state. See [docs/agent-control.md](docs/agent-control.md).
+- **Turns read aloud.** With "Voz" on in Ajustes, the end of each agent's turn is spoken: a
+  short answer as written, a long one summarized in a sentence or two that ends on the agent's
+  question. It works with any agent, through the system's voices, Gemini, Vertex AI, ElevenLabs
+  or a command of your own; `hangar voice on|off [session]` switches it. See
+  [docs/voice.md](docs/voice.md).
 - **Settings three ways.** `Ctrl+,` opens the settings screen: theme, font, agents and their
   accounts, where worktrees go, the default view. `hangar config list|get|set|edit` changes the
   same keys from a terminal, and a hand edit of `config.json` is picked up at once; a broken

@@ -38,6 +38,17 @@ change, or the next time Hangar starts.
 | `voice.binary` | `voice.binary` | none | restart | the dictation program, or empty |
 | `voice.model` | `voice.model` | none | restart | the dictation model file, or empty |
 | `voice.language` | `voice.language` | `es` | restart | a language code |
+| `speech.enabled` | `speech.enabled` | `false` | at once | `true` or `false`: read each finished turn aloud |
+| `speech.provider` | `speech.provider` | `system` | at once | `system`, `gemini`, `vertex`, `elevenlabs` or `command` |
+| `speech.voice` | `speech.voice` | the provider's | at once | the voice's name or id, or empty |
+| `speech.model` | `speech.model` | the provider's | at once | the speech model, or empty |
+| `speech.command` | `speech.command` | none | at once | the program the `command` provider runs |
+| `speech.language` | `speech.language` | read from the answer | at once | a language code that wins, or empty |
+| `speech.summarizer` | `speech.summarizer` | `none` | at once | `none`, `gemini`, `vertex` or `command` |
+| `speech.summarizer_model` | `speech.summarizer_model` | `gemini-flash-latest` | at once | the text model that summarizes |
+| `speech.summarizer_command` | `speech.summarizer_command` | none | at once | the program the `command` summarizer runs |
+| `speech.vertex_project` | `speech.vertex_project` | `gcloud`'s project | at once | a Google Cloud project id |
+| `speech.vertex_location` | `speech.vertex_location` | `global` | at once | a Vertex AI region |
 | `ticket_links.<PREFIX>` | `ticket_links` | none | at once | a URL with `{key}` where the ticket key goes |
 
 `appearance.font` and `appearance.font_size` are the two halves of `font`, which holds a
@@ -48,6 +59,10 @@ Repositories are added and removed with "Agregar repositorio…" in the window o
 `hangar add-project` and `hangar remove-project`, because each one also carries its icon and
 logo. Agents are listed, added and removed with `hangar config agents`, described in
 [agents.md](agents.md).
+
+`speech.muted` lists the sessions read in silence one by one; it changes from a card's menu
+or with `hangar voice off <session>`. API keys are never in this file: see
+[voice.md](voice.md).
 
 Keys Hangar does not know, at the top level of the file, are kept as they are when Hangar
 saves it. The open sessions, snoozes, "No molestar" and the paired phone are kept by the

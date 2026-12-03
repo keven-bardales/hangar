@@ -666,6 +666,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let text = read(&session, 0, 99, true);
-        assert!(text.contains("p 1\n/tmp\n") && text.contains("got hi"), "{text:?}");
+        // sh prints the real folder, which on macOS is /private/tmp.
+        let folder = std::fs::canonicalize("/tmp").unwrap();
+        let expected = format!("p 1\n{}\n", folder.display());
+        assert!(text.contains(&expected) && text.contains("got hi"), "{text:?}");
     }
 }

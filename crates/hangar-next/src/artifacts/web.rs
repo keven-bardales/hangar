@@ -80,13 +80,13 @@ impl Web {
     }
 
     /// This frame's marks: whether the view drew the page's place, and whether it is covered.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn frame(&self) -> (bool, bool) {
         (self.drawn.get(), self.covered.get())
     }
 
     /// Where the page's place was last drawn, rounded to whole pixels.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn placed(&self) -> Option<Rectangle> {
         self.bounds.get()
     }

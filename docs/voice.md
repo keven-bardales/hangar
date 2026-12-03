@@ -184,6 +184,43 @@ piper --model ~/voices/es_ES-davefx-medium.onnx --output_file "$HANGAR_SPEECH_WA
 `speech.summarizer_command` works the same way: it gets the whole instruction and the answer on
 standard input, `HANGAR_SPEECH_LANG` in its environment, and prints the summary.
 
+### Talking with an agent
+
+"Conversar por voz", in a session's card menu, turns that session into a spoken conversation.
+It works with the voice switch off and with any agent.
+
+1. The microphone opens and listens. When you stop talking for 0.9 seconds, what you said is
+   transcribed and sent to the session as a message, with a note at its end that asks the
+   agent to answer as if speaking: one short step or idea, then one question, no lists, tables
+   or code. The conversation view shows your words without the note.
+2. The agent's messages are said as they arrive, while it works, one after the other; the
+   finished turn is not said twice. When it works for 6 seconds with nothing to say, Hangar
+   says a short line such as "Sigo trabajando en eso", and again every 30 seconds.
+3. The microphone opens again for your next turn.
+
+Speaking while Hangar talks cuts it, so you can interrupt; your voice has to be louder than
+Hangar's own through the speakers, which the microphone also hears. Holding F8 is push to
+talk: it cuts what Hangar says and listens until you let go, silences included. Opening
+another session stops listening; choosing "Terminar la conversación por voz" ends it.
+
+`speech.listen` picks who transcribes:
+
+| `speech.listen` | What transcribes | What it needs |
+| --- | --- | --- |
+| `system` | The dictation engine above when it is installed, else the Windows recognizer | whisper.cpp, or Windows with a recognizer for your language |
+| `gemini` | A Gemini text model through Google AI Studio | The Gemini API key |
+| `vertex` | The same through Vertex AI | `gcloud auth login` and a project |
+| `elevenlabs` | ElevenLabs' speech to text, `scribe_v1` by default | The ElevenLabs API key |
+| `command` | Any program you name | The program |
+
+`speech.listen_model` changes the model. The `command` listener (`speech.listen_command`) gets
+the recording's path, a 16 kHz mono WAV, in `HANGAR_SPEECH_WAV` and the language in
+`HANGAR_SPEECH_LANG`, and prints the words.
+
+The microphone is read with `waveIn` on Windows. On Linux and macOS Hangar reads it through the
+first of `pw-record`, `parec`, `arecord`, `rec` (SoX) and `ffmpeg` that opens it. A failing
+microphone ends the conversation with a notice saying why.
+
 ### The cache
 
 What was said for each answer, its text and its audio, is kept under the state folder in

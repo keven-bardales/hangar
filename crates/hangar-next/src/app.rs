@@ -318,6 +318,10 @@ pub enum Message {
     Notice(Option<String>),
     /// A session's own voice switch: `true` silences it.
     SpeechMute(String, bool),
+    /// Starts (`true`) or ends a spoken conversation with a session.
+    Converse(String, bool),
+    /// What a listening heard: the session, the listening's number, and the words, if any.
+    Heard(String, u64, Result<Option<String>, String>),
     /// Starts a program of `platform::outside_programs` on a folder.
     External(&'static str, &'static [&'static str], PathBuf),
     PaletteInput(String),
@@ -1787,10 +1791,12 @@ impl App {
                 });
             }
             Message::Notice(notice) => self.notice = notice,
+            Message::Converse(id, on) => return self.set_conversing(&id, on),
+            Message::Heard(id, seq, heard) => return self.heard(&id, seq, heard),
             Message::SpeechMute(id, mute) => {
                 self.menu = None;
                 if mute {
-                    self.speech.stop_session(&id);
+                    self.speech.end_conversation(&id);
                 }
                 self.save(|config| match mute {
                     true => _ = config.speech.muted.insert(id),
@@ -2561,7 +2567,7 @@ impl App {
                         }
                     }
                 }
-                return script;
+                return Task::batch([script, self.converse_tick()]);
             }
             Event::Attached { session, asleep } => {
                 let wanted = self
@@ -3102,6 +3108,30 @@ impl App {
         }
         if let Some(task) = self.code_key(&event) {
             return task;
+        }
+        // In a spoken conversation F8 is push to talk: it cuts what Hangar says and listens
+        // until the key goes up.
+        if let Some(id) =
+            self.focused().map(String::from).filter(|id| self.speech.conversing.contains_key(id))
+        {
+            match &event {
+                keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(Named::F8),
+                    repeat,
+                    ..
+                } => {
+                    if *repeat {
+                        return Task::none();
+                    }
+                    self.speech.stop();
+                    return self.start_listening(&id, true);
+                }
+                keyboard::Event::KeyReleased { key: keyboard::Key::Named(Named::F8), .. } => {
+                    self.speech.release(&id);
+                    return Task::none();
+                }
+                _ => {}
+            }
         }
         let held = self.dictation.as_ref().is_some_and(|d| d.held);
         let (key, modified_key, modifiers, text) = match event {
@@ -4173,6 +4203,16 @@ fn typed_path(path: &std::path::Path) -> String {
     crate::app::terminal::paste::for_shell(path, hangar_core::platform::Os::CURRENT)
 }
 
+/// What the agent wrote in a chat, message by message, cut the way the daemon cuts a turn so
+/// the same message has the same cache key either way.
+fn agent_messages(turns: &[hangar_chat::View]) -> Vec<String> {
+    turns
+        .iter()
+        .filter(|v| v.turn.speaker == hangar_chat::Speaker::Agent && !v.turn.text.trim().is_empty())
+        .map(|v| hangar_core::speech::turn::clip(v.turn.text.trim()))
+        .collect()
+}
+
 impl App {
     /// The `speech` settings as last read.
     fn speech_record(&self) -> hangar_core::speech::SpeechRecord {
@@ -4183,14 +4223,20 @@ impl App {
     /// shows a failed reading once.
     fn speak_turns(&mut self, sessions: &[hangar_core::control::Session], on_screen: Option<&str>) {
         let record = self.speech_record();
+        // A conversation's agent keeps talking while it works; any other reading is cut.
         if let Some(playing) = self.speech.playing().map(|p| p.session.clone())
+            && !self.speech.conversing.contains_key(&playing)
             && sessions.iter().any(|s| s.id == playing && s.state == State::Working.slug())
         {
             self.speech.stop();
         }
         if let Some(say) = self.speech.observe(&self.details, on_screen, &record) {
             let profile = self.profile.clone();
-            self.speech.start(say, &record, profile.as_deref(), terminal::may_start_programs());
+            let spawn = terminal::may_start_programs();
+            match say.as_is {
+                true => self.speech.enqueue(say, &record, profile.as_deref(), spawn),
+                false => self.speech.start(say, &record, profile.as_deref(), spawn),
+            }
         }
         if let Some(error) = self.speech.take_error() {
             self.set_notice(error);
@@ -4206,6 +4252,160 @@ impl App {
         }
     }
 
+    /// Starts or ends a spoken conversation with `id`. What its agent said before is not read.
+    fn set_conversing(&mut self, id: &str, on: bool) -> Task<Message> {
+        self.menu = None;
+        if !on {
+            self.speech.end_conversation(id);
+            self.converse_note(id, None);
+            return Task::none();
+        }
+        let chat = self.chats.get(id);
+        let primed = chat.is_some_and(|c| c.main.loaded);
+        let before = chat
+            .map(|c| agent_messages(&c.main.turns))
+            .unwrap_or_default()
+            .into_iter()
+            .chain(self.details.get(id).and_then(|d| d.turn.as_ref()).map(|t| t.text.clone()));
+        self.speech.converse(id, before, primed);
+        self.converse_tick()
+    }
+
+    /// Keeps the conversation on screen going: the cue while its agent works in silence, and
+    /// the microphone open between turns. A listening for a session no longer shown ends.
+    pub(crate) fn converse_tick(&mut self) -> Task<Message> {
+        let on_screen = self.focused().map(String::from);
+        if let Some(listening) = &self.speech.listening
+            && !listening.held
+            && on_screen.as_ref() != Some(&listening.session)
+        {
+            let session = listening.session.clone();
+            self.speech.stop_listening_to(&session);
+            self.converse_note(&session, None);
+        }
+        let Some(id) = on_screen.filter(|id| self.speech.conversing.contains_key(id)) else {
+            return Task::none();
+        };
+        let working = self.session(&id).is_some_and(|s| s.state == State::Working.slug());
+        let speaking = self.speech.playing().is_some();
+        let cue = self.speech.conversing.get_mut(&id).and_then(|talk| {
+            let due = talk.cue.tick(working, speaking, now_ms());
+            due.then(|| hangar_core::speech::conversation::cue(&talk.language))
+        });
+        if let Some(cue) = cue {
+            self.say_in_conversation(&id, cue.to_string());
+        }
+        if self.speech.listening.is_some() || self.dictation.is_some() {
+            return Task::none();
+        }
+        self.start_listening(&id, false)
+    }
+
+    /// Opens the microphone for `id`'s conversation; `held` while F8 is down.
+    fn start_listening(&mut self, id: &str, held: bool) -> Task<Message> {
+        let record = self.speech_record();
+        let dictation = self.config.as_ref().map(|c| c.voice.clone()).unwrap_or_default();
+        let language = match self.speech.conversing.get(id).map(|t| t.language.clone()) {
+            Some(spoken) if !spoken.is_empty() => spoken,
+            _ => record.language.clone(),
+        };
+        let profile = self.profile.clone();
+        let now = self.speech.now_playing();
+        let listening = self.speech.listen(id, held);
+        let (stop, seq) = (listening.stop.clone(), listening.seq);
+        let note = match held {
+            true => "Te escucho… soltá F8 cuando termines",
+            false => "Te escucho…",
+        };
+        self.converse_note(id, Some(note));
+        let session = id.to_string();
+        background(move || {
+            let heard = crate::speech::hear(
+                &stop,
+                held,
+                &language,
+                &record,
+                &dictation,
+                profile.as_deref(),
+                &now,
+            );
+            Message::Heard(session, seq, heard)
+        })
+    }
+
+    /// A listening ended: what was said goes to the agent, and the microphone opens again.
+    fn heard(
+        &mut self,
+        id: &str,
+        seq: u64,
+        heard: Result<Option<String>, String>,
+    ) -> Task<Message> {
+        if !self.speech.listened(seq) || !self.speech.conversing.contains_key(id) {
+            return Task::none();
+        }
+        self.converse_note(id, None);
+        match heard {
+            Ok(Some(said)) => {
+                if let Some(talk) = self.speech.conversing.get_mut(id) {
+                    if let Some(language) = hangar_core::speech::lang::detect(&said) {
+                        talk.language = language.into();
+                    }
+                    talk.cue = hangar_core::speech::conversation::Cue::default();
+                }
+                self.speech.stop_session(id);
+                let sent = self.converse_send(id, &said);
+                Task::batch([sent, self.converse_tick()])
+            }
+            Ok(None) => self.converse_tick(),
+            // A microphone that fails would fail again at once; the conversation ends instead.
+            Err(error) => {
+                self.speech.end_conversation(id);
+                self.set_notice(format!("Terminé la conversación por voz: {error}"));
+                Task::none()
+            }
+        }
+    }
+
+    /// Sends what the user said, with the note that asks for a spoken answer.
+    fn converse_send(&mut self, id: &str, said: &str) -> Task<Message> {
+        let message = hangar_core::speech::conversation::message(said);
+        if self.chats.contains_key(id) {
+            return self.chat_say(id, message);
+        }
+        self.send(|l| l.input(id, message.as_bytes()));
+        later(Duration::from_millis(300), Message::Chat(chat::ChatMsg::Enter(id.to_string())))
+    }
+
+    /// Says `message` in `id`'s conversation, after what it is saying now.
+    fn say_in_conversation(&mut self, id: &str, message: String) {
+        let record = self.speech_record();
+        let profile = self.profile.clone();
+        let say =
+            crate::speech::Say { session: id.into(), message, asked: String::new(), as_is: true };
+        self.speech.enqueue(say, &record, profile.as_deref(), terminal::may_start_programs());
+    }
+
+    /// The agent's messages in a conversation's chat changed: the new ones are said in order.
+    pub(crate) fn converse_arrived(&mut self, id: &str) {
+        if self.focused() != Some(id) || !self.speech.conversing.contains_key(id) {
+            return;
+        }
+        let Some(chat) = self.chats.get(id).filter(|c| c.main.loaded) else { return };
+        let messages = agent_messages(&chat.main.turns);
+        for message in self.speech.arrivals(id, messages) {
+            self.say_in_conversation(id, message);
+        }
+    }
+
+    /// Where a conversation tells that it listens: the chat's note, or the status bar.
+    fn converse_note(&mut self, id: &str, note: Option<&str>) {
+        match self.chats.get_mut(id) {
+            Some(chat) => chat.note = note.map(String::from),
+            None if note.is_some() => self.notice = note.map(String::from),
+            None => {}
+        }
+    }
+
     /// Plays an agent's message again, or stops it when it is the one playing.
     pub(crate) fn replay(&mut self, session: &str, message: &str) {
         if self.speech.plays(message) {
@@ -4216,7 +4416,7 @@ impl App {
         let say = crate::speech::Say {
             session: session.into(),
             message: message.into(),
-            asked: String::new(),
+            ..crate::speech::Say::default()
         };
         let profile = self.profile.clone();
         self.speech.start(say, &record, profile.as_deref(), terminal::may_start_programs());

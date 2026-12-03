@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub mod cache;
+pub mod conversation;
 pub mod http;
 pub mod key;
 pub mod lang;

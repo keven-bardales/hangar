@@ -1605,3 +1605,36 @@ on Linux, which a headless daemon may not have.
 row stays as it was for users who never use the voice.
 
 **Would change if:** users ask to hear one answer without turning on reading every turn.
+
+## The microphone without an audio crate
+
+**Problem:** a spoken conversation reads the microphone as a stream, to hear when the user
+stops talking, where dictation records a file between two key presses.
+
+**Decision:** `speech::listen::Mic` hands out 16 kHz samples. Windows reads them with `waveIn`
+through `windows-sys`, already a dependency; Linux and macOS read raw samples from the
+standard output of a recording program (`pw-record`, `parec`, `arecord`, `rec`, `ffmpeg`).
+`Vad` ends a turn after 0.9 s quieter than a noise floor that follows the room, and asks for a
+louder voice while Hangar speaks so its own voice in the speakers does not interrupt it.
+Tests feed `listen` a scripted `Mic`.
+
+**Not chosen:** `cpal`. It covers every system in one API but adds a tree of dependencies, and
+on Linux it builds against ALSA headers that a plain machine may not have.
+
+**Would change if:** echo from the speakers keeps cutting replies; then echo cancellation, or
+not listening while Hangar speaks, would be needed.
+
+## A conversation asks the agent for spoken answers in the message itself
+
+**Problem:** coding agents answer with long replies, lists and code, which nobody wants read
+aloud. Hangar cannot change an agent's system prompt, and it has to work with any agent.
+
+**Decision:** each message said in a conversation ends with one line, `conversation::NOTE`,
+asking for one short step and a question. It goes on the same line so every agent receives it
+as one prompt. The transcript parser drops it, so the conversation view shows what the user
+said. Replies are read as written; only a very long one is summarized.
+
+**Not chosen:** a hook or a `CLAUDE.md` rule, which only Claude Code would read and which
+would also change the sessions typed into.
+
+**Would change if:** agents gain a way to receive a per-message instruction out of band.

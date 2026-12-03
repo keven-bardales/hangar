@@ -247,7 +247,13 @@ last reply or the quiet screen of another agent, goes out as `SessionDetail.turn
 decides what to say (`speech::rules`) and runs `speech::pipeline` on a thread of its own per
 utterance, so a network call or a playing sound never holds `update`; a new utterance, a new
 prompt or another session sets that utterance's `Stop`, which kills its programs and silences
-it. See [voice.md](voice.md).
+it. Utterances of one session queue behind each other on that thread.
+
+A spoken conversation adds a listening thread (`crate::speech::hear`, started by
+`App::converse_tick`), which reads the microphone until a silence, transcribes it and returns
+`Message::Heard` with its number; a listening that was replaced comes back stale and is
+dropped. The agent's messages are said as the chat's transcript reader delivers them
+(`App::converse_arrived`). See [voice.md](voice.md).
 
 ### The window as a client
 

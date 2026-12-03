@@ -846,10 +846,14 @@ impl App {
             ),
         ]);
         let speech = self.speech_record();
+        entries.push(MenuEntry::Heading("Voz"));
+        let conversing = self.speech.conversing.contains_key(&card.id);
+        let talk =
+            if conversing { "Terminar la conversación por voz" } else { "Conversar por voz" };
+        entries.push(row(talk, Some(Message::Converse(card.id.clone(), !conversing))));
         if speech.enabled {
             let muted = speech.muted.contains(&card.id);
             let label = if muted { "Leer sus turnos en voz alta" } else { "Silenciar su voz" };
-            entries.push(MenuEntry::Heading("Voz"));
             entries.push(row(label, Some(Message::SpeechMute(card.id.clone(), !muted))));
         }
         entries

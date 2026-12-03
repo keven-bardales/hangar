@@ -150,6 +150,73 @@ fn escuchar_reads_an_answer_and_detener_stops_it() {
     assert!(ui(&app).find("Escuchar").is_err(), "hidden while the voice is off");
 }
 
+#[test]
+fn a_spoken_conversation_listens_sends_what_was_said_and_listens_again() {
+    let (mut app, fake) = two_tabs();
+    app.config = Some(hangar_core::config::Config::defaults());
+    let _ = app.update(listed(&[("a", "1")], &[]));
+    let card = app.card("a").expect("a has a card");
+    let rows: Vec<String> = app
+        .menu_entries(&card)
+        .into_iter()
+        .filter_map(|e| match e {
+            super::sidebar::MenuEntry::Row(label, _) => Some(label),
+            _ => None,
+        })
+        .collect();
+    assert!(rows.iter().any(|l| l == "Conversar por voz"), "even with the voice off: {rows:?}");
+    let _ = app.update(Message::Converse("a".into(), true));
+    let first = app.speech.listening.as_ref().map(|l| (l.session.clone(), l.seq, l.held));
+    let Some((session, seq, false)) = first else { panic!("the microphone opens: {first:?}") };
+    assert_eq!(session, "a");
+    assert_eq!(app.notice.as_deref(), Some("Te escucho…"));
+
+    let _ = app.update(Message::Heard("a".into(), seq, Ok(Some("¿corre el build?".into()))));
+    let sent = fake.said().into_iter().find(|s| s.starts_with("input a ")).unwrap_or_default();
+    assert!(sent.starts_with("input a ¿corre el build? (Hangar voice conversation"), "{sent}");
+    let again = app.speech.listening.as_ref().map(|l| l.seq);
+    assert!(again.is_some_and(|s| s > seq), "it listens again for the next turn");
+    let _ = app.update(Message::Heard("a".into(), seq, Ok(Some("viejo".into()))));
+    assert_eq!(fake.said().iter().filter(|s| s.starts_with("input a ")).count(), 1, "stale");
+
+    let _ = app.update(listed(&[("a", "2")], &["a"]));
+    let _ = app.update(listed(&[("a", "2")], &[]));
+    assert_eq!(playing(&app).as_deref(), Some("a"), "its reply is said with the switch off");
+    let _ = app.update(Message::Key(f8(true)));
+    assert_eq!(playing(&app), None, "F8 cuts it");
+    assert!(app.speech.listening.as_ref().is_some_and(|l| l.held), "and listens while held");
+    let _ = app.update(Message::Key(f8(false)));
+    assert!(app.speech.listening.as_ref().is_some_and(|l| l.stop.stopped()), "until it goes up");
+
+    let held = app.speech.listening.as_ref().map(|l| l.seq).unwrap_or_default();
+    let _ = app.update(Message::Heard("a".into(), held, Err("sin micrófono".into())));
+    assert!(!app.speech.conversing.contains_key("a"), "a failing microphone ends it");
+    assert!(app.notice.as_deref().is_some_and(|n| n.contains("sin micrófono")));
+}
+
+fn f8(pressed: bool) -> keyboard::Event {
+    let key = keyboard::Key::Named(keyboard::key::Named::F8);
+    let physical = keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+    match pressed {
+        true => keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: physical,
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        },
+        false => keyboard::Event::KeyReleased {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: physical,
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        },
+    }
+}
+
 fn ctrl_comma() -> keyboard::Event {
     let key = keyboard::Key::Character(",".into());
     keyboard::Event::KeyPressed {

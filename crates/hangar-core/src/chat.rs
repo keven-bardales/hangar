@@ -266,6 +266,11 @@ fn turn(entry: &Value) -> Option<Turn> {
     if speaker == Speaker::User && !human && is_machine_prompt(&text) {
         return None;
     }
+    // A spoken conversation's note is for the agent, not for the conversation he reads.
+    let text = match speaker {
+        Speaker::User => crate::speech::conversation::strip(&text).to_string(),
+        Speaker::Agent => text,
+    };
     Some(Turn {
         speaker,
         at: entry["timestamp"].as_str().unwrap_or_default().to_string(),
@@ -634,6 +639,18 @@ mod tests {
 {"type":"api-request","requestId":"abc"}
 no es json
 "#;
+
+    #[test]
+    fn a_spoken_message_shows_without_the_note_for_the_agent() {
+        let sent = crate::speech::conversation::message("¿y los tests?");
+        let line = serde_json::json!({
+            "type": "user",
+            "message": {"role": "user", "content": sent},
+            "timestamp": "2026-12-03T10:00:00.000Z",
+        });
+        let turns = parse(&line.to_string());
+        assert_eq!(turns[0].text, "¿y los tests?");
+    }
 
     #[test]
     fn keeps_what_was_said_and_drops_the_machinery() {

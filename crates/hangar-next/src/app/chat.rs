@@ -1889,6 +1889,7 @@ impl App {
         }
         if main {
             self.chat_mark_seen(&watch.session);
+            self.converse_arrived(&watch.session);
         }
         let branch = self.chat_read_branch(&watch.session);
         Task::batch([branch, self.chat_script_step(&watch.session)])
@@ -2129,7 +2130,7 @@ impl App {
     /// Types `said` into the session, then pastes the files attached above the box, and
     /// submits it, emptying the box. The files go after the words: Claude Code reads a pasted
     /// picture's file before it shows `[Image #N]`, and words typed meanwhile would land first.
-    fn chat_say(&mut self, id: &str, said: String) -> Task<Message> {
+    pub(super) fn chat_say(&mut self, id: &str, said: String) -> Task<Message> {
         let up = self.up();
         let Some(chat) = self.chats.get_mut(id) else { return Task::none() };
         if !up {

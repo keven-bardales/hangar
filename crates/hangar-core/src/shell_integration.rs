@@ -153,14 +153,20 @@ mod tests {
         let Ok(output) = output else { return };
         // An interactive bash writes its prompts and PS0 to stderr.
         let bytes = [output.stdout, output.stderr].concat();
-        let marks: Vec<Sequence> = scan(&bytes).into_iter().map(|(_, s)| s).collect();
+        let found = scan(&bytes);
+        let marks: Vec<Sequence> = found.iter().map(|(_, s)| s.clone()).collect();
         let ended: Vec<_> = marks
             .iter()
             .filter_map(|s| if let Sequence::Done(c) = s { Some(*c) } else { None })
             .collect();
         let text = String::from_utf8_lossy(&bytes);
         assert_eq!(ended, [Some(1), Some(0)], "the empty line ran nothing: {marks:?} {text:?}");
-        let prompts = marks.iter().filter(|s| **s == Sequence::Prompt).count();
+        // Readline without a terminal (bash 3.2 on macOS) redraws a prompt after a carriage
+        // return; a terminal draws that over the same line, so it is not another prompt.
+        const PROMPT_MARK: usize = b"\x1b]133;A\x07".len();
+        let redrawn = |end: usize| end > PROMPT_MARK && bytes[end - PROMPT_MARK - 1] == b'\r';
+        let prompts =
+            found.iter().filter(|(end, s)| *s == Sequence::Prompt && !redrawn(*end)).count();
         assert_eq!(prompts, 4, "one prompt per line read: {marks:?} {text:?}");
         assert!(String::from_utf8_lossy(&bytes).contains("mine"), "their PROMPT_COMMAND ran");
     }

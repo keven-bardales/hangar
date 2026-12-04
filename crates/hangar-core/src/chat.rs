@@ -17,6 +17,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// How much of a tool's argument is worth showing beside its name.
 const ARGUMENT_WIDTH: usize = 48;
@@ -97,12 +99,32 @@ pub fn transcript(session_id: &str, cwd: &Path) -> Option<PathBuf> {
     transcript_in(&roots(), session_id, cwd)
 }
 
+/// How long a session whose transcript was not found anywhere waits before every profile
+/// folder is searched for it again. The daemon asks for each session twice a second, and a
+/// search reads hundreds of folders while it holds the lock every keystroke waits on.
+pub const SEARCH_AGAIN_AFTER: Duration = Duration::from_secs(30);
+
+/// When each session's last full search found nothing, keyed by its roots and id.
+static MISSES: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
 /// The same lookup against given roots, so it can be tested without touching a real profile.
 ///
 /// The folder is the working directory with every character other than an ASCII letter or digit
 /// turned into a dash, which is how Claude Code names it. A session that moved worktrees would not be found that way, so a miss falls
-/// back to looking for the id in every folder.
+/// back to looking for the id in every folder, at most once every [`SEARCH_AGAIN_AFTER`].
 pub fn transcript_in(roots: &[PathBuf], session_id: &str, cwd: &Path) -> Option<PathBuf> {
+    let mut misses = MISSES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let misses = misses.get_or_insert_with(HashMap::new);
+    find_transcript(roots, session_id, cwd, misses, Instant::now())
+}
+
+fn find_transcript(
+    roots: &[PathBuf],
+    session_id: &str,
+    cwd: &Path,
+    misses: &mut HashMap<String, Instant>,
+    now: Instant,
+) -> Option<PathBuf> {
     let slug = crate::platform::project_slug(&cwd.to_string_lossy());
     let file = format!("{session_id}.jsonl");
     for root in roots {
@@ -111,15 +133,21 @@ pub fn transcript_in(roots: &[PathBuf], session_id: &str, cwd: &Path) -> Option<
             return Some(direct);
         }
     }
+    let key = format!("{roots:?}{session_id}");
+    if misses.get(&key).is_some_and(|at| now.duration_since(*at) < SEARCH_AGAIN_AFTER) {
+        return None;
+    }
     for root in roots {
         let Ok(entries) = fs::read_dir(root) else { continue };
         for entry in entries.flatten() {
             let candidate = entry.path().join(&file);
             if candidate.is_file() {
+                misses.remove(&key);
                 return Some(candidate);
             }
         }
     }
+    misses.insert(key, now);
     None
 }
 
@@ -882,6 +910,43 @@ no es json
             "a session that moved is still found by its id, in either profile"
         );
         assert_eq!(transcript_in(&roots, "nope", cwd), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_transcript_found_nowhere_is_searched_for_again_only_after_a_while() {
+        let dir = std::env::temp_dir().join(format!("hangar-misses-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("projects");
+        let cwd = Path::new("/home/k/orca/web-backoffice");
+        let slug = "-home-k-orca-web-backoffice";
+        fs::create_dir_all(root.join("-moved")).unwrap();
+        let roots = vec![root.clone()];
+        let mut misses = HashMap::new();
+        let start = Instant::now();
+        assert_eq!(find_transcript(&roots, "s1", cwd, &mut misses, start), None);
+
+        fs::write(root.join("-moved").join("s1.jsonl"), "").unwrap();
+        let soon = start + Duration::from_secs(1);
+        assert_eq!(
+            find_transcript(&roots, "s1", cwd, &mut misses, soon),
+            None,
+            "the folders are not read again so soon"
+        );
+        let later = start + SEARCH_AGAIN_AFTER;
+        assert_eq!(
+            find_transcript(&roots, "s1", cwd, &mut misses, later),
+            Some(root.join("-moved").join("s1.jsonl"))
+        );
+
+        fs::create_dir_all(root.join(slug)).unwrap();
+        fs::write(root.join(slug).join("s2.jsonl"), "").unwrap();
+        assert_eq!(find_transcript(&roots, "s3", cwd, &mut misses, start), None);
+        assert_eq!(
+            find_transcript(&roots, "s2", cwd, &mut misses, soon),
+            Some(root.join(slug).join("s2.jsonl")),
+            "the session's own folder is always looked in"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

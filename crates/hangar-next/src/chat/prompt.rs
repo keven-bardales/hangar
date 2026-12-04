@@ -238,6 +238,10 @@ pub fn marks(lines: &[String]) -> Marks {
 /// other text, short enough that the box shows it whole.
 const START: usize = 32;
 
+/// The shortest message on one line that Claude Code may fold to `[Pasted text #N]`: it reads
+/// a long burst of typed text as a paste.
+const FOLDS_FROM: usize = 200;
+
 /// The marks Claude Code puts in its prompt for a folded paste and a read picture.
 const PASTED: &str = "[Pastedtext#";
 const IMAGE: &str = "[Image#";
@@ -322,7 +326,9 @@ fn starts_with_sent(held: &str, typed: &Typed) -> bool {
         return true;
     }
     if !typed.start.is_empty() {
-        let folded = typed.said.contains('\n') && held.starts_with(PASTED);
+        // Claude Code folds a message with line breaks, and a long one typed in one burst.
+        let foldable = typed.said.contains('\n') || typed.said.chars().count() >= FOLDS_FROM;
+        let folded = foldable && held.starts_with(PASTED);
         return held.starts_with(&typed.start) || folded;
     }
     // Only as many new marks as this send added: more means his own pastes are in the box.
@@ -496,6 +502,17 @@ mod tests {
         assert_eq!(unsent(&left, &typed), Some(true), "the path alone is still unsent");
         let only = Typed::new("", vec!["1796250335744.png".into()], vec![]);
         assert!(echoed(&boxed(&[], &["❯ [Image #1]"]), &only));
+    }
+
+    #[test]
+    fn a_long_message_on_one_line_folded_by_claude_code_is_still_his_words() {
+        let said = "revisa el buscador de pantallas del menu lateral ".repeat(12);
+        let typed = Typed::new(said.trim(), vec!["shot.png".into()], vec![]);
+        let screen = boxed(&[], &["❯ [Pasted text #1]irlo trabajando [Image #2]"]);
+        assert!(echoed(&screen, &typed), "Enter goes once the folded message is in the box");
+        assert_eq!(unsent(&screen, &typed), Some(true), "and is pressed again if it stays");
+        let short = Typed::new("hola", vec![], vec![]);
+        assert!(!echoed(&boxed(&[], &["❯ [Pasted text #1]"]), &short), "his own paste");
     }
 
     #[test]

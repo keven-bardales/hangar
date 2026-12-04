@@ -148,7 +148,8 @@ jobs:
           # The tarball installs into a scratch home, kept away from the runner's systemd user
           # session, so the service steps are skipped as on a machine without systemd.
           home=$(mktemp -d)
-          export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent XDG_RUNTIME_DIR=$home/run
+          # The runner sets XDG_CONFIG_HOME to its own folder, which would take the service file.
+          export DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent XDG_RUNTIME_DIR=$home/run             XDG_CONFIG_HOME=$home/.config
           tar -C "$home" -xzf dist/Hangar-linux-x86_64-*.tar.gz
           installer=$(echo "$home"/Hangar-linux-x86_64-*/install.sh)
           HOME=$home "$installer"

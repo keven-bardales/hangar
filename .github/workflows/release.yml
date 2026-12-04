@@ -230,9 +230,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Only the packages: the phone-web artifact is a folder already inside each of them.
       - uses: actions/download-artifact@v7
         with:
           path: dist
+          pattern: hangar-*
           merge-multiple: true
       # Published with the packages, so a download can be checked: sha256sum -c SHA256SUMS
       - name: Checksums

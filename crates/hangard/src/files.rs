@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often the daemon reads the request folders.
 pub const TICK: Duration = Duration::from_millis(500);
@@ -35,20 +35,81 @@ const SERVERS_REFRESH: Duration = Duration::from_secs(10);
 /// How long a session asked to close by its own agent stays, so the agent reads the answer.
 const CLOSE_GRACE: Duration = Duration::from_millis(600);
 
-/// Everything one tick does, in the window's order.
-pub fn tick(daemon: &Arc<Daemon>) {
-    take_shots(daemon);
-    take_close_requests(daemon);
-    take_control_requests(daemon);
-    daemon.drive_follows();
-    daemon.expire_forwards();
-    take_renames_and_ids(daemon);
-    daemon.refresh_footers();
-    daemon.publish();
-    if let Some(phone) = daemon.phone() {
-        phone.deliver(daemon);
+/// How often the tick logs the steps that were slow on average since the last log.
+const TIMING_EVERY: Duration = Duration::from_secs(60);
+
+/// The average a step must pass to be logged: the tick holds the daemon's lock in places, so
+/// a slow step delays every client's keys and scrolls.
+const SLOW_STEP: Duration = Duration::from_millis(15);
+
+/// The time each step of the tick took since the last log.
+#[derive(Default)]
+pub struct TickTimes {
+    since: Option<Instant>,
+    ticks: u32,
+    spent: Vec<(&'static str, Duration)>,
+}
+
+impl TickTimes {
+    fn add(&mut self, step: &'static str, took: Duration) {
+        match self.spent.iter_mut().find(|(name, _)| *name == step) {
+            Some((_, total)) => *total += took,
+            None => self.spent.push((step, took)),
+        }
     }
-    daemon.code.maintain(daemon.code_sessions());
+
+    /// The log line once [`TIMING_EVERY`] has passed and some step averaged over
+    /// [`SLOW_STEP`]; the counts start over either way.
+    pub fn report(&mut self, now: Instant) -> Option<String> {
+        let since = *self.since.get_or_insert(now);
+        if now.duration_since(since) < TIMING_EVERY || self.ticks == 0 {
+            return None;
+        }
+        let ticks = self.ticks;
+        let mut slow: Vec<(&str, Duration)> = self
+            .spent
+            .iter()
+            .map(|(name, total)| (*name, *total / ticks))
+            .filter(|(_, average)| *average >= SLOW_STEP)
+            .collect();
+        *self = TickTimes { since: Some(now), ..TickTimes::default() };
+        if slow.is_empty() {
+            return None;
+        }
+        slow.sort_by_key(|(_, average)| std::cmp::Reverse(*average));
+        let steps: Vec<String> = slow
+            .iter()
+            .map(|(name, average)| format!("{name} {} ms", average.as_millis()))
+            .collect();
+        Some(format!("hangard: slow tick, average over {ticks} ticks: {}", steps.join(", ")))
+    }
+}
+
+/// Everything one tick does, in the window's order, timing each step into `times`.
+pub fn tick(daemon: &Arc<Daemon>, times: &mut TickTimes) {
+    let mut step = |name: &'static str, work: &mut dyn FnMut()| {
+        let started = Instant::now();
+        work();
+        times.add(name, started.elapsed());
+    };
+    step("shots", &mut || take_shots(daemon));
+    step("close requests", &mut || take_close_requests(daemon));
+    step("control requests", &mut || take_control_requests(daemon));
+    step("follows", &mut || daemon.drive_follows());
+    step("forwards", &mut || daemon.expire_forwards());
+    step("renames", &mut || take_renames_and_ids(daemon));
+    step("footers", &mut || daemon.refresh_footers());
+    step("publish", &mut || daemon.publish());
+    step("phone", &mut || {
+        if let Some(phone) = daemon.phone() {
+            phone.deliver(daemon);
+        }
+    });
+    step("code", &mut || daemon.code.maintain(daemon.code_sessions()));
+    times.ticks += 1;
+    if let Some(line) = times.report(Instant::now()) {
+        eprintln!("{line}");
+    }
 }
 
 /// Looks up the pull request of every worktree with a session, forever: all of them every
@@ -684,6 +745,34 @@ pub fn background(name: &str, work: impl FnOnce() + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tick_logs_the_steps_that_averaged_over_the_limit_once_a_minute() {
+        let start = Instant::now();
+        let mut times = TickTimes::default();
+        assert_eq!(times.report(start), None, "the first call only starts the clock");
+        for _ in 0..4 {
+            times.add("publish", Duration::from_millis(40));
+            times.add("shots", Duration::from_millis(1));
+            times.ticks += 1;
+        }
+        assert_eq!(times.report(start + Duration::from_secs(30)), None, "not a minute yet");
+        assert_eq!(
+            times.report(start + TIMING_EVERY).as_deref(),
+            Some("hangard: slow tick, average over 4 ticks: publish 40 ms")
+        );
+        assert_eq!(times.ticks, 0, "the counts start over after a log");
+    }
+
+    #[test]
+    fn a_tick_whose_steps_stay_quick_logs_nothing() {
+        let start = Instant::now();
+        let mut times = TickTimes::default();
+        times.report(start);
+        times.add("publish", Duration::from_millis(2));
+        times.ticks += 1;
+        assert_eq!(times.report(start + TIMING_EVERY), None);
+    }
 
     #[test]
     fn a_picture_is_written_only_in_the_shots_folder_or_a_worktree() {

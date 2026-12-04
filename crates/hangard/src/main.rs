@@ -178,8 +178,9 @@ fn run(profile: Option<PathBuf>) -> anyhow::Result<()> {
     daemon.start_phone();
     let ticking = daemon.clone();
     files::background("tick", move || {
+        let mut times = files::TickTimes::default();
         loop {
-            files::tick(&ticking);
+            files::tick(&ticking, &mut times);
             std::thread::sleep(files::TICK);
         }
     });

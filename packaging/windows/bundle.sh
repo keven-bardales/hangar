@@ -33,12 +33,19 @@ done
 if [ "$build" = 1 ]; then
   # The zip is public: no folder of this machine, which carries the builder's name, goes into
   # the programs. Source paths are rewritten and symbol names, which hold them too, dropped.
-  home=$(cygpath -w "$HOME")
   sep=$'\x1f'
   # Both spellings of each folder, since build scripts write some paths with forward slashes;
   # the last match wins, so the repository comes after the home that holds it.
   flags=()
-  for form in "$home" "$(cygpath -m "$HOME")"; do flags+=("--remap-path-prefix=$form=~"); done
+  # MSYS2's home is not always the Windows profile, where cargo keeps the crates it downloads
+  # (on CI it is a folder under the MSYS2 install), so both are rewritten.
+  homes=("$HOME")
+  if [ -n "${USERPROFILE:-}" ]; then homes+=("$(cygpath -u "$USERPROFILE")"); fi
+  for each in "${homes[@]}"; do
+    for form in "$(cygpath -w "$each")" "$(cygpath -m "$each")"; do
+      flags+=("--remap-path-prefix=$form=~")
+    done
+  done
   for form in "$(cygpath -w "$root")" "$(cygpath -m "$root")"; do
     flags+=("--remap-path-prefix=$form=hangar")
   done
@@ -49,8 +56,10 @@ if [ "$build" = 1 ]; then
   # flags are shell-quoted because the home folder can have a space.
   export CC_SHELL_ESCAPED_FLAGS=1
   CFLAGS=""
-  for form in "$(cygpath -m "$HOME")" "$home" "$(cygpath -m "$root")" "$(cygpath -w "$root")"; do
-    CFLAGS+=" '-ffile-prefix-map=$form=~'"
+  for each in "${homes[@]}" "$root"; do
+    for form in "$(cygpath -m "$each")" "$(cygpath -w "$each")"; do
+      CFLAGS+=" '-ffile-prefix-map=$form=~'"
+    done
   done
   export CFLAGS
   (cd "$root" && cargo build --release --locked -p hangard -p hangar-next -p hangar-view -p hangar-cli)

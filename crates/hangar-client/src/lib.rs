@@ -864,6 +864,7 @@ impl Client {
             repo: None,
             branch: None,
             chat: None,
+            account: None,
             run: None,
         })
     }
@@ -886,13 +887,14 @@ impl Client {
             repo: Some(repo),
             branch: Some(branch.into()),
             chat: None,
+            account: None,
             run: None,
         })
     }
 
     /// "Nuevo chat libre": a free chat called `name`, with a session in it. The answer's
-    /// message is the session's id.
-    pub fn new_chat(&self, name: &str, asleep: bool) -> u64 {
+    /// message is the session's id. `account` is a profile of `~/.claude-accounts.json`.
+    pub fn new_chat(&self, name: &str, account: Option<&str>, asleep: bool) -> u64 {
         self.request(|id| ClientMessage::New {
             id,
             folder: PathBuf::new(),
@@ -901,6 +903,7 @@ impl Client {
             repo: None,
             branch: None,
             chat: Some(name.into()),
+            account: account.map(str::to_string),
             run: None,
         })
     }
@@ -923,6 +926,7 @@ impl Client {
             repo: None,
             branch: None,
             chat: None,
+            account: None,
             run: run.wire(),
         })
     }

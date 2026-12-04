@@ -473,7 +473,9 @@ pub enum ClientMessage {
     /// - `chat` ("Nuevo chat libre"): a free chat folder named after it is made under
     ///   `chats_dir`, refused when one already has that name, and the session takes `chat` as
     ///   its name; the daemon answers Claude Code's folder trust question, since it made the
-    ///   folder.
+    ///   folder. `account` names the profile of `~/.claude-accounts.json` the chat belongs to:
+    ///   it lives in that account's chats folder and its session runs with that account.
+    ///   Without it the account is left to the wrapper's question, or on Windows to the folder.
     ///
     /// Exactly one of the three; `folder` is left empty for the other two.
     ///
@@ -497,6 +499,8 @@ pub enum ClientMessage {
         branch: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chat: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run: Option<String>,
     },

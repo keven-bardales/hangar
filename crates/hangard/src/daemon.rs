@@ -904,12 +904,30 @@ impl Daemon {
     }
 
     /// "Nuevo chat libre": a free chat folder named after `name`, and a session in it.
-    pub fn new_chat(self: &Arc<Self>, name: &str, asleep: bool) -> Result<String, String> {
-        let dir = self.lock().config.chats_dir.clone();
+    pub fn new_chat(
+        self: &Arc<Self>,
+        name: &str,
+        account: Option<&str>,
+        asleep: bool,
+    ) -> Result<String, String> {
+        let base = self.lock().config.chats_dir.clone();
+        let id = hangar_core::ids::new_id();
+        // A chosen account decides the chats folder and is recorded, so the session wakes on it
+        // later whatever the folder rules say; without one the wrapper asks, as before.
+        let (dir, pin) = match account {
+            Some(profile) => {
+                let home = hangar_core::config::home();
+                let rules = accounts::Rules::load(&home);
+                let (account, dir) = rules.chat_place(&base, profile, &home)?;
+                accounts::record(&id, &account)
+                    .map_err(|e| format!("no pude abrir el chat: {e}"))?;
+                (dir, Pin::Account(account))
+            }
+            None => (base, Pin::Ask),
+        };
         let folder = hangar_core::chats::create(&dir, name).map_err(|e| e.to_string())?;
         let name = Some(name.trim().to_string());
-        let id =
-            self.open(hangar_core::ids::new_id(), folder, name, (!asleep).then_some(Pin::Ask))?;
+        let id = self.open(id, folder, name, (!asleep).then_some(pin))?;
         // Claude Code has never seen a folder made just now and asks whether to trust it;
         // Hangar made it, so it answers. The account question before it stays the user's.
         if !asleep {
@@ -931,15 +949,17 @@ impl Daemon {
             return Ok(id);
         }
         let name = folder.file_name().map(|n| hangar_core::chats::title(&n.to_string_lossy()));
-        self.open_with(
-            hangar_core::ids::new_id(),
-            folder,
-            name,
-            Some(Pin::Ask),
-            command,
-            None,
-            None,
-        )
+        // A chat in another account's chats folder reopens on that account, which the folder
+        // rules alone would not give it.
+        let home = hangar_core::config::home();
+        let base = self.lock().config.chats_dir.clone();
+        let pin = match accounts::Rules::load(&home).chat_account(&base, &folder, &home) {
+            Some(account) if account != accounts::Account::from_config_dir(None, &home) => {
+                Pin::Account(account)
+            }
+            _ => Pin::Ask,
+        };
+        self.open_with(hangar_core::ids::new_id(), folder, name, Some(pin), command, None, None)
     }
 
     /// Marks a session's state by hand; see [`hangar_proto::ClientMessage::Mark`].

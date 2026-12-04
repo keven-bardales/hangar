@@ -590,6 +590,22 @@ impl App {
                 super::shell::flat_button("Elegir carpeta…", Some(Message::PickRepo(*back)), p),
                 "Abre la ventana del sistema para elegir la carpeta",
             )),
+            Ask::NewChat if !self.chat_accounts.is_empty() => {
+                let mut choices =
+                    row![text("Cuenta").size(ty::SMALL).color(color(p.text.secondary))]
+                        .spacing(4)
+                        .align_y(iced::Alignment::Center);
+                for (at, name) in self.chat_accounts.iter().enumerate() {
+                    let on = at == self.chat_account;
+                    choices = choices.push(
+                        button(text(name.as_str()).size(ty::SMALL))
+                            .padding([4, 12])
+                            .on_press(Message::ChatAccount(at))
+                            .style(move |_, status| controls::chip(p, on, status)),
+                    );
+                }
+                Some(choices.into())
+            }
             _ => None,
         }
     }

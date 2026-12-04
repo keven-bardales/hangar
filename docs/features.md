@@ -86,6 +86,9 @@ Much of the interface is still in Spanish, so the labels quoted below are the on
   belongs to no repository. The list groups these sessions under "chats". A chat whose session
   is closed stays in `Ctrl+K` under its name and reopens with its last conversation. The
   folder is plain, never a repository, so worktree and branch commands do not offer it.
+  When `~/.claude-accounts.json` names two or more Claude accounts, the box also asks which
+  one, with the personal account chosen. A chat of another account lives in
+  `~/hangar-chats-<profile>/<name>` and always runs with that account.
 - **A worktree in one dialog:** "+ worktree" or `Ctrl+Shift+N` asks for the project from a
   searchable list. Clicking a project creates the worktree and opens a session in it right
   away; Enter does the same with the project already chosen, which is the one the current

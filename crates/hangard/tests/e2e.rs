@@ -163,6 +163,7 @@ fn new_session(
         repo: None,
         branch: None,
         chat: None,
+        account: None,
         run: None,
     };
     send(stream, Frame::Message(new));
@@ -466,6 +467,7 @@ fn a_client_sees_a_session_s_output_types_into_it_and_the_cli_renames_it() {
             repo: None,
             branch: None,
             chat: None,
+            account: None,
             run: None,
         }),
     );
@@ -587,6 +589,7 @@ fn asleep_session(
         repo: None,
         branch: None,
         chat: None,
+        account: None,
         run: None,
     };
     send(stream, Frame::Message(new));
@@ -1022,6 +1025,7 @@ fn a_new_worktree_and_a_new_free_chat_each_open_a_session() {
         repo: Some(repo.clone()),
         branch: Some("feat-x".into()),
         chat: None,
+        account: None,
         run: None,
     };
     send(&stream, Frame::Message(worktree));
@@ -1038,6 +1042,7 @@ fn a_new_worktree_and_a_new_free_chat_each_open_a_session() {
         repo: None,
         branch: None,
         chat: Some("Mi chat".into()),
+        account: None,
         run: None,
     };
     send(&stream, Frame::Message(chat));
@@ -1066,6 +1071,7 @@ fn a_new_worktree_and_a_new_free_chat_each_open_a_session() {
         repo: Some(scratch.root.join("elsewhere")),
         branch: Some("b".into()),
         chat: None,
+        account: None,
         run: None,
     };
     send(&stream, Frame::Message(unknown));
@@ -1612,6 +1618,7 @@ fn a_session_beside_another_runs_an_empty_shell_or_the_agent_it_was_given() {
         repo: None,
         branch: None,
         chat: None,
+        account: None,
         run: Some(run.into()),
     };
     send(&stream, Frame::Message(new(1, "shell", false)));
@@ -1940,6 +1947,7 @@ fn waking_a_session_whose_program_ended_starts_it_again() {
         repo: None,
         branch: None,
         chat: None,
+        account: None,
         run: Some("shell".into()),
     };
     send(&stream, Frame::Message(new));

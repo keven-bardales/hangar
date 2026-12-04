@@ -341,6 +341,8 @@ pub enum Message {
     /// Opens the box that asks for a name or an icon.
     Ask(Ask),
     PromptInput(String),
+    /// Chooses the account of the free chat the prompt box is naming, by its place.
+    ChatAccount(usize),
     PromptSubmit,
     /// Marks a session unread, or read, in its saved record.
     Mark(String, bool),
@@ -682,6 +684,12 @@ pub struct App {
     /// What the prompt box says under its field: a dialog under way or why a picture was
     /// refused.
     prompt_note: Option<String>,
+    /// The Claude accounts "Nuevo chat libre" offers, personal first, and the chosen one;
+    /// empty when `~/.claude-accounts.json` names fewer than two.
+    chat_accounts: Vec<String>,
+    chat_account: usize,
+    /// Reads those accounts each time the box opens, so an edit to the file shows at once.
+    read_chat_accounts: fn() -> Vec<String>,
     /// The filters came from the config once; later readings do not undo his changes.
     filters_loaded: bool,
     /// The sidebar's order, held still while the pointer is on the list.
@@ -1097,6 +1105,9 @@ impl App {
             filters: Filters::default(),
             pr_filter: String::new(),
             prompt_note: None,
+            chat_accounts: Vec::new(),
+            chat_account: 0,
+            read_chat_accounts: chat_accounts,
             filters_loaded: false,
             order: Vec::new(),
             queue: cards::Queue::default(),
@@ -1870,6 +1881,12 @@ impl App {
                 return Task::batch([self.ask(Ask::AddRepo(back)), self.pick_repo(back)]);
             }
             Message::Ask(ask) => return self.ask(ask),
+            Message::ChatAccount(at) => {
+                if at < self.chat_accounts.len() {
+                    self.chat_account = at;
+                }
+                return iced::widget::operation::focus(iced::widget::Id::new("prompt"));
+            }
             Message::PromptInput(value) => {
                 if let Overlay::Prompt { text, .. } = &mut self.overlay {
                     *text = value;
@@ -2819,6 +2836,10 @@ impl App {
             Ask::SaveView | Ask::NewChat | Ask::AddRepo(_) | Ask::NewBranch(_) => String::new(),
             Ask::Icon(repo, _) => self.local.settings.icons.get(repo).cloned().unwrap_or_default(),
         };
+        if ask == Ask::NewChat {
+            self.chat_accounts = (self.read_chat_accounts)();
+            self.chat_account = 0;
+        }
         self.overlay = Overlay::Prompt { ask, text };
         self.prompt_note = None;
         self.menu = None;
@@ -2832,8 +2853,9 @@ impl App {
         match ask {
             Ask::NewChat if text.is_empty() => {}
             Ask::NewChat => {
+                let account = self.chat_accounts.get(self.chat_account).cloned();
                 if let Some(link) = self.daemon() {
-                    let id = link.new_chat(text);
+                    let id = link.new_chat(text, account.as_deref());
                     self.pending.insert(id, Pending::Chat);
                 }
             }
@@ -4768,4 +4790,10 @@ fn slow_stream(
         }
         std::future::pending::<()>().await;
     })
+}
+
+/// The profiles of `~/.claude-accounts.json` a new free chat can belong to.
+fn chat_accounts() -> Vec<String> {
+    let home = hangar_core::config::home();
+    hangar_core::accounts::Rules::load(&home).chat_choices(&home)
 }

@@ -92,8 +92,8 @@ impl DaemonLink for Fake {
     fn fork_session(&self, session: &str) -> u64 {
         self.tell(format!("fork {session}"))
     }
-    fn new_chat(&self, _: &str) -> u64 {
-        0
+    fn new_chat(&self, name: &str, account: Option<&str>) -> u64 {
+        self.tell(format!("chat {name} {account:?}"))
     }
     fn mark_state(&self, session: &str, state: &str) -> u64 {
         self.ask(format!("state {session} {state}"));
@@ -137,6 +137,8 @@ pub(super) fn app() -> (App, Arc<Fake>) {
     let (wake, _) = std::sync::mpsc::channel();
     app.handle = Some(Handle(fake.clone(), wake));
     app.link = Link::Up;
+    // The machine's own ~/.claude-accounts.json stays out of the tests.
+    app.read_chat_accounts = Vec::new;
     (app, fake)
 }
 
@@ -580,6 +582,44 @@ fn a_dropped_file_goes_to_the_pane_under_the_pointer() {
     assert_eq!(app.pane_at(Point::new(left + 20.0, 200.0)), Some(first));
     assert_eq!(app.pane_at(Point::new(1400.0, 200.0)), Some(second));
     assert_eq!(app.pane_at(Point::new(10.0, 200.0)), None, "the sidebar is no pane");
+}
+
+#[test]
+fn a_new_free_chat_asks_the_account_with_personal_chosen() {
+    let (mut app, fake) = app();
+    app.read_chat_accounts = || vec!["personal".into(), "work".into()];
+    let _ = app.update(Message::Ask(Ask::NewChat));
+    let _ = app.update(Message::PromptInput("plan".into()));
+    {
+        let mut ui = ui(&app);
+        assert!(ui.find("personal").is_ok() && ui.find("Cuenta").is_ok());
+    }
+    let _ = app.update(Message::PromptSubmit);
+    assert_eq!(fake.said().last().map(String::as_str), Some("chat plan Some(\"personal\")"));
+
+    let _ = app.update(Message::Ask(Ask::NewChat));
+    let _ = app.update(Message::PromptInput("cliente".into()));
+    let messages: Vec<Message> = {
+        let mut ui = ui(&app);
+        ui.click("work").expect("the work account is offered");
+        ui.into_messages().collect()
+    };
+    run(&mut app, messages);
+    let _ = app.update(Message::PromptSubmit);
+    assert_eq!(fake.said().last().map(String::as_str), Some("chat cliente Some(\"work\")"));
+
+    let _ = app.update(Message::Ask(Ask::NewChat));
+    assert_eq!(app.chat_account, 0, "every new chat starts on the personal account");
+}
+
+#[test]
+fn a_new_free_chat_with_one_account_asks_nothing() {
+    let (mut app, fake) = app();
+    let _ = app.update(Message::Ask(Ask::NewChat));
+    let _ = app.update(Message::PromptInput("plan".into()));
+    assert!(ui(&app).find("Cuenta").is_err());
+    let _ = app.update(Message::PromptSubmit);
+    assert_eq!(fake.said().last().map(String::as_str), Some("chat plan None"));
 }
 
 #[test]

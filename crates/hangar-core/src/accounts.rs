@@ -97,6 +97,62 @@ impl Rules {
         Account::from_config_dir(self.profiles.get(profile).map(String::as_str), home)
     }
 
+    /// Whether `profile` is one of the file's profile names.
+    pub fn has_profile(&self, profile: &str) -> bool {
+        self.profiles.contains_key(profile)
+    }
+
+    /// The profiles "Nuevo chat libre" offers, the personal account's first; empty when the
+    /// file names fewer than two, since then there is nothing to choose.
+    pub fn chat_choices(&self, home: &Path) -> Vec<String> {
+        if self.profiles.len() < 2 {
+            return Vec::new();
+        }
+        let personal = Account::from_config_dir(None, home);
+        let mut names: Vec<String> = self.profiles.keys().cloned().collect();
+        names.sort_by_key(|name| self.profile_account(name, home) != personal);
+        names
+    }
+
+    /// The account and the chats folder of a free chat the user opened on `profile`, given
+    /// the personal chats folder `base`; an unknown profile is refused rather than guessed.
+    pub fn chat_place(
+        &self,
+        base: &Path,
+        profile: &str,
+        home: &Path,
+    ) -> Result<(Account, PathBuf), String> {
+        if !self.has_profile(profile) {
+            return Err(format!("no conozco la cuenta «{profile}» de ~/.claude-accounts.json"));
+        }
+        let account = self.profile_account(profile, home);
+        let dir = self.chats_dir(base, &account, home);
+        Ok((account, dir))
+    }
+
+    /// The account whose chats folder holds the free chat `folder`, given the personal chats
+    /// folder `base`; none for a folder outside every chats folder.
+    pub fn chat_account(&self, base: &Path, folder: &Path, home: &Path) -> Option<Account> {
+        let parent = folder.parent()?;
+        let key = |path: &Path| platform::path_key(&path.to_string_lossy(), Os::CURRENT);
+        self.profiles
+            .keys()
+            .map(|profile| self.profile_account(profile, home))
+            .find(|account| key(&self.chats_dir(base, account, home)) == key(parent))
+    }
+
+    /// Where the free chats of `account` live, given the personal chats folder `base`:
+    /// `base` itself for the personal account, `<base>-<profile>` for another.
+    pub fn chats_dir(&self, base: &Path, account: &Account, home: &Path) -> PathBuf {
+        if account == &Account::from_config_dir(None, home) {
+            return base.to_path_buf();
+        }
+        let profile = self.profile_of(account, home).or_else(|| {
+            account.dir().file_name().map(|n| n.to_string_lossy().trim_start_matches('.').into())
+        });
+        crate::chats::dir_for(base, profile.as_deref())
+    }
+
     /// The profile name the wrapper's `Account?` question accepts for an account.
     pub fn profile_of(&self, account: &Account, home: &Path) -> Option<String> {
         self.profiles.keys().find(|name| &self.profile_account(name, home) == account).cloned()
@@ -351,13 +407,7 @@ impl Resolver {
 
     /// Where the free chats of `account` live, given the personal chats folder `base`.
     pub fn chats_dir(&self, base: &Path, account: &Account) -> PathBuf {
-        if account == &Account::from_config_dir(None, &self.home) {
-            return base.to_path_buf();
-        }
-        let profile = self.rules.profile_of(account, &self.home).or_else(|| {
-            account.dir().file_name().map(|n| n.to_string_lossy().trim_start_matches('.').into())
-        });
-        crate::chats::dir_for(base, profile.as_deref())
+        self.rules.chats_dir(base, account, &self.home)
     }
 
     /// Whether `caller` may open a session in `folder`: a free chat only in its own chats folder,
@@ -776,6 +826,33 @@ mod tests {
         assert_eq!(resolver.chats_dir(base, &work()), Path::new("/h/hangar-chats-work"));
         let other = Account(PathBuf::from("/h/.claude-labs"));
         assert_eq!(resolver.chats_dir(base, &other), Path::new("/h/hangar-chats-claude-labs"));
+    }
+
+    #[test]
+    fn a_new_free_chat_offers_the_personal_account_first() {
+        let rules = Rules::parse(
+            r#"{ "default": "work", "profiles": { "aa": "/h/.claude-aa", "personal": "", "work": "/h/.claude-work" } }"#,
+        );
+        assert_eq!(rules.chat_choices(&home()), ["personal", "aa", "work"]);
+        let one = Rules::parse(r#"{ "profiles": { "personal": "" } }"#);
+        assert!(one.chat_choices(&home()).is_empty());
+        assert!(Rules::default().chat_choices(&home()).is_empty());
+    }
+
+    #[test]
+    fn a_free_chat_of_an_account_lives_in_that_account_s_chats_folder() {
+        let rules = Rules::parse(RULES);
+        let base = Path::new("/h/hangar-chats");
+        assert_eq!(rules.chat_place(base, "personal", &home()), Ok((personal(), base.into())));
+        assert_eq!(
+            rules.chat_place(base, "work", &home()),
+            Ok((work(), PathBuf::from("/h/hangar-chats-work")))
+        );
+        assert!(rules.chat_place(base, "labs", &home()).is_err());
+        let chat = |path: &str| rules.chat_account(base, Path::new(path), &home());
+        assert_eq!(chat("/h/hangar-chats-work/plan"), Some(work()));
+        assert_eq!(chat("/h/hangar-chats/plan"), Some(personal()));
+        assert_eq!(chat("/h/code/plan"), None);
     }
 
     #[test]

@@ -189,7 +189,7 @@ impl Phone {
                     });
                 }
                 Act::NewChat { name } => {
-                    if let Err(e) = daemon.new_chat(&name, false) {
+                    if let Err(e) = daemon.new_chat(&name, None, false) {
                         eprintln!("hangard: the phone asked for a free chat and it failed: {e}");
                     }
                 }

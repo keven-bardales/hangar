@@ -313,7 +313,7 @@ fn handle(daemon: &Arc<Daemon>, client: u64, message: ClientMessage) {
         }
         ClientMessage::Lid { id, on } => done(id, daemon.set_lid(on)),
         ClientMessage::Fork { id, session } => done(id, daemon.fork(&session)),
-        ClientMessage::New { id, folder, name, asleep, repo, branch, chat, run } => {
+        ClientMessage::New { id, folder, name, asleep, repo, branch, chat, account, run } => {
             let elsewhere = !folder.as_os_str().is_empty();
             match (repo, branch, chat) {
                 (None, None, None) => {
@@ -334,7 +334,9 @@ fn handle(daemon: &Arc<Daemon>, client: u64, message: ClientMessage) {
                         daemon.send(client, DaemonMessage::Done { id, ok, message });
                     });
                 }
-                (None, None, Some(chat)) if !elsewhere => done(id, daemon.new_chat(&chat, asleep)),
+                (None, None, Some(chat)) if !elsewhere => {
+                    done(id, daemon.new_chat(&chat, account.as_deref(), asleep))
+                }
                 _ => done(id, Err(NEW_IN_ONE_PLACE.into())),
             }
         }

@@ -45,8 +45,9 @@ pub trait DaemonLink: Send + Sync {
     }
     /// "Nuevo worktree": a worktree of `repo` on `branch` with a session in it.
     fn new_worktree(&self, repo: PathBuf, branch: &str) -> u64;
-    /// "Nuevo chat libre": a chat folder called `name` with a session in it.
-    fn new_chat(&self, name: &str) -> u64;
+    /// "Nuevo chat libre": a chat folder called `name` with a session in it, of the
+    /// `~/.claude-accounts.json` profile `account` when one was chosen.
+    fn new_chat(&self, name: &str, account: Option<&str>) -> u64;
     /// "Marcar como": a session's state by hand, by its slug.
     fn mark_state(&self, session: &str, state: &str) -> u64;
     /// "Borrar el worktree…": closes the worktree's sessions and removes it, refused when git
@@ -155,8 +156,8 @@ impl DaemonLink for Client {
         Client::fork(self, session)
     }
 
-    fn new_chat(&self, name: &str) -> u64 {
-        Client::new_chat(self, name, false)
+    fn new_chat(&self, name: &str, account: Option<&str>) -> u64 {
+        Client::new_chat(self, name, account, false)
     }
 
     fn mark_state(&self, session: &str, state: &str) -> u64 {

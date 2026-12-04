@@ -14,7 +14,7 @@ use crate::render;
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::Term;
 use hangar_core::accounts::{self, Pin};
-use hangar_core::agent::{AgentProfile, CommandShell, Registry, ScreenDialect};
+use hangar_core::agent::{AgentProfile, CommandShell, Registry, ScreenDialect, TranscriptKind};
 use hangar_core::config::{
     BACKEND_ENV, Config, PROFILE_ENV, PaneRecord, QuietRecord, SnoozeRecord,
 };
@@ -25,6 +25,7 @@ use hangar_core::notify::{Inbox, Notification};
 use hangar_core::pane::{self as rules, Reading};
 use hangar_core::portless::{self, Route};
 use hangar_core::pr::PrStatus;
+use hangar_core::speech::turn::Source;
 use hangar_core::status::{self, State};
 use hangar_core::terminal::session::{Size, text_between};
 use hangar_core::usage::{self, Usage};
@@ -1216,6 +1217,8 @@ impl Daemon {
         }
         let mut candidates = Vec::new();
         let mut folders = Vec::new();
+        let registry = inner.config.registry();
+        let command = &inner.config.command;
         for entry in inner.sessions.iter_mut() {
             let id = entry.record.id.clone();
             let screen = screens.get(&id);
@@ -1235,7 +1238,8 @@ impl Daemon {
             });
             entry.was_working = state == State::Working;
             let before = entry.last_state.replace(state);
-            publish_turn(entry, before, state, screen, now);
+            let source = turn_source(entry, registry.for_run(command, entry.record.run.as_deref()));
+            publish_turn(entry, source, before, state, screen, now);
             let what = match state {
                 State::NeedsYou => What::Asked { need: entry.footer.need.clone() },
                 _ => What::Finished { estado: entry.footer.estado.clone() },
@@ -1915,20 +1919,28 @@ fn read_footer(path: &Path) -> FooterReading {
 /// dropped, so a turn with no words does not hold the next one.
 const REPLY_WAIT_MS: u64 = 30_000;
 
+/// Where a session's turns are read from. An agent that keeps a transcript is never read from
+/// its screen, not even before its transcript exists: Claude Code writes it only after the
+/// first message, and until then the screen holds its welcome (folder, model, tips).
+fn turn_source(entry: &Entry, agent: Option<AgentProfile>) -> Source {
+    let keeps = agent.is_some_and(|a| a.transcript == TranscriptKind::Claude);
+    match keeps || entry.transcript.is_some() {
+        true => Source::Transcript,
+        false => Source::Screen,
+    }
+}
+
 /// Follows a session's state for its turns and publishes the one that ended once its text is
 /// known: Claude's reply from its transcript, any other agent's screen once it is quiet.
 fn publish_turn(
     entry: &mut Entry,
+    source: Source,
     before: Option<State>,
     state: State,
     screen: Option<&(String, u64, bool)>,
     now: u64,
 ) {
-    use hangar_core::speech::turn::{Source, screen_reply};
-    let source = match entry.transcript.is_some() {
-        true => Source::Transcript,
-        false => Source::Screen,
-    };
+    use hangar_core::speech::turn::screen_reply;
     entry.turn_watch.observe(source, before, state, now);
     let Some(ended) = entry.turn_watch.ended() else { return };
     // The voice notes Hangar adds are for the agent; the request is what he wrote.
@@ -2304,17 +2316,45 @@ mod tests {
         entry.typed.feed(b"arregla el build\r");
         let quiet = hangar_core::control::QUIET_READY_MS;
         let screen = ("> arregla el build\nListo, el build pasa.\n>".to_string(), 1_000, false);
-        publish_turn(&mut entry, Some(State::Done), State::Working, Some(&screen), 1_000);
-        publish_turn(&mut entry, Some(State::Working), State::Done, Some(&screen), 1_100);
+        publish_turn(
+            &mut entry,
+            Source::Screen,
+            Some(State::Done),
+            State::Working,
+            Some(&screen),
+            1_000,
+        );
+        publish_turn(
+            &mut entry,
+            Source::Screen,
+            Some(State::Working),
+            State::Done,
+            Some(&screen),
+            1_100,
+        );
         assert!(entry.turn.is_none(), "the screen has not been quiet long enough");
-        publish_turn(&mut entry, Some(State::Done), State::Done, Some(&screen), 1_000 + quiet);
+        publish_turn(
+            &mut entry,
+            Source::Screen,
+            Some(State::Done),
+            State::Done,
+            Some(&screen),
+            1_000 + quiet,
+        );
         let turn = entry.turn.clone().unwrap();
         assert_eq!(
             (turn.text.as_str(), turn.asked.as_str()),
             ("Listo, el build pasa.", "arregla el build")
         );
         assert_eq!(turn.id, "1100");
-        publish_turn(&mut entry, Some(State::Done), State::Done, Some(&screen), 9_000 + quiet);
+        publish_turn(
+            &mut entry,
+            Source::Screen,
+            Some(State::Done),
+            State::Done,
+            Some(&screen),
+            9_000 + quiet,
+        );
         assert_eq!(entry.turn.unwrap().id, "1100", "one turn, published once");
     }
 
@@ -2325,9 +2365,30 @@ mod tests {
         entry.typed.feed(format!("{sent}\r").as_bytes());
         let quiet = hangar_core::control::QUIET_READY_MS;
         let screen = (format!("> {sent}\nPara cerrar el hueco.\n>"), 1_000, false);
-        publish_turn(&mut entry, Some(State::Done), State::Working, Some(&screen), 1_000);
-        publish_turn(&mut entry, Some(State::Working), State::Done, Some(&screen), 1_100);
-        publish_turn(&mut entry, Some(State::Done), State::Done, Some(&screen), 1_000 + quiet);
+        publish_turn(
+            &mut entry,
+            Source::Screen,
+            Some(State::Done),
+            State::Working,
+            Some(&screen),
+            1_000,
+        );
+        publish_turn(
+            &mut entry,
+            Source::Screen,
+            Some(State::Working),
+            State::Done,
+            Some(&screen),
+            1_100,
+        );
+        publish_turn(
+            &mut entry,
+            Source::Screen,
+            Some(State::Done),
+            State::Done,
+            Some(&screen),
+            1_000 + quiet,
+        );
         let turn = entry.turn.unwrap();
         assert_eq!(
             (turn.text.as_str(), turn.asked.as_str()),
@@ -2346,14 +2407,53 @@ mod tests {
         };
         entry.footer.reply = Some(reply("old"));
         entry.footer.read_ms = 500;
-        publish_turn(&mut entry, Some(State::Working), State::Done, None, 1_000);
+        publish_turn(
+            &mut entry,
+            Source::Transcript,
+            Some(State::Working),
+            State::Done,
+            None,
+            1_000,
+        );
         assert!(entry.turn.is_none(), "the transcript was read before the turn ended");
         entry.footer.reply = Some(reply("new"));
         entry.footer.read_ms = 1_200;
-        publish_turn(&mut entry, Some(State::Done), State::Done, None, 1_300);
+        publish_turn(&mut entry, Source::Transcript, Some(State::Done), State::Done, None, 1_300);
         let turn = entry.turn.clone().unwrap();
         assert_eq!((turn.id.as_str(), turn.at_ms, turn.text.as_str()), ("new", 1_000, "Hecho."));
-        publish_turn(&mut entry, Some(State::Working), State::NeedsYou, None, 2_000);
+        publish_turn(
+            &mut entry,
+            Source::Transcript,
+            Some(State::Working),
+            State::NeedsYou,
+            None,
+            2_000,
+        );
         assert!(entry.turn_watch.ended().is_none(), "a permission mid-turn ends nothing");
+    }
+
+    #[test]
+    fn a_claude_session_starting_says_nothing_from_its_welcome_screen() {
+        // Claude Code writes its transcript only after the first message, so a new session
+        // has none while its welcome screen (folder, model, tips) settles.
+        let mut entry = Entry::new(record("a", &std::env::temp_dir(), None), "claude".into());
+        let claude = Registry::builtin().for_run("claude", None);
+        let source = turn_source(&entry, claude);
+        assert_eq!(source, Source::Transcript);
+        let other = Registry::builtin().for_run("claude", Some("codex"));
+        assert_eq!(turn_source(&entry, other), Source::Screen, "other agents keep their screen");
+        let quiet = hangar_core::control::QUIET_READY_MS;
+        let screen = ("Welcome to Claude Code\ncwd: C:\\code\\app\n>".to_string(), 1_000, false);
+        publish_turn(&mut entry, source, Some(State::Done), State::Working, Some(&screen), 1_000);
+        publish_turn(&mut entry, source, Some(State::Working), State::Done, Some(&screen), 1_100);
+        publish_turn(
+            &mut entry,
+            source,
+            Some(State::Done),
+            State::Done,
+            Some(&screen),
+            1_000 + quiet,
+        );
+        assert!(entry.turn.is_none(), "only its replies are spoken");
     }
 }

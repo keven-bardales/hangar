@@ -126,7 +126,8 @@ A session is silenced alone from its card's menu ("Silenciar su voz") or with
 `hangar voice on|off` is the switch for every session.
 
 Any agent works. Claude Code's turn ends when its `Stop` hook reports it done, and its text is
-the last reply in its transcript. Any other agent's turn ends when its screen goes quiet, as
+the last reply in its transcript, and nothing else: before its first reply there is no
+transcript yet, and its welcome screen (folder, model, tips) is never read aloud. Any other agent's turn ends when its screen goes quiet, as
 Hangar already decides it is ready for a message, and its text is what the screen shows below
 the last line you typed.
 

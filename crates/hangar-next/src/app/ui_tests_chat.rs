@@ -1855,6 +1855,18 @@ fn enter_is_pressed_again_while_the_box_holds_a_short_message_typed_inline() {
 }
 
 #[test]
+fn enter_keeps_being_pressed_for_as_long_as_a_stop_hook_may_run() {
+    let (mut app, fake, _scratch) = chatting_bracketed();
+    prompt_box(&app, &format!("❯ {SAID}"));
+    let _ = app.update(Message::Chat(ChatMsg::EnterCheck("a".into(), typed(SAID), 3)));
+    assert_eq!(enters(&fake), 1, "still pressed after 15 seconds: {:?}", fake.said());
+    let waits = (0..super::chat::ENTER_RETRIES).map(super::chat::enter_wait);
+    let total: std::time::Duration = waits.clone().sum();
+    assert!(total >= std::time::Duration::from_secs(75), "covers a one-minute hook: {total:?}");
+    assert!(waits.max().unwrap() <= std::time::Duration::from_secs(8), "an Enter soon after it");
+}
+
+#[test]
 fn a_message_already_submitted_gets_no_more_enter() {
     let (mut app, fake, _scratch) = chatting_bracketed();
     prompt_box(&app, "❯ ");
@@ -1881,7 +1893,8 @@ fn a_message_the_box_keeps_after_every_enter_says_it_was_not_sent() {
     let _ = app.update(Message::Chat(ChatMsg::Send("a".into())));
     assert!(ui(&app).find("enviando…").is_ok(), "shown at once");
     prompt_box(&app, &format!("❯ {SAID}"));
-    let _ = app.update(Message::Chat(ChatMsg::EnterCheck("a".into(), sent(&app, 0), 3)));
+    let last = super::chat::ENTER_RETRIES;
+    let _ = app.update(Message::Chat(ChatMsg::EnterCheck("a".into(), sent(&app, 0), last)));
     assert_eq!(enters(&fake), 0, "no more Enter after the last retry: {:?}", fake.said());
     assert_unsent_note(&app);
 }

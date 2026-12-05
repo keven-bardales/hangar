@@ -98,10 +98,20 @@ const ECHO_POLL: Duration = Duration::from_millis(100);
 /// is only shown once Claude Code has read its file.
 const ECHO_WAIT: Duration = Duration::from_secs(5);
 /// How long after Enter the prompt is first looked at again; each later look waits twice as
-/// long, for a Claude Code too busy to read the key at once.
+/// long, up to [`ENTER_CHECK_MAX`], for a Claude Code too busy to read the key at once.
 const ENTER_CHECK: Duration = Duration::from_millis(1000);
-/// How many more times Enter is pressed while the message stays in the prompt.
-const ENTER_RETRIES: u8 = 3;
+/// The longest wait between two Enters, so one pressed after a busy spell comes soon after it.
+const ENTER_CHECK_MAX: Duration = Duration::from_secs(8);
+/// How many more times Enter is pressed while the message stays in the prompt. Together they
+/// cover about 90 seconds: Claude Code ignores Enter while its Stop hooks run after a reply, and
+/// a hook may take a minute.
+pub(super) const ENTER_RETRIES: u8 = 12;
+
+/// How long to wait before looking at the prompt again after Enter number `retried` + 2.
+pub(super) fn enter_wait(retried: u8) -> Duration {
+    let doubled = ENTER_CHECK.saturating_mul(2u32.saturating_pow(u32::from(retried) + 1));
+    doubled.min(ENTER_CHECK_MAX)
+}
 /// How many rows at the bottom of the screen hold Claude Code's prompt, a long message
 /// wrapped over many rows included.
 const PROMPT_ROWS: usize = 40;
@@ -1170,8 +1180,7 @@ impl App {
                 }
                 if retried < ENTER_RETRIES {
                     self.send(|l| l.input(&id, b"\r"));
-                    let wait = ENTER_CHECK * 2u32.pow(u32::from(retried) + 1);
-                    return later(wait, to_app(ChatMsg::EnterCheck(id, typed, retried + 1)));
+                    return later(enter_wait(retried), to_app(ChatMsg::EnterCheck(id, typed, retried + 1)));
                 }
                 // Left where it is: pressing on could submit it twice once Claude Code catches up.
                 self.not_sent(&id, &typed);

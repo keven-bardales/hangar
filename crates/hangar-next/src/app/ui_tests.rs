@@ -439,6 +439,45 @@ fn only_a_button_moves_the_keyboard_to_a_pane() {
 }
 
 #[test]
+fn a_space_held_in_a_terminal_reaches_it_at_a_steady_pace_and_its_repeats_never_do() {
+    let (mut app, fake) = two_tabs();
+    app.space_every = std::time::Duration::ZERO;
+    let space = || keyboard::Key::Named(keyboard::key::Named::Space);
+    press(&mut app, space(), Some(" "), keyboard::Modifiers::empty());
+    assert_eq!(fake.said(), ["input a  "], "the press goes at once");
+    for _ in 0..4 {
+        let _ = app.update(Message::Key(keyboard::Event::KeyPressed {
+            key: space(),
+            modified_key: space(),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some(" ".into()),
+            repeat: true,
+        }));
+    }
+    assert_eq!(fake.said().len(), 1, "the keyboard's repeats are dropped");
+    let seq = app.voice_seq;
+    let _ = app.update(Message::TermSpaceHold(seq));
+    assert_eq!(fake.said().len(), 2, "a hold sends from its own thread");
+    assert!(app.term_space.as_ref().is_some_and(|(_, _, r)| r.is_some()));
+    let _ = app.update(Message::Key(keyboard::Event::KeyReleased {
+        key: space(),
+        modified_key: space(),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+    }));
+    assert!(app.term_space.is_none(), "letting go stops the spaces");
+    let _ = app.update(Message::TermSpaceHold(seq));
+    assert_eq!(fake.said().len(), 2, "a late hold check after release does nothing");
+}
+
+#[test]
 fn a_key_typed_in_chat_mode_with_the_box_unfocused_lands_in_the_box() {
     let (mut app, _) = two_tabs();
     app.chats.entry("a".into()).or_default().on = true;

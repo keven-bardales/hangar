@@ -288,6 +288,8 @@ pub enum Message {
     /// The leader's guide may open if this chord, by its number, is still waiting.
     Guide(u64),
     Run(Action),
+    /// Space press number `u64` in a terminal may have become a hold.
+    TermSpaceHold(u64),
     Focus(bool),
     /// The refresh rate of the window's screen, when the system said.
     ScreenRate(Option<f64>),
@@ -768,6 +770,14 @@ pub struct App {
     browsers: browser_view::Browsers,
     dictation: Option<Dictation>,
     dictation_seq: u64,
+    /// The spaces of a Space held for Claude Code's voice mode; dropping it stops them.
+    voice_repeat: Option<crate::chat::voice::Repeater>,
+    /// Counts Space presses in the box, so a late hold check finds it was another press.
+    voice_seq: u64,
+    /// Space held in a terminal: its session, its press number and, once a hold, its spaces.
+    term_space: Option<(String, u64, Option<crate::chat::voice::Repeater>)>,
+    /// How often a held Space is sent; zero sends one and no more, for the tests.
+    space_every: Duration,
     /// What `--view chat:<what>` still waits to do once the conversation arrives.
     chat_script: Option<String>,
     /// CLI requests that change the screen, waiting their turn (`app/cli.rs`).
@@ -1156,6 +1166,10 @@ impl App {
             browsers: browser_view::Browsers::default(),
             dictation: None,
             dictation_seq: 0,
+            voice_repeat: None,
+            voice_seq: 0,
+            term_space: None,
+            space_every: Duration::from_millis(crate::chat::voice::REPEAT_EVERY_MS),
             chat_script: None,
             turns: Default::default(),
             granting: false,
@@ -1674,6 +1688,7 @@ impl App {
                 self.guide = chord == self.chord && self.keymap.pending().is_some()
             }
             Message::Run(action) => return self.run(action),
+            Message::TermSpaceHold(seq) => return self.term_space_hold(seq),
             Message::Focus(focused) => return self.focus_changed(focused),
             Message::WindowSized => {
                 let was = self.minimized;
@@ -2404,8 +2419,62 @@ impl App {
         self.send(|l| l.input(id, &bytes));
     }
 
+    /// Space in a terminal. Claude Code's voice mode tells a held Space from a fast, steady
+    /// run of spaces, which the keyboard's repeat through the window's frames is not. So the
+    /// first press goes as typed, the keyboard's repeats are dropped, and a press still down
+    /// after [`crate::chat::voice::HOLD_AFTER_MS`] sends its spaces from a thread at a steady
+    /// pace until Space goes up. `None` leaves the key to the usual path.
+    fn term_space_key(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
+        use keyboard::key::Named;
+        let space = keyboard::Key::Named(Named::Space);
+        match event {
+            keyboard::Event::KeyReleased { key, .. } if *key == space => {
+                self.term_space = None;
+                None
+            }
+            keyboard::Event::KeyPressed { key, modifiers, repeat, .. }
+                if *key == space && modifiers.is_empty() =>
+            {
+                if *repeat {
+                    return self.term_space.is_some().then(Task::none);
+                }
+                let plain = self.terminal_keys()
+                    && self.up()
+                    && self.find.is_none()
+                    && self.menu.is_none()
+                    && self.keymap.pending().is_none();
+                let id = self.typing_target().filter(|_| plain)?;
+                self.send(|l| l.input(&id, b" "));
+                self.voice_seq += 1;
+                self.term_space = Some((id, self.voice_seq, None));
+                let wait = Duration::from_millis(crate::chat::voice::HOLD_AFTER_MS);
+                Some(later(wait, Message::TermSpaceHold(self.voice_seq)))
+            }
+            _ => None,
+        }
+    }
+
+    fn term_space_hold(&mut self, seq: u64) -> Task<Message> {
+        let link = self.daemon().cloned();
+        let every = self.space_every;
+        if let Some((id, pressed, repeater @ None)) = self.term_space.as_mut()
+            && *pressed == seq
+            && let Some(link) = link
+        {
+            let session = id.clone();
+            *repeater = Some(crate::chat::voice::Repeater::start(
+                move || link.input(&session, b" "),
+                every,
+            ));
+        }
+        Task::none()
+    }
+
     fn focus_changed(&mut self, focused: bool) -> Task<Message> {
         self.window_focused = focused;
+        if !focused {
+            self.term_space = None;
+        }
         self.set_pace();
         self.redraw_cursors();
         // Space let go in another window never reaches this one: losing the keyboard ends it.
@@ -3157,6 +3226,9 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        if let Some(task) = self.term_space_key(&event) {
+            return task;
         }
         let held = self.dictation.as_ref().is_some_and(|d| d.held);
         let (key, modified_key, modifiers, text) = match event {

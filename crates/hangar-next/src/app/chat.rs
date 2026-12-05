@@ -669,10 +669,11 @@ pub enum ChatMsg {
     ToggleTall(String),
     /// Ctrl+C in the box while the conversation has a selection and the box has none.
     CopySelection(String),
-    /// Space in the empty box: goes to Claude Code, whose voice mode records while it repeats.
+    /// Space in the box, pressed or repeated by the keyboard.
     VoiceKey(String),
-    /// No repeat came since press number `u32`: the key may have been let go.
-    VoiceRelease(String, u32),
+    /// Space press number `u64` may have become a hold: still down, Claude Code's voice mode
+    /// gets a steady run of spaces.
+    VoiceHold(String, u64),
     /// Space went up: the dictation's real end, which a pause in the key repeat is not.
     VoiceUp(String),
     /// Reads Claude Code's input line again while it transcribes.
@@ -1512,13 +1513,8 @@ impl App {
             }
             ChatMsg::CopySelection(id) => return self.chat_copy_selection(&id),
             ChatMsg::VoiceKey(id) => return self.voice_key(&id),
-            ChatMsg::VoiceRelease(id, presses) => return self.voice_release(&id, presses),
-            ChatMsg::VoiceUp(id) => {
-                let presses = self.chats.get(&id).and_then(|c| c.voice.as_ref()).map(|v| v.presses);
-                if let Some(presses) = presses {
-                    return self.voice_release(&id, presses);
-                }
-            }
+            ChatMsg::VoiceHold(id, seq) => return self.voice_hold(&id, seq),
+            ChatMsg::VoiceUp(id) => return self.voice_up(&id),
             ChatMsg::VoicePoll(id) => return self.voice_poll(&id),
             ChatMsg::Pointed(id, turn) => {
                 if let Some(chat) = self.chats.get_mut(&id) {
@@ -2536,15 +2532,10 @@ impl App {
         })
     }
 
-    /// Space in the box: the space goes to Claude Code's terminal, whose voice mode starts
-    /// recording once the presses repeat. With text in the box the first press also types
-    /// its space there at once, so typing never waits on telling a tap from a hold.
+    /// Space in the box. A tap types its space in the box when it holds text; a press that
+    /// lasts [`voice::HOLD_AFTER_MS`] becomes a dictation. The keyboard's own repeats are
+    /// ignored: they come at the pace of the window's frames, too uneven for Claude Code.
     fn voice_key(&mut self, id: &str) -> Task<Message> {
-        let heard = self
-            .attached
-            .get(id)
-            .and_then(|attached| voice::input_line(&attached.screen.last_lines(VOICE_ROWS)))
-            .filter(|heard| !heard.trim().is_empty());
         let Some(chat) = self.chats.get_mut(id) else { return Task::none() };
         let typed_since = chat.voice.as_ref().is_some_and(|v| {
             v.released_ms.is_none() && v.after.as_ref().is_some_and(|a| *a != chat.draft.text())
@@ -2553,56 +2544,80 @@ impl App {
             // He typed between two spaces: the last one was a tap, and this one starts anew.
             chat.voice = None;
             chat.note = None;
-            self.send(|l| l.input(id, &[0x15]));
+            self.voice_repeat = None;
         }
         let Some(chat) = self.chats.get_mut(id) else { return Task::none() };
-        let voice = chat.voice.get_or_insert_with(Default::default);
-        if voice.released_ms.is_some() {
+        if let Some(voice) = chat.voice.as_ref() {
             // Still transcribing the last one, so Claude Code's line is not touched, but a
             // space typed after a word still lands in the box.
-            if !chat.draft.text().trim().is_empty() {
+            if voice.released_ms.is_some() && !chat.draft.text().trim().is_empty() {
                 chat.draft.perform(text_editor::Action::Edit(text_editor::Edit::Insert(' ')));
             }
             return Task::none();
         }
-        voice.presses += 1;
-        if voice.presses == 1 && !chat.draft.text().trim().is_empty() {
-            voice.typed_space = true;
+        let typed_space = !chat.draft.text().trim().is_empty();
+        if typed_space {
             chat.draft.perform(text_editor::Action::Edit(text_editor::Edit::Insert(' ')));
-        } else if voice.presses == 2 && voice.typed_space {
-            // The key repeats: a hold, so the space typed for a tap goes.
-            voice.typed_space = false;
+        }
+        chat.voice = Some(voice::Voice {
+            presses: 1,
+            pressed_ms: hangar_core::ids::now_ms(),
+            typed_space,
+            after: Some(chat.draft.text()),
+            ..Default::default()
+        });
+        self.voice_seq += 1;
+        let hold = ChatMsg::VoiceHold(id.to_string(), self.voice_seq);
+        later(Duration::from_millis(voice::HOLD_AFTER_MS), to_app(hold))
+    }
+
+    /// Space is still down: a hold. The space typed for a tap goes, and the spaces start.
+    fn voice_hold(&mut self, id: &str, seq: u64) -> Task<Message> {
+        if seq != self.voice_seq {
+            return Task::none();
+        }
+        let Some(chat) = self.chats.get_mut(id) else { return Task::none() };
+        let Some(voice) = chat.voice.as_mut().filter(|v| v.presses == 1) else {
+            return Task::none();
+        };
+        if voice.released_ms.is_some() {
+            return Task::none();
+        }
+        voice.presses = 2;
+        if std::mem::take(&mut voice.typed_space) {
             chat.draft.perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
         }
         voice.after = Some(chat.draft.text());
-        let (presses, wait) = (voice.presses, voice.release_wait());
-        chat.note = (presses > 1).then(|| match heard {
-            Some(heard) => format!("Escuchando… {heard}"),
-            None => "Escuchando… suelta Espacio para terminar".into(),
-        });
-        self.send(|l| l.input(id, b" "));
-        later(Duration::from_millis(wait), to_app(ChatMsg::VoiceRelease(id.to_string(), presses)))
+        chat.note = Some("Escuchando… suelta Espacio para terminar".into());
+        if self.session(id).is_some_and(|s| s.asleep) {
+            self.send(|l| l.wake(id));
+        }
+        if let Some(link) = self.daemon().cloned() {
+            let session = id.to_string();
+            let send = move || link.input(&session, b" ");
+            self.voice_repeat = Some(voice::Repeater::start(send, self.space_every));
+        }
+        later(Duration::from_millis(voice::POLL_MS), to_app(ChatMsg::VoicePoll(id.to_string())))
     }
 
-    /// No press came after number `presses`: a tap is undone, a hold waits for the text.
-    fn voice_release(&mut self, id: &str, presses: u32) -> Task<Message> {
+    /// Space went up: a tap is over, a hold stops its spaces and waits for the text.
+    fn voice_up(&mut self, id: &str) -> Task<Message> {
+        self.voice_repeat = None;
         let Some(chat) = self.chats.get_mut(id) else { return Task::none() };
         let Some(voice) = chat.voice.as_mut() else { return Task::none() };
-        if voice.presses != presses || voice.released_ms.is_some() {
+        if voice.released_ms.is_some() {
             return Task::none();
         }
         if voice.was_tap() {
             chat.voice = None;
             chat.note = None;
-            // The tap typed a space into Claude Code's line; the box stays the place he types.
-            self.send(|l| l.input(id, &[0x15]));
             return Task::none();
         }
         let now = hangar_core::ids::now_ms();
         voice.released_ms = Some(now);
         voice.changed_ms = now;
         chat.note = Some("Transcribiendo…".into());
-        later(Duration::from_millis(voice::POLL_MS), to_app(ChatMsg::VoicePoll(id.to_string())))
+        Task::none()
     }
 
     /// The session whose Space is held for dictation, so its key going up ends it.
@@ -2621,11 +2636,30 @@ impl App {
             .and_then(|attached| voice::input_line(&attached.screen.last_lines(VOICE_ROWS)));
         let Some(chat) = self.chats.get_mut(id) else { return Task::none() };
         let Some(dictation) = chat.voice.as_mut() else { return Task::none() };
-        match dictation.read(heard, hangar_core::ids::now_ms()) {
+        let now = hangar_core::ids::now_ms();
+        let held_too_long = dictation.released_ms.is_none()
+            && now.saturating_sub(dictation.pressed_ms) > voice::MAX_HOLD_MS;
+        if held_too_long {
+            // The window never saw Space go up, as when the key was let go elsewhere.
+            dictation.released_ms = Some(now);
+            dictation.changed_ms = now;
+            self.voice_repeat = None;
+        }
+        let Some(chat) = self.chats.get_mut(id) else { return Task::none() };
+        let Some(dictation) = chat.voice.as_mut() else { return Task::none() };
+        match dictation.read(heard, now) {
             voice::Step::Wait => {
-                if !dictation.heard.is_empty() {
-                    chat.note = Some(format!("Transcribiendo… {}", dictation.heard));
-                }
+                let doing = match dictation.released_ms {
+                    Some(_) => "Transcribiendo…",
+                    None => "Escuchando…",
+                };
+                chat.note = Some(match dictation.heard.is_empty() {
+                    true if dictation.released_ms.is_none() => {
+                        "Escuchando… suelta Espacio para terminar".into()
+                    }
+                    true => doing.into(),
+                    false => format!("{doing} {}", dictation.heard),
+                });
                 later(Duration::from_millis(voice::POLL_MS), to_app(ChatMsg::VoicePoll(id.into())))
             }
             voice::Step::Take(said) => {
@@ -2647,7 +2681,8 @@ impl App {
             voice::Step::Nothing => {
                 chat.voice = None;
                 chat.note = Some(
-                    "No escuché nada. ¿Está activado /voice en Claude Code, en modo hold?".into(),
+                    "Claude Code no escribió nada. Revisa que /voice esté en modo hold y que el micrófono funcione."
+                        .into(),
                 );
                 self.send(|l| l.input(id, &voice::clear_keys("")));
                 Task::none()

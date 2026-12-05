@@ -546,6 +546,14 @@ fn space_goes_to_claude_codes_voice_with_the_box_empty_or_not() {
     assert!(to_voice(&app), "with a prompt half written too");
 }
 
+/// Space pressed in the box, then still down when the hold check comes.
+fn hold_space(app: &mut App) {
+    app.space_every = std::time::Duration::ZERO;
+    run(app, vec![Message::Chat(ChatMsg::VoiceKey("a".into()))]);
+    let seq = app.voice_seq;
+    run(app, vec![Message::Chat(ChatMsg::VoiceHold("a".into(), seq))]);
+}
+
 #[test]
 fn with_text_in_the_box_a_tap_types_its_space_and_a_hold_adds_the_words() {
     let (mut app, fake, _scratch) = chatting_live(&[said("hola")], "idle");
@@ -562,16 +570,14 @@ fn with_text_in_the_box_a_tap_types_its_space_and_a_hold_adds_the_words() {
     set(&mut app, "agregá el");
     run(&mut app, vec![Message::Chat(ChatMsg::VoiceKey("a".into()))]);
     assert_eq!(draft(&app), "agregá el ", "a new word's space, not a held key");
-    assert_eq!(chat(&app).voice.as_ref().map(|v| v.presses), Some(1));
-    run(&mut app, vec![Message::Chat(ChatMsg::VoiceRelease("a".into(), 1))]);
+    run(&mut app, vec![space_up()]);
     assert!(chat(&app).voice.is_none());
+    assert!(!fake.said().iter().any(|s| s == "input a  "), "a tap never reaches Claude Code");
 
     set(&mut app, "agregá el");
-    for _ in 0..4 {
-        run(&mut app, vec![Message::Chat(ChatMsg::VoiceKey("a".into()))]);
-    }
+    hold_space(&mut app);
     assert_eq!(draft(&app), "agregá el", "held, the space typed for a tap goes");
-    run(&mut app, vec![Message::Chat(ChatMsg::VoiceRelease("a".into(), 4))]);
+    run(&mut app, vec![space_up()]);
     screen(
         &app,
         "────────────────────────────\n> botón de guardar\n────────────────────────────\n",
@@ -587,27 +593,31 @@ fn with_text_in_the_box_a_tap_types_its_space_and_a_hold_adds_the_words() {
 }
 
 #[test]
-fn a_tap_of_space_is_undone_in_the_terminal_and_a_hold_waits_for_the_text() {
+fn the_keyboards_own_repeats_never_reach_claude_code() {
     let (mut app, fake, _scratch) = chatting_live(&[said("hola")], "idle");
-    run(&mut app, vec![Message::Chat(ChatMsg::VoiceKey("a".into()))]);
-    run(&mut app, vec![Message::Chat(ChatMsg::VoiceRelease("a".into(), 1))]);
-    assert!(chat(&app).voice.is_none(), "a tap is not a dictation");
-    let said = fake.said();
-    assert!(said.contains(&"input a  ".to_string()), "{said:?}");
-    assert!(said.contains(&"input a \u{15}".to_string()), "the tap's space is erased: {said:?}");
-
-    for _ in 0..4 {
+    app.space_every = std::time::Duration::ZERO;
+    for _ in 0..5 {
         run(&mut app, vec![Message::Chat(ChatMsg::VoiceKey("a".into()))]);
     }
+    assert!(!fake.said().iter().any(|s| s == "input a  "), "{:?}", fake.said());
+    let seq = app.voice_seq;
+    run(&mut app, vec![Message::Chat(ChatMsg::VoiceHold("a".into(), seq))]);
+    assert_eq!(fake.said().iter().filter(|s| *s == "input a  ").count(), 1, "the hold's own");
     assert!(chat(&app).note.as_deref().is_some_and(|n| n.starts_with("Escuchando")));
-    run(&mut app, vec![Message::Chat(ChatMsg::VoiceRelease("a".into(), 3))]);
-    assert!(chat(&app).voice.as_ref().is_some_and(|v| v.released_ms.is_none()), "a stale check");
-    run(&mut app, vec![Message::Chat(ChatMsg::VoiceRelease("a".into(), 4))]);
-    assert!(chat(&app).voice.as_ref().is_some_and(|v| v.released_ms.is_some()));
-    screen(&app, "────────────────────────────\n> agregá el botón\n────────────────────────────\n");
-    run(&mut app, vec![Message::Chat(ChatMsg::VoicePoll("a".into()))]);
-    assert_eq!(chat(&app).voice.as_ref().map(|v| v.heard.as_str()), Some("agregá el botón"));
-    assert!(chat(&app).note.as_deref().is_some_and(|n| n.contains("agregá el botón")));
+    assert!(app.voice_repeat.is_some(), "the spaces keep coming from their thread");
+}
+
+#[test]
+fn a_hold_check_for_an_earlier_press_does_nothing() {
+    let (mut app, fake, _scratch) = chatting_live(&[said("hola")], "idle");
+    app.space_every = std::time::Duration::ZERO;
+    run(&mut app, vec![Message::Chat(ChatMsg::VoiceKey("a".into()))]);
+    let first = app.voice_seq;
+    run(&mut app, vec![space_up()]);
+    run(&mut app, vec![Message::Chat(ChatMsg::VoiceKey("a".into()))]);
+    run(&mut app, vec![Message::Chat(ChatMsg::VoiceHold("a".into(), first))]);
+    assert_eq!(chat(&app).voice.as_ref().map(|v| v.presses), Some(1), "still a tap");
+    assert!(!fake.said().iter().any(|s| s == "input a  "));
 }
 
 fn space_up() -> Message {
@@ -626,41 +636,41 @@ fn space_up() -> Message {
 #[test]
 fn letting_go_of_space_ends_a_hold() {
     let (mut app, fake, _scratch) = chatting_live(&[said("hola")], "idle");
-    for _ in 0..5 {
-        run(&mut app, vec![Message::Chat(ChatMsg::VoiceKey("a".into()))]);
-    }
-    let spaces = fake.said().iter().filter(|s| *s == "input a  ").count();
-    assert_eq!(spaces, 5, "every repeat reaches Claude Code");
+    hold_space(&mut app);
     assert!(chat(&app).voice.as_ref().is_some_and(|v| v.released_ms.is_none()), "still held");
     run(&mut app, vec![space_up()]);
     assert!(chat(&app).voice.as_ref().is_some_and(|v| v.released_ms.is_some()), "Space went up");
+    assert!(app.voice_repeat.is_none(), "the spaces stop");
     assert_eq!(chat(&app).note.as_deref(), Some("Transcribiendo…"));
+    screen(&app, "────────────────────────────\n> agregá el botón\n────────────────────────────\n");
+    run(&mut app, vec![Message::Chat(ChatMsg::VoicePoll("a".into()))]);
+    assert!(chat(&app).note.as_deref().is_some_and(|n| n.contains("agregá el botón")));
     // While it transcribes, typing goes on in the box instead of freezing.
     let chat_a = app.chats.get_mut("a").expect("chat a");
     chat_a.draft = text_editor::Content::with_text("ok");
     chat_a.draft.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
     run(&mut app, vec![Message::Chat(ChatMsg::VoiceKey("a".into()))]);
     assert_eq!(chat(&app).draft.text(), "ok ");
-    assert_eq!(fake.said().iter().filter(|s| *s == "input a  ").count(), 5, "not to Claude Code");
+    assert_eq!(fake.said().iter().filter(|s| *s == "input a  ").count(), 1, "not to Claude Code");
 }
 
 #[test]
 fn leaving_the_window_with_space_held_ends_the_dictation() {
     let (mut app, _fake, _scratch) = chatting_live(&[said("hola")], "idle");
-    for _ in 0..3 {
-        run(&mut app, vec![Message::Chat(ChatMsg::VoiceKey("a".into()))]);
-    }
+    hold_space(&mut app);
     run(&mut app, vec![Message::Focus(false)]);
     assert!(chat(&app).voice.as_ref().is_some_and(|v| v.released_ms.is_some()));
+    assert!(app.voice_repeat.is_none());
 }
 
 #[test]
-fn letting_go_of_a_tap_undoes_it_at_once() {
+fn letting_go_of_a_tap_in_the_empty_box_leaves_nothing() {
     let (mut app, fake, _scratch) = chatting_live(&[said("hola")], "idle");
     run(&mut app, vec![Message::Chat(ChatMsg::VoiceKey("a".into()))]);
     run(&mut app, vec![space_up()]);
     assert!(chat(&app).voice.is_none(), "a tap is not a dictation");
-    assert!(fake.said().contains(&"input a \u{15}".to_string()), "{:?}", fake.said());
+    assert!(chat(&app).draft.text().trim().is_empty());
+    assert!(fake.said().iter().all(|s| !s.starts_with("input a")), "{:?}", fake.said());
 }
 
 #[test]

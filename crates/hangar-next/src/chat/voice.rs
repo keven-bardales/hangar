@@ -1,19 +1,24 @@
 //! Push-to-talk in chat mode through Claude Code's own voice dictation.
 //!
 //! Claude Code (with `/voice` in hold mode) records while Space is held, which it tells from
-//! the terminal's key repeat, and writes what it hears into its own input line. The chat box
-//! forwards those spaces to the terminal, ends the hold when the window sees Space go up,
-//! reads the input line back off the screen while he talks, and once the text stops changing moves it into the box and clears the terminal's
-//! line, so "Enviar" sends it once.
+//! a fast, steady run of spaces on its input. The window's own key repeat is neither: it
+//! arrives at the pace of the window's frames, and a gap of a few hundred milliseconds makes
+//! Claude Code type the spaces or stop listening. So once Space has been down for
+//! [`HOLD_AFTER_MS`], a [`Repeater`] thread sends the spaces at [`REPEAT_EVERY_MS`] until the
+//! window sees Space go up. Meanwhile the input line is read back off the screen, and once the
+//! text stops changing it moves into the box and the terminal's line is cleared, so "Enviar"
+//! sends it once.
 
-/// The key going up ends a press; these waits only cover a release the window never saw,
-/// such as one made after it lost the focus. They are long because a busy window delays the
-/// key repeat, and taking a late repeat for a release used to cut the dictation off.
-///
-/// The wait after the first press; with no repeat or release inside it, it was a tap.
-pub const FIRST_REPEAT_MS: u64 = 1_500;
-/// The wait after a repeated press for the next one; past it the key was let go.
-pub const NEXT_REPEAT_MS: u64 = 1_500;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// How long Space must stay down to be a hold rather than a tap.
+pub const HOLD_AFTER_MS: u64 = 250;
+/// How often a held Space is sent: about a keyboard's own repeat rate.
+pub const REPEAT_EVERY_MS: u64 = 30;
+/// A hold whose release the window never saw ends after this long.
+pub const MAX_HOLD_MS: u64 = 120_000;
 /// How often the input line is read back while Claude Code transcribes.
 pub const POLL_MS: u64 = 200;
 /// How long the heard text has to stay the same before it is taken.
@@ -26,8 +31,10 @@ pub const GIVE_UP_MS: u64 = 30_000;
 /// A dictation in progress in one session's box.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Voice {
-    /// Spaces sent to the terminal so far, the first press included.
+    /// 1 while Space is down and may still be a tap, 2 once it is a hold.
     pub presses: u32,
+    /// When Space went down.
+    pub pressed_ms: u64,
     /// When the key was let go; `None` while it is held.
     pub released_ms: Option<u64>,
     /// What Claude Code's input line shows now.
@@ -54,11 +61,6 @@ pub enum Step {
 }
 
 impl Voice {
-    /// The wait for the next repeat after the latest press.
-    pub fn release_wait(&self) -> u64 {
-        if self.presses <= 1 { FIRST_REPEAT_MS } else { NEXT_REPEAT_MS }
-    }
-
     /// The press was a tap, not a hold: no dictation started.
     pub fn was_tap(&self) -> bool {
         self.presses <= 1
@@ -127,6 +129,46 @@ pub fn clear_keys(heard: &str) -> Vec<u8> {
     vec![0x15; lines * 2 + 1]
 }
 
+/// Sends a held Space to the terminal at a steady pace from its own thread, so the window's
+/// frames never space the presses out. Dropping it stops the spaces.
+pub struct Repeater {
+    stop: Arc<AtomicBool>,
+}
+
+impl Repeater {
+    /// Sends one space now and, unless `every` is zero, one every `every` from a thread until
+    /// dropped or [`MAX_HOLD_MS`] passes.
+    pub fn start(send: impl Fn() + Send + 'static, every: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        send();
+        if !every.is_zero() {
+            let stopped = stop.clone();
+            let started = Instant::now();
+            let spawned =
+                std::thread::Builder::new().name("hangar space hold".into()).spawn(move || {
+                    let most = Duration::from_millis(MAX_HOLD_MS);
+                    loop {
+                        std::thread::sleep(every);
+                        if stopped.load(Ordering::Acquire) || started.elapsed() > most {
+                            break;
+                        }
+                        send();
+                    }
+                });
+            if let Err(e) = spawned {
+                eprintln!("hangar-next: no thread to hold Space: {e}");
+            }
+        }
+        Repeater { stop }
+    }
+}
+
+impl Drop for Repeater {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,20 +200,18 @@ mod tests {
     }
 
     #[test]
-    fn a_single_press_is_a_tap_and_waits_longer_for_the_repeat() {
-        let mut voice = Voice { presses: 1, ..Voice::default() };
-        assert!(voice.was_tap());
-        assert_eq!(voice.release_wait(), FIRST_REPEAT_MS);
-        voice.presses = 5;
-        assert!(!voice.was_tap());
-        assert_eq!(voice.release_wait(), NEXT_REPEAT_MS);
-    }
-
-    #[test]
-    fn a_busy_windows_late_repeat_is_not_taken_for_a_release() {
-        // Windows repeats every 33 ms; a frame of a long conversation can take a few hundred.
-        let held = Voice { presses: 9, ..Voice::default() };
-        assert!(held.release_wait() >= 1_000, "{}", held.release_wait());
+    fn a_held_space_is_sent_at_a_steady_pace_until_let_go() {
+        let sent = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = sent.clone();
+        let every = Duration::from_millis(5);
+        let repeater = Repeater::start(move || _ = count.fetch_add(1, Ordering::AcqRel), every);
+        assert_eq!(sent.load(Ordering::Acquire), 1, "the first space goes at once");
+        std::thread::sleep(Duration::from_millis(100));
+        drop(repeater);
+        let at_release = sent.load(Ordering::Acquire);
+        assert!(at_release >= 5, "spaces kept coming while held: {at_release}");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(sent.load(Ordering::Acquire) <= at_release + 1, "and stop once let go");
     }
 
     #[test]

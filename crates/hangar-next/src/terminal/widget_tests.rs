@@ -258,6 +258,122 @@ fn perf_terminal_glide() {
 }
 
 #[test]
+fn output_below_a_pane_scrolled_into_its_history_paints_no_row_again() {
+    let (mut app, _) = two_tabs();
+    shown(&mut app);
+    conversation(&mut app);
+    let mut window = Window::new(&mut app);
+    window.point(&mut app, INSIDE);
+    window.wheel(&mut app, ScrollDelta::Lines { x: 0.0, y: 1.0 });
+    window.glide_out(&mut app);
+    window.draw(&app);
+    let drawn = app.attached["a"].cache.drawn();
+    for i in 0..5 {
+        feed(&mut app, format!("salida {i}\r\n").as_bytes());
+        window.frame(&mut app);
+        window.draw(&app);
+    }
+    assert_eq!(offset(&app), 8, "the view stays on the rows it showed");
+    assert_eq!(app.attached["a"].cache.drawn(), drawn, "and keeps their drawing");
+}
+
+#[test]
+fn a_touchpad_part_way_through_a_row_moves_the_drawn_rows_without_painting_them() {
+    let (mut app, _) = two_tabs();
+    shown(&mut app);
+    conversation(&mut app);
+    let mut window = Window::new(&mut app);
+    window.point(&mut app, INSIDE);
+    window.draw(&app);
+    let drawn = app.attached["a"].cache.drawn();
+    let quarter = app.metrics.cell_h / 4.0;
+    for _ in 0..3 {
+        window.wheel(&mut app, ScrollDelta::Pixels { x: 0.0, y: quarter });
+        window.draw(&app);
+    }
+    assert_eq!(offset(&app), 0, "still on the live screen's rows");
+    assert!(app.term_marks(Surface::Pane(app.focus), "a").shift > 0.0, "drawn moved down");
+    assert_eq!(app.attached["a"].cache.drawn(), drawn, "the bands kept their drawing");
+}
+
+/// What a frame costs while the program prints a line a frame and the pane is scrolled into
+/// its history: held still, then gliding a notch at a time. Recorded in docs/performance.md.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn perf_terminal_history_while_printing() {
+    let (mut app, _) = two_tabs();
+    shown(&mut app);
+    conversation(&mut app);
+    let mut window = Window::new(&mut app);
+    window.point(&mut app, INSIDE);
+    for _ in 0..10 {
+        window.wheel(&mut app, ScrollDelta::Lines { x: 0.0, y: 1.0 });
+    }
+    window.glide_out(&mut app);
+    window.draw(&app);
+    let mut printed = 0;
+    let mut measure = |app: &mut App, window: &mut Window, glide: bool| {
+        let drawn = app.attached["a"].cache.drawn();
+        let started = std::time::Instant::now();
+        for frame in 0..200 {
+            feed(app, format!("salida {printed}\r\n").as_bytes());
+            printed += 1;
+            if glide && frame % 10 == 0 {
+                let y = if frame % 20 == 0 { 1.0 } else { -1.0 };
+                window.wheel(app, ScrollDelta::Lines { x: 0.0, y });
+            } else {
+                window.frame(app);
+            }
+            window.draw(app);
+        }
+        let per = started.elapsed().as_secs_f64() * 1000.0 / 200.0;
+        let bands = (app.attached["a"].cache.drawn() - drawn) as f64 / 200.0;
+        (per, bands)
+    };
+    let (still, still_bands) = measure(&mut app, &mut window, false);
+    let (glide, glide_bands) = measure(&mut app, &mut window, true);
+    assert!(offset(&app) > 0, "still in the history");
+    println!(
+        "history while printing: still {still:.2} ms a frame, {still_bands:.1} bands; \
+         gliding {glide:.2} ms a frame, {glide_bands:.1} bands"
+    );
+}
+
+/// What a typed letter costs once its echo arrives, as Claude Code draws it: the prompt row
+/// and the rows under it written again in one synchronized update, only the prompt changed.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn perf_terminal_typing() {
+    let (mut app, _) = two_tabs();
+    shown(&mut app);
+    conversation(&mut app);
+    let mut window = Window::new(&mut app);
+    window.point(&mut app, INSIDE);
+    window.draw(&app);
+    let rule = "─".repeat(78);
+    let mut prompt = String::from("> ");
+    let drawn = app.attached["a"].cache.drawn();
+    let started = std::time::Instant::now();
+    for i in 0..200 {
+        prompt.push(char::from(b'a' + (i % 26) as u8));
+        let echo = format!(
+            "\x1b[?2026h\x1b[20;1H{rule}\r\n{prompt}\x1b[K\r\n{rule}\r\n  ? for shortcuts\x1b[K\
+             \x1b[21;{}H\x1b[?2026l",
+            prompt.chars().count() + 1
+        );
+        feed(&mut app, echo.as_bytes());
+        if prompt.len() > 70 {
+            prompt.truncate(2);
+        }
+        window.frame(&mut app);
+        window.draw(&app);
+    }
+    let per = started.elapsed().as_secs_f64() * 1000.0 / 200.0;
+    let bands = (app.attached["a"].cache.drawn() - drawn) as f64 / 200.0;
+    println!("typing: {per:.2} ms a frame, {bands:.1} bands painted a frame");
+}
+
+#[test]
 fn a_touchpad_stream_scrolls_every_event_across_the_live_screen_edge() {
     let (mut app, _) = two_tabs();
     shown(&mut app);

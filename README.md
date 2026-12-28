@@ -33,12 +33,25 @@ is in progress.
 - **Sessions that outlive the window.** `hangard` keeps the terminals; a restart of the window
   reattaches to them. After a reboot, a Claude Code or OpenCode session resumes its
   conversation when you open it; other agents start fresh.
+- **Asks for your eyes.** On Windows, when a session needs you, Hangar plays its own two-note chime
+  and lights its taskbar button until you bring the window forward. "No molestar"
+  silences both. With several windows, each one does this only for the sessions its filter
+  shows, and a click on its notification opens the session there; the first window takes
+  every session no other window shows.
+- **Several windows.** "Nueva ventana" in `Ctrl+K` opens another window of the same Hangar,
+  with its own session filter, layout and taskbar button, for example one per project. `hangar
+  show` and `hangar shot` act on the window opened last.
+  "Letra de esta ventana" puts a letter or digit on a window's icon and title ("Hangar P");
+  a window with a letter opens again with Hangar, and on Windows pinning its taskbar button
+  reopens that same window with its filter.
 - **State at a glance.** With Claude Code's hooks installed, each session reports whether it
   is working, needs you or finished; other agents' state is guessed from screen activity.
   `Ctrl+Shift+A` jumps to the session that most recently asked for you.
 - **A chat view.** Claude Code sessions can be read as a conversation, with tool calls folded
   to one line, instead of a terminal (`Ctrl+2` for chat, `Ctrl+1` for the terminal). Other
-  agents show their terminal.
+  agents show their terminal. What you leave unsent in a conversation's box (words, attached
+  files and pictures, long pasted text) is kept in `state/hangar-next/chat-draft` and comes
+  back after closing Hangar, a crash or in another window, until you send or clear it.
 - **The code beside the agent.** A file tree, an editor, uncommitted changes and the branch's
   diff for the session's worktree.
 - **Agents that drive Hangar.** The `hangar` command lets an agent list, read, start, rename and
@@ -55,8 +68,9 @@ is in progress.
   file is reported with its line and the last good settings stay. See
   [docs/config.md](docs/config.md).
 - **Your sessions on your phone.** Hangar serves a phone app (built with Expo, installed from the
-  browser) that lists the sessions, reads and answers each conversation, shows its terminal and
-  its code. "Conectar teléfono" in `Ctrl+K`, or `hangar phone pair`, shows a QR code: scan it and
+  browser) that lists the sessions, reads and answers each conversation, shows which subagents
+  are working and since when, stops or steers an agent, takes dictation and shows its terminal
+  and its code. It can notify you with the app closed and ask for Face ID. "Conectar teléfono" in `Ctrl+K`, or `hangar phone pair`, shows a QR code: scan it and
   the phone is paired with a key of its own that you can revoke. It reaches your computer
   through [Tailscale](https://tailscale.com), never the open internet. See
   [docs/phone.md](docs/phone.md).
@@ -107,7 +121,12 @@ Known gaps:
 
 1. Open Hangar from the Start menu, the applications menu or Launchpad.
 2. Press `Ctrl+Shift+N`, pick a project ("+ agregar proyecto" adds a repository) and Hangar
-   creates a git worktree and starts Claude Code in it. `Ctrl+Shift+T` opens a session in an
+   creates a git worktree and starts Claude Code in it. After a project's first worktree,
+   Hangar keeps a spare checkout of it in `.hangar-spares` inside the worktrees folder, so the
+   next one opens in about a second. Claude Code does not ask whether to trust a worktree or a
+   free chat Hangar made: Hangar marks that folder trusted in Claude Code's config
+   (`~/.claude.json`, or `.claude.json` in another account's config folder) before starting it.
+   `Ctrl+Shift+T` opens a session in an
    existing worktree instead, and the "+" menu of the tab strip starts another agent.
 3. Open more sessions the same way. `Ctrl+Shift+Up` and `Ctrl+Shift+Down` move between them;
    `Ctrl+K` searches sessions, views and commands.

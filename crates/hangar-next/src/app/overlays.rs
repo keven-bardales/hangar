@@ -76,6 +76,24 @@ fn modal_with<'a>(
 /// The id of Ctrl+K's list of results.
 pub(super) const PALETTE_LIST: &str = "palette-list";
 
+/// The id of the search box of "Filtrar por proyecto".
+pub(super) const PROJECT_FILTER: &str = "project-filter";
+/// The id of its list of projects.
+const PROJECT_LIST: &str = "project-filter-list";
+/// The height of that list and of one of its rows with the gap under it; the rows are one
+/// line, so the row under the keyboard is brought into sight by its number.
+const PROJECT_LIST_HEIGHT: f32 = 420.0;
+const PROJECT_ROW: f32 = 30.0;
+
+/// Scrolls the list of "Filtrar por proyecto" so its row `at` is near the middle.
+pub(super) fn project_row_in_sight(at: usize) -> iced::Task<Message> {
+    let y = (at as f32 + 0.5) * PROJECT_ROW - PROJECT_LIST_HEIGHT / 2.0;
+    iced::widget::operation::scroll_to(
+        iced::widget::Id::new(PROJECT_LIST),
+        scrollable::AbsoluteOffset { x: None, y: Some(y.max(0.0)) },
+    )
+}
+
 /// Parts of a line joined by " · ", leaving out the empty ones and the separators they leave:
 /// a session with no branch reads "hangar", not "hangar ·".
 pub(super) fn joined(parts: &[&str]) -> String {
@@ -185,6 +203,92 @@ impl App {
         ]
         .spacing(10);
         modal(content.into(), 980.0, p)
+    }
+
+    /// "Filtrar por proyecto": the projects, the ones shown now checked. Enter or a click
+    /// shows one alone; Tab or its "sumar" adds it to the ones shown.
+    pub(super) fn projects_view(&self) -> Element<'_, Message> {
+        let p = &self.palette;
+        let Overlay::Projects { needle, at } = &self.overlay else {
+            return Space::new().into();
+        };
+        let f = &self.filters;
+        let input = text_input("Proyecto", needle)
+            .id(iced::widget::Id::new(PROJECT_FILTER))
+            .on_input(Message::ProjectsInput)
+            .on_submit(Message::ProjectsSubmit)
+            .size(ty::READ)
+            .padding([8, 10])
+            .icon(text_input::Icon {
+                font: icons::FONT,
+                code_point: Icon::Filter.glyph().chars().next().unwrap_or(' '),
+                size: Some(icons::SIZE.into()),
+                spacing: 8.0,
+                side: text_input::Side::Left,
+            })
+            .style(move |_, status| controls::input(p, status));
+        let picks = self.project_picks(needle);
+        let mut list = column![].spacing(2);
+        for (index, pick) in picks.iter().enumerate() {
+            let (name, place, on) = match pick {
+                None => {
+                    let none = f.projects.is_empty() && f.hide_projects.is_empty();
+                    ("Todos los proyectos".to_string(), String::new(), none)
+                }
+                Some(choice) => {
+                    let hidden = f.hide_projects.contains(&choice.path);
+                    let place = match hidden {
+                        true => format!("oculto · {}", choice.tip),
+                        false => choice.tip.clone(),
+                    };
+                    (choice.name.clone(), place, f.projects.contains(&choice.path))
+                }
+            };
+            let mark: Element<'_, Message> = match on {
+                true => icons::icon(Icon::Check, icons::SIZE, color(p.accent.default)).into(),
+                false => Space::new().width(icons::SIZE).into(),
+            };
+            let line = row![
+                mark,
+                text(name).size(ty::BODY).wrapping(text::Wrapping::None),
+                Space::new().width(Length::Fill),
+                text(place)
+                    .size(ty::MICRO)
+                    .color(color(p.text.tertiary))
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
+            let entry = row_button(line.into(), index == *at, Message::ProjectsChoose(index), p);
+            let mut whole = row![entry].spacing(2).align_y(iced::Alignment::Center);
+            if pick.is_some() {
+                let label = if on { "quitar" } else { "sumar" };
+                let add = button(text(label).size(ty::SMALL).color(color(p.text.tertiary)))
+                    .padding([5, 8])
+                    .on_press(Message::ProjectsToggle(index))
+                    .style(move |_, status| controls::ghost(p, status));
+                whole = whole.push(add);
+            }
+            list = list.push(whole);
+        }
+        if picks.is_empty() {
+            list = list.push(
+                text("Ningún proyecto coincide").size(ty::BODY).color(color(p.text.tertiary)),
+            );
+        }
+        // The right padding keeps each row clear of the scrollbar drawn over the list.
+        let list = scrollable(list.padding(iced::Padding { right: 14.0, ..iced::Padding::ZERO }))
+            .id(iced::widget::Id::new(PROJECT_LIST));
+        let content = column![
+            input,
+            container(list).height(PROJECT_LIST_HEIGHT),
+            hint(
+                "↑ ↓ mueven · Enter ve solo ese proyecto · Tab lo suma o lo quita · Esc cierra",
+                p
+            ),
+        ]
+        .spacing(10);
+        modal(content.into(), 620.0, p)
     }
 
     /// The highlighted session in Ctrl+K: its screen, footer, branch and PR, or its actions.
@@ -500,6 +604,11 @@ impl App {
                 "Nombre de la sesión",
                 "Enter confirma · Esc cancela · vacío vuelve al título que pone Claude",
             ),
+            Ask::Badge => (
+                "Letra de esta ventana".to_string(),
+                "P",
+                "Enter confirma · Esc cancela · una letra o un número, vacío la quita",
+            ),
             Ask::SaveView => (
                 "Nombre de la vista".to_string(),
                 "pendientes",
@@ -527,6 +636,14 @@ impl App {
                 ),
                 "ED-1965",
                 "Enter confirma · Esc cancela",
+            ),
+            Ask::OtherAccount(id) => (
+                format!(
+                    "Abrir {} con otra cuenta",
+                    self.session(id).map(|s| s.name.as_str()).unwrap_or("la sesión")
+                ),
+                "Nombre de la sesión nueva (opcional)",
+                "Enter abre una conversación nueva en la misma carpeta · Esc cancela",
             ),
         };
         let mut content = column![
@@ -590,23 +707,35 @@ impl App {
                 super::shell::flat_button("Elegir carpeta…", Some(Message::PickRepo(*back)), p),
                 "Abre la ventana del sistema para elegir la carpeta",
             )),
-            Ask::NewChat if !self.chat_accounts.is_empty() => {
-                let mut choices =
-                    row![text("Cuenta").size(ty::SMALL).color(color(p.text.secondary))]
-                        .spacing(4)
-                        .align_y(iced::Alignment::Center);
-                for (at, name) in self.chat_accounts.iter().enumerate() {
-                    let on = at == self.chat_account;
-                    choices = choices.push(
-                        button(text(name.as_str()).size(ty::SMALL))
-                            .padding([4, 12])
-                            .on_press(Message::ChatAccount(at))
-                            .style(move |_, status| controls::chip(p, on, status)),
-                    );
-                }
-                Some(choices.into())
+            Ask::NewChat => self.account_choices(self.account),
+            Ask::NewBranch(repo) => self.account_choices(self.lit_account(Some(repo))),
+            Ask::OtherAccount(id) => {
+                let folder = self.session(id).map(|s| s.folder.as_path());
+                self.account_choices(self.lit_other(folder))
             }
             _ => None,
         }
+    }
+
+    /// The "Cuenta" chips of a box creating a session, with the one at `lit` lit; none when
+    /// `~/.claude-accounts.json` names fewer than two accounts.
+    pub(super) fn account_choices(&self, lit: Option<usize>) -> Option<Element<'_, Message>> {
+        if self.accounts.is_empty() {
+            return None;
+        }
+        let p = &self.palette;
+        let mut choices = row![text("Cuenta").size(ty::SMALL).color(color(p.text.secondary))]
+            .spacing(4)
+            .align_y(iced::Alignment::Center);
+        for (at, name) in self.accounts.iter().enumerate() {
+            let on = Some(at) == lit;
+            choices = choices.push(
+                button(text(name.as_str()).size(ty::SMALL))
+                    .padding([4, 12])
+                    .on_press(Message::Account(at))
+                    .style(move |_, status| controls::chip(p, on, status)),
+            );
+        }
+        Some(choices.into())
     }
 }

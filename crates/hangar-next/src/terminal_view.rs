@@ -2,10 +2,14 @@
 //! cached and rebuilt only when the grid changed, so a session streaming output costs one
 //! rebuild per frame however many writes arrived.
 
+use iced::advanced::widget::{Tree, tree};
+use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer};
 use iced::mouse;
 use iced::widget::canvas::{self, Action, Cache, Event, Frame, Geometry, Text};
 use iced::widget::pane_grid::Pane;
-use iced::{Color, Font, Pixels, Point, Rectangle, Renderer, Size, Theme, alignment, font};
+use iced::{
+    Color, Font, Length, Pixels, Point, Rectangle, Renderer, Size, Theme, Vector, alignment, font,
+};
 use std::time::{Duration, Instant};
 
 use crate::paint;
@@ -355,6 +359,17 @@ fn glide_step(
     (rows != 0.0).then_some(wheel)
 }
 
+/// Logs how long the output answering a key and a wheel notch waited for this frame.
+fn trace_frame() {
+    use hangar_core::latency::{ECHOED, WHEELED, log};
+    if let Some(took) = ECHOED.take() {
+        log("hangar-next", "first output back -> frame", took);
+    }
+    if let Some(took) = WHEELED.take() {
+        log("hangar-next", "wheel notch -> frame", took);
+    }
+}
+
 /// The pointer hides while typing in a terminal, as VTE does on Linux.
 const AUTOHIDE: bool = cfg!(target_os = "linux");
 
@@ -488,6 +503,7 @@ where
         }
         if let Event::Window(iced::window::Event::RedrawRequested(at)) = event {
             state.frame = Some(*at);
+            trace_frame();
             state.glide.as_ref()?;
             let step = glide_step(&mut state.glide, *at);
             // Publishing redraws; a frame with nothing due yet asks for the next one.
@@ -596,6 +612,7 @@ where
             }
             mouse::Event::WheelScrolled { delta } => {
                 let (line, col, _) = m.cell_at(at?);
+                hangar_core::latency::WHEELED.set();
                 let (rows, smooth) = match delta {
                     mouse::ScrollDelta::Lines { y, .. } => {
                         (y * crate::scroll::ROWS_PER_STEP, false)
@@ -627,6 +644,8 @@ where
         }
     }
 
+    /// The layers in drawing order, with no touchpad offset: the pane draws them through
+    /// [`Terminal`], which moves the rows by it.
     fn draw(
         &self,
         _state: &State,
@@ -635,6 +654,187 @@ where
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
+        let layers = self.layers(renderer, bounds);
+        let mut out = vec![layers.base];
+        out.extend(layers.rows);
+        out.extend(layers.over_rows);
+        out.extend(layers.chrome);
+        out
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if !cursor.is_over(bounds) {
+            return mouse::Interaction::default();
+        }
+        if AUTOHIDE && pointer_hidden(state, self.focused) {
+            return mouse::Interaction::Hidden;
+        }
+        if !self.marks.link.is_empty() {
+            return mouse::Interaction::Pointer;
+        }
+        let on_bar = cursor.position_in(bounds).is_some_and(|p| p.x >= bounds.width - BAR - 5.0);
+        if on_bar && self.view.history > 0 {
+            return mouse::Interaction::Idle;
+        }
+        mouse::Interaction::Text
+    }
+}
+
+/// What a grid draws in one frame, in order. The rows and what sits on them move by `shift`
+/// while a touchpad is part way through a row; the background and the scrollbar stay.
+struct Layers {
+    base: Geometry,
+    rows: Vec<Geometry>,
+    over_rows: Option<Geometry>,
+    chrome: Option<Geometry>,
+    shift: f32,
+}
+
+/// A terminal grid as a widget: the canvas program's events and pointer, drawn so that a
+/// touchpad part way through a row moves the cached bands instead of painting them again.
+pub struct Terminal<'a> {
+    view: TerminalView<'a>,
+    /// What the pointer looked like at the last frame, to ask for a frame when it changes.
+    last_interaction: Option<mouse::Interaction>,
+}
+
+/// The widget showing `view`, filling the space it is given.
+pub fn terminal<'a, Message>(view: TerminalView<'a>) -> iced::Element<'a, Message>
+where
+    Message: From<(Surface, Mouse)> + 'a,
+{
+    iced::Element::new(Terminal { view, last_interaction: None })
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for Terminal<'_>
+where
+    Message: From<(Surface, Mouse)>,
+{
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::atomic(limits, Length::Fill, Length::Fill)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        use canvas::Program;
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_mut::<State>();
+        let redraw = matches!(event, Event::Window(iced::window::Event::RedrawRequested(_)));
+        if let Some(action) = Program::<Message>::update(&self.view, state, event, bounds, cursor) {
+            let (message, request, status) = action.into_inner();
+            shell.request_redraw_at(request);
+            if let Some(message) = message {
+                shell.publish(message);
+            }
+            if status == iced::event::Status::Captured {
+                shell.capture_event();
+            }
+        }
+        if shell.redraw_request() != iced::window::RedrawRequest::NextFrame {
+            let interaction =
+                Program::<Message>::mouse_interaction(&self.view, state, bounds, cursor);
+            if redraw {
+                self.last_interaction = Some(interaction);
+            } else if self.last_interaction.is_some_and(|last| last != interaction) {
+                shell.request_redraw();
+            }
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let state = tree.state.downcast_ref::<State>();
+        canvas::Program::<Message>::mouse_interaction(&self.view, state, layout.bounds(), cursor)
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::graphics::geometry::Renderer as _;
+        let bounds = layout.bounds();
+        if bounds.width < 1.0 || bounds.height < 1.0 {
+            return;
+        }
+        let layers = self.view.layers(renderer, bounds);
+        let local = Rectangle::with_size(bounds.size());
+        renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
+            renderer.draw_geometry(layers.base);
+            let rows = |renderer: &mut Renderer| {
+                for band in layers.rows {
+                    renderer.draw_geometry(band);
+                }
+                if let Some(over) = layers.over_rows {
+                    renderer.draw_geometry(over);
+                }
+            };
+            if layers.shift == 0.0 {
+                rows(renderer);
+                if let Some(chrome) = layers.chrome {
+                    renderer.draw_geometry(chrome);
+                }
+                return;
+            }
+            // Moved rows reach past the grid's box; the layer cuts them at its edge, and the
+            // scrollbar needs a layer of its own to stay drawn over them.
+            renderer.with_layer(local, |renderer| {
+                renderer.with_translation(Vector::new(0.0, layers.shift), rows);
+            });
+            if let Some(chrome) = layers.chrome {
+                renderer.with_layer(local, |renderer| renderer.draw_geometry(chrome));
+            }
+        });
+    }
+}
+
+impl TerminalView<'_> {
+    /// The grid's layers: the background and the bands come from the caches, the rest is
+    /// drawn each frame.
+    fn layers(&self, renderer: &Renderer, bounds: Rectangle) -> Layers {
         let m = self.fitted(bounds.size());
         let size = bounds.size();
         let grid = self.cache;
@@ -661,59 +861,66 @@ where
             drawing.base.clear();
             drawing.bands.iter().for_each(Cache::clear);
         }
-        let mut layers =
-            vec![drawing.base.draw(renderer, size, |frame| self.paint_base(frame, size, m))];
+        let base = drawing.base.draw(renderer, size, |frame| {
+            frame.fill_rectangle(Point::ORIGIN, size, color(self.palette.background));
+        });
         let count = self.view.rows.len().div_ceil(BAND);
         if drawing.bands.len() != count {
             drawing.bands.clear();
             drawing.bands.resize_with(count, Cache::new);
         }
-        for (i, band) in drawing.bands.iter().enumerate() {
-            layers.push(band.draw(renderer, size, |frame| {
-                grid.drawn.set(grid.drawn.get() + 1);
-                self.paint_rows(frame, m, i * BAND..(i + 1) * BAND);
-            }));
-        }
+        let rows = drawing
+            .bands
+            .iter()
+            .enumerate()
+            .map(|(i, band)| {
+                band.draw(renderer, size, |frame| {
+                    grid.drawn.set(grid.drawn.get() + 1);
+                    self.paint_rows(frame, m, i * BAND..(i + 1) * BAND);
+                })
+            })
+            .collect();
         drop(drawings);
+        let shift = self.marks.shift;
+        let edge = if shift > 0.0 {
+            self.view.above.as_ref().map(|row| (-1.0, row))
+        } else if shift < 0.0 {
+            self.view.below.as_ref().map(|row| (self.view.rows.len() as f32, row))
+        } else {
+            None
+        };
         let marks = &self.marks;
-        let nothing = marks.link.is_empty()
-            && marks.found.is_empty()
-            && marks.labels.is_empty()
-            && self.view.history == 0;
-        if nothing && self.view.cursor.is_none() {
-            return layers;
-        }
-        let mut frame = Frame::new(renderer, size);
-        self.paint_cursor(&mut frame, m);
-        self.paint_marks(&mut frame, size, m);
-        layers.push(frame.into_geometry());
-        layers
+        let marked = !marks.link.is_empty()
+            || !marks.found.is_empty()
+            || !marks.current.is_empty()
+            || !marks.labels.is_empty();
+        let over_rows = (edge.is_some() || marked || self.view.cursor.is_some()).then(|| {
+            // A row above or below the grid, coming into view, lies outside the grid's box.
+            let reach = Rectangle::new(
+                Point::new(0.0, -m.cell_h),
+                Size::new(size.width, size.height + 2.0 * m.cell_h),
+            );
+            let mut frame = Frame::with_bounds(renderer, reach);
+            if let Some((line, row)) = edge {
+                frame.fill_rectangle(
+                    Point::new(0.0, m.pad_y + line * m.cell_h),
+                    Size::new(size.width, m.cell_h),
+                    color(self.palette.background),
+                );
+                self.paint_lines(&mut frame, m, std::iter::once((line, row)));
+            }
+            self.paint_cursor(&mut frame, m);
+            self.paint_marks(&mut frame, m);
+            frame.into_geometry()
+        });
+        let chrome = bar_geometry(self.view, size).map(|_| {
+            let mut frame = Frame::new(renderer, size);
+            self.paint_bar(&mut frame, size);
+            frame.into_geometry()
+        });
+        Layers { base, rows, over_rows, chrome, shift }
     }
 
-    fn mouse_interaction(
-        &self,
-        state: &State,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> mouse::Interaction {
-        if !cursor.is_over(bounds) {
-            return mouse::Interaction::default();
-        }
-        if AUTOHIDE && pointer_hidden(state, self.focused) {
-            return mouse::Interaction::Hidden;
-        }
-        if !self.marks.link.is_empty() {
-            return mouse::Interaction::Pointer;
-        }
-        let on_bar = cursor.position_in(bounds).is_some_and(|p| p.x >= bounds.width - BAR - 5.0);
-        if on_bar && self.view.history > 0 {
-            return mouse::Interaction::Idle;
-        }
-        mouse::Interaction::Text
-    }
-}
-
-impl TerminalView<'_> {
     /// The metrics this drawing uses: the window's, or for a preview the same shrunk so the
     /// whole grid fits the box, never below 40 percent.
     fn fitted(&self, size: Size) -> Metrics {
@@ -730,21 +937,6 @@ impl TerminalView<'_> {
         fit_metrics(m, cols, used, size)
     }
 
-    /// The background, and while a touchpad is part way through a row, the row coming into
-    /// view.
-    fn paint_base(&self, frame: &mut Frame, size: Size, m: Metrics) {
-        frame.fill_rectangle(Point::ORIGIN, size, color(self.palette.background));
-        let shift = self.marks.shift;
-        let edge = if shift > 0.0 {
-            self.view.above.as_ref().map(|row| (-1.0, row))
-        } else if shift < 0.0 {
-            self.view.below.as_ref().map(|row| (self.view.rows.len() as f32, row))
-        } else {
-            None
-        };
-        self.paint_lines(frame, m, edge.into_iter());
-    }
-
     /// The rows of one band.
     fn paint_rows(&self, frame: &mut Frame, m: Metrics, band: std::ops::Range<usize>) {
         let rows = self.view.rows.iter().enumerate().skip(band.start).take(band.len());
@@ -757,15 +949,14 @@ impl TerminalView<'_> {
         m: Metrics,
         rows: impl Iterator<Item = (f32, &'r Vec<screen::Glyph>)> + Clone,
     ) {
-        let shift = self.marks.shift;
         // A preview showing its last rows starts above the box; those rows are not drawn.
         let height = frame.height();
         let rows = rows.filter(move |(line, _)| {
-            let top = m.pad_y + line * m.cell_h + shift;
+            let top = m.pad_y + line * m.cell_h;
             top + m.cell_h > 0.0 && top < height
         });
         for (line, row) in rows.clone() {
-            let top = m.pad_y + line * m.cell_h + shift;
+            let top = m.pad_y + line * m.cell_h;
             for fill in paint::fills(row, self.palette.background) {
                 let width = (fill.end - fill.start) as f32 * m.cell_w;
                 frame.fill_rectangle(
@@ -776,7 +967,7 @@ impl TerminalView<'_> {
             }
         }
         for (line, row) in rows {
-            let top = m.pad_y + line * m.cell_h + shift;
+            let top = m.pad_y + line * m.cell_h;
             for run in paint::runs(row) {
                 let left = m.pad_x + run.start as f32 * m.cell_w;
                 let at = Point::new(left, top);
@@ -807,10 +998,9 @@ impl TerminalView<'_> {
     /// The cursor, drawn each frame so moving it or the keyboard leaving the pane redraws no
     /// rows.
     fn paint_cursor(&self, frame: &mut Frame, m: Metrics) {
-        let shift = self.marks.shift;
         let Some(c) = self.view.cursor else { return };
         let cursor = color(self.palette.cursor);
-        let mark = cursor_mark(c, self.focused, &m, shift);
+        let mark = cursor_mark(c, self.focused, &m, 0.0);
         let (CursorMark::Fill(cell) | CursorMark::Outline(cell) | CursorMark::Block(cell)) = mark;
         if cell.y + cell.height <= 0.0 {
             return;
@@ -841,19 +1031,15 @@ impl TerminalView<'_> {
         }
     }
 
-    /// Search matches, the link under the pointer and the scrollbar, drawn each frame over the
-    /// cached grid.
-    fn paint_marks(&self, frame: &mut Frame, size: Size, m: Metrics) {
-        let shift = self.marks.shift;
+    /// Search matches, the link under the pointer and the picker's letters, drawn each frame
+    /// over the cached grid.
+    fn paint_marks(&self, frame: &mut Frame, m: Metrics) {
         let cell = |s: &Segment| {
-            let at = Point::new(
-                m.pad_x + s.start as f32 * m.cell_w,
-                m.pad_y + s.line as f32 * m.cell_h + shift,
-            );
+            let at =
+                Point::new(m.pad_x + s.start as f32 * m.cell_w, m.pad_y + s.line as f32 * m.cell_h);
             Rectangle::new(at, Size::new((s.end - s.start) as f32 * m.cell_w, m.cell_h))
         };
-        let found = Color { a: 0.28, ..color(self.palette.selection) };
-        let current = Color { a: 0.55, ..color(self.palette.cursor) };
+        let (found, current) = self.found_colors();
         for s in &self.marks.found {
             let r = cell(s);
             frame.fill_rectangle(r.position(), r.size(), found);
@@ -887,6 +1073,19 @@ impl TerminalView<'_> {
             );
             frame.fill_text(text);
         }
+    }
+
+    /// The highlight of a search match and of the current one.
+    fn found_colors(&self) -> (Color, Color) {
+        let found = Color { a: 0.28, ..color(self.palette.selection) };
+        let current = Color { a: 0.55, ..color(self.palette.cursor) };
+        (found, current)
+    }
+
+    /// The scrollbar with the places of the matches and the shell's commands, which stays
+    /// where it is while the rows move.
+    fn paint_bar(&self, frame: &mut Frame, size: Size) {
+        let (found, current) = self.found_colors();
         let Some((track, top, thumb)) = bar_geometry(self.view, size) else { return };
         let track_color = Color { a: 0.08, ..color(self.palette.foreground) };
         frame.fill_rectangle(track.position(), track.size(), track_color);

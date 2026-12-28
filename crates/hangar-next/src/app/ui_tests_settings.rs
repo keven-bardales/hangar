@@ -160,3 +160,20 @@ fn a_broken_config_json_is_said_on_the_screen_and_in_the_status_bar() {
     let _ = app.update(Message::Daemon(vec![Event::ConfigProblem(None)]));
     assert!(!shows(&app, "config.json tiene un problema"), "it goes once fixed");
 }
+
+#[test]
+fn ctrl_plus_and_minus_zoom_the_whole_window_within_limits_and_ctrl_zero_resets_it() {
+    let (mut app, _) = app();
+    let plus = || keyboard::Key::Character("=".into());
+    press(&mut app, plus(), None, keyboard::Modifiers::CTRL);
+    press(&mut app, plus(), None, keyboard::Modifiers::CTRL);
+    assert_eq!(app.scale_factor(), 1.2);
+    assert_eq!(app.kept.zoom, Some(1.2), "the next start opens at the same zoom");
+    assert!(app.notice.as_ref().is_some_and(|n| n.contains("120 %")), "{:?}", app.notice);
+    for _ in 0..40 {
+        press(&mut app, keyboard::Key::Character("-".into()), None, keyboard::Modifiers::CTRL);
+    }
+    assert_eq!(app.scale_factor(), 0.5, "it stops at half size");
+    press(&mut app, keyboard::Key::Character("0".into()), None, keyboard::Modifiers::CTRL);
+    assert_eq!((app.scale_factor(), app.kept.zoom), (1.0, None));
+}

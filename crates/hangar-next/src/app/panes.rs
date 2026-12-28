@@ -29,9 +29,6 @@ use crate::typography as ty;
 pub const COMPACT_WIDTH: f32 = 560.0;
 /// Below this pane width the header drops the folder and keeps the branch.
 pub const MEDIUM_WIDTH: f32 = 900.0;
-/// From this pane width a conversation's header has room for the session's buttons beside its
-/// chips and its own buttons; below it they fold into the "more" button.
-pub const FULL_HEADER_WIDTH: f32 = 1280.0;
 
 /// One view of a session, as a tab of its pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +41,8 @@ pub enum View {
     Commits,
     /// The session's artifacts and the Markdown and HTML documents it wrote or linked.
     Artifacts,
+    /// Every pull request of the session's task, grouped by where it comes from.
+    PullRequests,
 }
 
 impl View {
@@ -56,6 +55,7 @@ impl View {
             View::Review(base) => format!("Revisión · {}", base_label(base)),
             View::Commits => "Commits".into(),
             View::Artifacts => "Artifacts".into(),
+            View::PullRequests => "Pull requests".into(),
         }
     }
 
@@ -68,6 +68,7 @@ impl View {
             View::Review(_) => Icon::Diff,
             View::Commits => Icon::History,
             View::Artifacts => Icon::FileText,
+            View::PullRequests => Icon::PullRequest,
         }
     }
 
@@ -85,6 +86,7 @@ impl View {
             View::Review(base) => Some(Page::Review(base.clone())),
             View::Commits => Some(Page::Commits),
             View::Artifacts => Some(Page::Artifacts),
+            View::PullRequests => Some(Page::PullRequests),
             _ => None,
         }
     }
@@ -120,8 +122,6 @@ pub enum Msg {
     /// "Abrir en el otro panel".
     Elsewhere(Pane, String, View),
     Pin(Pane),
-    /// The header's split button: two panes side by side.
-    SplitMain,
     /// The header's close button: this pane goes, its session keeps running.
     ClosePane(Pane),
     /// The compact header's "more" button.
@@ -172,6 +172,7 @@ impl App {
                 Some(Page::Review(base)) => View::Review(base.clone()),
                 Some(Page::Commits) => View::Commits,
                 Some(Page::Artifacts) => View::Artifacts,
+                Some(Page::PullRequests) => View::PullRequests,
                 _ => View::Code,
             },
         }
@@ -204,6 +205,9 @@ impl App {
             if ide.artifacts_open {
                 views.push(View::Artifacts);
             }
+            if ide.prs_open {
+                views.push(View::PullRequests);
+            }
             views.extend(ide.reviews().into_iter().map(View::Review));
         }
         views
@@ -227,6 +231,7 @@ impl App {
             View::Review(base) => self.code_show(id, Some(Cmd::Review(base))),
             View::Commits => self.code_show(id, Some(Cmd::Commits)),
             View::Artifacts => self.code_show(id, Some(Cmd::Artifacts)),
+            View::PullRequests => self.code_show(id, Some(Cmd::PullRequests)),
         }
     }
 
@@ -472,7 +477,6 @@ impl App {
                     _ => None,
                 };
             }
-            Msg::SplitMain => return self.run(crate::keymap::Action::SplitBeside),
             Msg::ClosePane(pane) => {
                 if self.panes.get(pane).is_some() {
                     self.move_focus(pane);
@@ -861,47 +865,6 @@ impl App {
         .into()
     }
 
-    /// The header's buttons for the panes: the split button with one pane, "Fijar" with several.
-    pub(super) fn layout_buttons(&self, pane: Pane) -> Element<'_, Message> {
-        let p = &self.palette;
-        if self.panes.len() < 2 {
-            return hover_tip(
-                icon_flat(Icon::Columns, Some(Message::Views(Msg::SplitMain)), p),
-                tip_box("Dividir: dos paneles activos lado a lado (Ctrl+\\)", p),
-                tooltip::Position::Bottom,
-            )
-            .into();
-        }
-        let pinned = self.layout.pinned == Some(pane);
-        let label: Element<'_, Message> = match pinned {
-            true => crate::controls::with_icon(
-                Icon::Pin,
-                color(p.accent.default),
-                text("Fijado").font(ty::UI).size(ty::BODY),
-            ),
-            false => text("Fijar").font(ty::UI).size(ty::BODY).into(),
-        };
-        let tip = match pinned {
-            true => "Soltar este panel: la lista vuelve a abrir aquí",
-            false => {
-                "Fijar este panel: la lista, Ctrl+K y los atajos abren las sesiones en el otro"
-            }
-        };
-        let pin = hover_tip(
-            crate::controls::labelled(
-                label,
-                crate::controls::Kind::Ghost,
-                crate::controls::SMALL,
-                Some(Message::Views(Msg::Pin(pane))),
-                p,
-            )
-            .padding([0.0, 8.0]),
-            tip_box(tip, p),
-            tooltip::Position::Bottom,
-        );
-        pin.into()
-    }
-
     /// The button that closes `pane` while there are several; its session keeps running.
     pub(super) fn close_pane_button(&self, pane: Pane) -> Option<Element<'_, Message>> {
         if self.panes.len() < 2 {
@@ -924,6 +887,7 @@ fn saved_view(view: &View) -> Option<SavedView> {
         View::Code => SavedView::Code,
         View::Commits => SavedView::Commits,
         View::Artifacts => SavedView::Artifacts,
+        View::PullRequests => SavedView::PullRequests,
         View::Review(base) => SavedView::Review { base: base.clone() },
     })
 }
@@ -934,6 +898,7 @@ fn view_of_saved(view: SavedView) -> View {
         SavedView::Code => View::Code,
         SavedView::Commits => View::Commits,
         SavedView::Artifacts => View::Artifacts,
+        SavedView::PullRequests => View::PullRequests,
         SavedView::Review { base } => View::Review(base),
     }
 }

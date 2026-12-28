@@ -37,6 +37,38 @@ impl Activity {
         })
     }
 
+    /// Adds what the transcript's next line says.
+    pub fn absorb(&mut self, line: &str) {
+        let Ok(value) = serde_json::from_str::<Value>(line) else { return };
+        if let Some(at) = value.get("timestamp").and_then(Value::as_str) {
+            if self.started.is_none() {
+                self.started = Some(at.to_string());
+            }
+            self.last = Some(at.to_string());
+        }
+        if value.get("type").and_then(Value::as_str) != Some("assistant") {
+            return;
+        }
+        let blocks = value.pointer("/message/content").and_then(Value::as_array);
+        for block in blocks.into_iter().flatten() {
+            match block.get("type").and_then(Value::as_str) {
+                Some("tool_use") => {
+                    self.tools += 1;
+                    let name = block.get("name").and_then(Value::as_str).unwrap_or("herramienta");
+                    self.doing = Some(action(name, block.get("input").unwrap_or(&Value::Null)));
+                }
+                Some("text") => {
+                    let said = block.get("text").and_then(Value::as_str).and_then(first_line);
+                    if let Some(said) = said {
+                        self.doing = Some(said.clone());
+                        self.report = Some(said);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Seconds it has been working until `now`, or took from its first line to its last.
     pub fn span(&self, running: bool, now: i64) -> Option<i64> {
         let started = seconds(self.started.as_deref()?)?;
@@ -53,34 +85,7 @@ impl Activity {
 pub fn activity(jsonl: &str) -> Activity {
     let mut found = Activity::default();
     for line in jsonl.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
-        if let Some(at) = value.get("timestamp").and_then(Value::as_str) {
-            if found.started.is_none() {
-                found.started = Some(at.to_string());
-            }
-            found.last = Some(at.to_string());
-        }
-        if value.get("type").and_then(Value::as_str) != Some("assistant") {
-            continue;
-        }
-        let blocks = value.pointer("/message/content").and_then(Value::as_array);
-        for block in blocks.into_iter().flatten() {
-            match block.get("type").and_then(Value::as_str) {
-                Some("tool_use") => {
-                    found.tools += 1;
-                    let name = block.get("name").and_then(Value::as_str).unwrap_or("herramienta");
-                    found.doing = Some(action(name, block.get("input").unwrap_or(&Value::Null)));
-                }
-                Some("text") => {
-                    let said = block.get("text").and_then(Value::as_str).and_then(first_line);
-                    if let Some(said) = said {
-                        found.doing = Some(said.clone());
-                        found.report = Some(said);
-                    }
-                }
-                _ => {}
-            }
-        }
+        found.absorb(line);
     }
     found
 }
@@ -149,6 +154,11 @@ fn short_path(path: &str) -> String {
         [name] => (*name).to_string(),
         [] => path.to_string(),
     }
+}
+
+/// Milliseconds since the epoch of a transcript time, to the second.
+pub(crate) fn millis(at: &str) -> Option<u64> {
+    u64::try_from(seconds(at)?).ok().map(|s| s * 1000)
 }
 
 /// Seconds since the epoch of a transcript time such as `2026-12-02T14:45:03.827Z`, which

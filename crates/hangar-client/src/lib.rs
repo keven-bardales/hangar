@@ -18,7 +18,7 @@
 //! returns a channel that receives its one answer, so the caller waits for it where it
 //! asked, on a worker thread, without the window's event loop knowing about it.
 
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use hangar_core::config::Config;
 use hangar_core::control::{Request, Snapshot};
 pub use hangar_proto::code;
@@ -37,7 +37,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 pub use hangar_core::terminal::session::{Notice, Notify, Remote, Session, Size};
@@ -61,6 +61,10 @@ const FIRST_SIZE: (u16, u16) = (80, 24);
 /// the size every frame, and each size the daemon hears resizes the program's terminal, which
 /// then redraws everything; a burst of those can overflow the client's queue.
 const RESIZE_SETTLE: Duration = Duration::from_millis(100);
+
+/// How long a screen that was scrolled up when it reset keeps its place while the snapshot
+/// and the output after it arrive, unless the user scrolls first.
+const KEEP_PLACE: Duration = Duration::from_secs(2);
 
 /// What a new session runs; see [`Client::new_session_with`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -336,6 +340,33 @@ pub fn runs(endpoint: &Endpoint, within: Duration) -> io::Result<RunsReport> {
     Ok(found)
 }
 
+/// Output answering a key, which a window draws without waiting out the pace it keeps for
+/// streaming output.
+#[derive(Default)]
+pub struct Echoes {
+    came: Mutex<bool>,
+    woken: Condvar,
+}
+
+impl Echoes {
+    /// Output came back for a screen that was typed into.
+    pub fn arrived(&self) {
+        *lock(&self.came) = true;
+        self.woken.notify_all();
+    }
+
+    /// Waits `pause`, or until an echo arrives; true when one did, which it then forgets.
+    pub fn pause(&self, pause: Duration) -> bool {
+        let until = Instant::now() + pause;
+        let mut came = lock(&self.came);
+        while !*came {
+            let Some(left) = until.checked_duration_since(Instant::now()) else { break };
+            came = self.woken.wait_timeout(came, left).map_or_else(|e| e.into_inner().0, |w| w.0);
+        }
+        std::mem::take(&mut *came)
+    }
+}
+
 /// One attached session as the window sees it: its grid, title, bell and exit.
 pub struct Screen {
     id: String,
@@ -346,6 +377,22 @@ pub struct Screen {
     /// The size the screen is being resized to because the daemon said so, which must not be
     /// sent back to the daemon as this window's own size.
     echo: Arc<Mutex<Option<(u16, u16)>>>,
+    /// Where the user was reading when a reset cleared the history, kept until the snapshot
+    /// has rebuilt it.
+    place: Arc<Mutex<Option<Place>>>,
+    /// When the oldest key typed into it since its last output was sent, for the timings.
+    typed: hangar_core::latency::Mark,
+    /// A key was typed into it and no output came back since.
+    awaiting: AtomicBool,
+}
+
+/// A line the user was reading, counted from the oldest line kept, which a snapshot writes
+/// first and so stays put while the rest of it arrives.
+struct Place {
+    from_top: usize,
+    until: Instant,
+    /// Whether the view reached the line, after which any other place means the user scrolled.
+    reached: bool,
 }
 
 #[derive(Default)]
@@ -396,6 +443,9 @@ impl Screen {
             state,
             wanted: Arc::new(Mutex::new((cols, rows))),
             echo: Arc::new(Mutex::new(None)),
+            place: Arc::new(Mutex::new(None)),
+            typed: hangar_core::latency::Mark::new(),
+            awaiting: AtomicBool::new(false),
         }
     }
 
@@ -466,7 +516,51 @@ impl Screen {
         }
         // Held output would otherwise swallow the reset and the snapshot after it.
         self.session.end_sync();
+        let place = {
+            let term = self.session.term.lock();
+            let (history, offset) = (term.grid().history_size(), term.grid().display_offset());
+            (offset > 0).then(|| Place {
+                from_top: history - offset,
+                until: Instant::now() + KEEP_PLACE,
+                reached: false,
+            })
+        };
+        *lock(&self.place) = place;
         self.session.feed(RESET);
+    }
+
+    /// Draws the program's output, keeping the line the user was reading before a reset in
+    /// view while the snapshot rebuilds the history under it. True when it is the first
+    /// output since a key was typed, which is most likely that key's echo.
+    fn output(&self, bytes: &[u8]) -> bool {
+        self.draw(bytes);
+        self.awaiting.swap(false, Ordering::AcqRel)
+    }
+
+    fn draw(&self, bytes: &[u8]) {
+        if let Some(took) = self.typed.take() {
+            hangar_core::latency::log("hangar-client", "key sent -> first output back", took);
+            hangar_core::latency::ECHOED.set();
+        }
+        let mut place = lock(&self.place);
+        if let Some(kept) = place.as_ref() {
+            let term = self.session.term.lock();
+            let now = term.grid().history_size() - term.grid().display_offset();
+            if Instant::now() > kept.until || (kept.reached && now != kept.from_top) {
+                *place = None;
+            }
+        }
+        self.session.feed(bytes);
+        if let Some(kept) = place.as_mut() {
+            let mut term = self.session.term.lock();
+            let history = term.grid().history_size();
+            let wanted = history.saturating_sub(kept.from_top);
+            let offset = term.grid().display_offset();
+            if wanted != offset {
+                term.scroll_display(Scroll::Delta(wanted as i32 - offset as i32));
+            }
+            kept.reached = history >= kept.from_top;
+        }
     }
 
     /// Gives the emulator the daemon's size, so the bytes that follow land on the grid they
@@ -512,6 +606,7 @@ struct Inner {
     settings: Mutex<Settings>,
     /// The daemon's event log as far as this client heard it, oldest first.
     log: Mutex<Vec<LogEvent>>,
+    echoes: Arc<Echoes>,
     pings: Mutex<Pings>,
     /// [`Client::code`] requests waiting for their answer, by id.
     asked: Mutex<HashMap<u64, Sender<CodeReply>>>,
@@ -721,6 +816,7 @@ impl Client {
             settings: Mutex::new(Settings::default()),
             log: Mutex::new(Vec::new()),
             pings: Mutex::new(Pings::default()),
+            echoes: Arc::default(),
             asked: Mutex::new(HashMap::new()),
             browsing: Mutex::new(HashMap::new()),
             phoning: Mutex::new(HashMap::new()),
@@ -833,6 +929,10 @@ impl Client {
 
     /// Types into a session, attached or not.
     pub fn input(&self, session: &str, bytes: &[u8]) {
+        if let Some(screen) = self.inner.screen(session) {
+            screen.typed.set();
+            screen.awaiting.store(true, Ordering::Release);
+        }
         self.inner.queue(Frame::Input { session: session.into(), bytes: bytes.to_vec() });
     }
 
@@ -854,8 +954,15 @@ impl Client {
         self.request(|id| ClientMessage::Wake { id, session: session.into() })
     }
 
-    /// Opens a session in `folder`; the answer's message is its id.
-    pub fn new_session(&self, folder: PathBuf, name: Option<String>, asleep: bool) -> u64 {
+    /// Opens a session in `folder`; the answer's message is its id. `account` is a profile of
+    /// `~/.claude-accounts.json` it runs on whatever the folder rules say.
+    pub fn new_session(
+        &self,
+        folder: PathBuf,
+        name: Option<String>,
+        account: Option<&str>,
+        asleep: bool,
+    ) -> u64 {
         self.request(|id| ClientMessage::New {
             id,
             folder,
@@ -864,19 +971,20 @@ impl Client {
             repo: None,
             branch: None,
             chat: None,
-            account: None,
+            account: account.map(str::to_string),
             run: None,
         })
     }
 
     /// "Nuevo worktree": a worktree of `repo`, one of the configured repositories, on
     /// `branch`, with a session in it. The answer's message is the session's id; it can take
-    /// seconds, since git fetches first.
+    /// seconds, since git fetches first. `account` is as for [`Client::new_session`].
     pub fn new_worktree(
         &self,
         repo: PathBuf,
         branch: &str,
         name: Option<String>,
+        account: Option<&str>,
         asleep: bool,
     ) -> u64 {
         self.request(|id| ClientMessage::New {
@@ -887,7 +995,7 @@ impl Client {
             repo: Some(repo),
             branch: Some(branch.into()),
             chat: None,
-            account: None,
+            account: account.map(str::to_string),
             run: None,
         })
     }
@@ -1058,6 +1166,11 @@ impl Client {
         lock(&self.inner.pings).sent.insert(id, Instant::now());
         self.inner.queue(Frame::Message(ClientMessage::Ping { id }));
         id
+    }
+
+    /// Where output answering a key is announced, for a window that paces output.
+    pub fn echoes(&self) -> Arc<Echoes> {
+        self.inner.echoes.clone()
     }
 
     /// The round trip of the last answered ping, `None` before the first.
@@ -1326,8 +1439,10 @@ fn session(inner: &Arc<Inner>, delay: &mut Duration) -> io::Result<String> {
 fn handle(inner: &Inner, frame: Frame<DaemonMessage>) {
     let message = match frame {
         Frame::Output { session, bytes } => {
-            if let Some(screen) = inner.screen(&session) {
-                screen.session.feed(&bytes);
+            if let Some(screen) = inner.screen(&session)
+                && screen.output(&bytes)
+            {
+                inner.echoes.arrived();
             }
             return;
         }
@@ -1444,6 +1559,33 @@ fn handle(inner: &Inner, frame: Frame<DaemonMessage>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_first_output_after_a_key_is_its_echo() {
+        let screen = detached();
+        assert!(!screen.output(b"working"), "output nobody typed for");
+        screen.awaiting.store(true, Ordering::Release);
+        assert!(screen.output(b"x"), "the key's echo");
+        assert!(!screen.output(b"more"), "only the first output answers the key");
+    }
+
+    #[test]
+    fn a_pause_ends_when_an_echo_arrives() {
+        let echoes = Arc::new(Echoes::default());
+        let started = Instant::now();
+        assert!(!echoes.pause(Duration::from_millis(30)), "no echo came");
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        let sender = echoes.clone();
+        let echo = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            sender.arrived();
+        });
+        let started = Instant::now();
+        assert!(echoes.pause(Duration::from_secs(30)), "the echo ends the pause");
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+        echo.join().unwrap();
+        assert!(!echoes.pause(Duration::ZERO), "an echo ends one pause only");
+    }
+
     /// Begins a synchronized update, as Claude Code does around every frame.
     const BEGIN_SYNC: &[u8] = b"\x1b[?2026h";
 
@@ -1481,5 +1623,53 @@ mod tests {
             "the frame is not cut short"
         );
         assert!(screen.session.sync_deadline().is_some());
+    }
+
+    fn lines(from: usize, to: usize) -> Vec<u8> {
+        (from..to).map(|n| format!("line {n}\r\n")).collect::<String>().into_bytes()
+    }
+
+    /// The first row on screen.
+    fn top_row(screen: &Screen) -> String {
+        let term = screen.session.term.lock();
+        let row = term.grid().history_size() as i64 - term.grid().display_offset() as i64;
+        drop(term);
+        screen.text_between(row, row, true)
+    }
+
+    #[test]
+    fn a_reset_keeps_the_line_being_read_when_the_snapshot_rebuilds_the_history() {
+        let screen = detached();
+        screen.output(&lines(0, 40));
+        screen.session.term.lock().scroll_display(Scroll::Delta(10));
+        let reading = top_row(&screen);
+        screen.reset(false);
+        for chunk in lines(0, 40).chunks(25) {
+            screen.output(chunk);
+        }
+        assert_eq!(top_row(&screen), reading);
+        screen.output(&lines(40, 45));
+        assert_eq!(top_row(&screen), reading, "new output does not move it either");
+    }
+
+    #[test]
+    fn a_reset_at_the_bottom_stays_at_the_bottom() {
+        let screen = detached();
+        screen.output(&lines(0, 40));
+        screen.reset(false);
+        screen.output(&lines(0, 40));
+        assert_eq!(screen.session.term.lock().grid().display_offset(), 0);
+    }
+
+    #[test]
+    fn scrolling_after_a_reset_lets_the_kept_place_go() {
+        let screen = detached();
+        screen.output(&lines(0, 40));
+        screen.session.term.lock().scroll_display(Scroll::Delta(10));
+        screen.reset(false);
+        screen.output(&lines(0, 40));
+        screen.session.term.lock().scroll_display(Scroll::Bottom);
+        screen.output(&lines(40, 45));
+        assert_eq!(screen.session.term.lock().grid().display_offset(), 0);
     }
 }

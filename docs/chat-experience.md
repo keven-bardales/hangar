@@ -101,8 +101,7 @@ His own bubble shows "Editar" under the pointer; see "Editing an earlier message
 Under an answer, "Bifurcar" starts a copy of the conversation in a new session; see "Bifurcar
 and Push".
 
-Text in any message can be selected across lines and turns and copied with Ctrl+C; with a
-selection, "❝ Citar en la respuesta" above the box quotes it. A message of 24 lines or more
+Text in any message can be selected across lines and turns and copied with Ctrl+C. A message of 24 lines or more
 shows its first 12 and "Mostrar todo (N líneas)"; a code block of more than 20 lines its first
 12. Paths open in the code view at their line; resting on a path or a name in code opens a
 popover. Code: `chat/select.rs`, `chat/hover.rs`, `chat/markup.rs`.
@@ -214,6 +213,17 @@ sources with cycles tolerated, the line diff, the folder tree) in
 `crates/hangar-chat/src/components.rs`; the widgets in `crates/hangar-next/src/chat/components.rs`,
 called from `App::blocks_drawn` in `app/chat.rs`.
 
+### The cards at the end: captures and pull request
+
+After the last message come up to two cards, the ones the phone app shows. The first counts the
+captures and videos the agent named, with a small picture of the newest one; a click opens it. The
+second has the pull request's number, state and title, the lines the branch changes, and its
+checks; a click opens the review of the branch. A conversation with neither has no cards.
+
+`app/chat_work.rs` reads the files and the branch's totals on a thread of their own, at most every
+20 seconds while the conversation changes. The cards have a fixed height, so reading them again
+never moves the text.
+
 ### What Claude Code waits on: permissions, questions and plans
 
 When Claude Code stops to ask him something in its terminal, the chat answers it without
@@ -272,6 +282,18 @@ height elsewhere, after a head row that is empty when there is nothing to say. E
 its place among the column's children, and with it its widgets' state: merged spaces moved
 every row whenever a turn came or went, so each took its neighbour's state and was measured and
 laid out again in the middle of a scroll.
+
+### What he reads stays still
+
+At the end, the list follows the conversation: a new turn shows at the bottom. Away from the
+end, nothing moves under him. The list counts its offset from the end, so a turn that arrives,
+a subagent's card that grows when it finishes, or the last answer that folds when another turn
+follows it would push everything he reads up or down by its height. Each scroll keeps the turn
+at the top of the list and the height from its top to the end; when the turns or their heights
+change, the list scrolls by the difference, so that turn stays where it was on screen. Turns
+loaded above him need nothing, since they do not change the distance to the end. A jump (the
+pill, a search hit, opening another conversation, sending) drops the kept turn until the list
+reports where it landed. Code: `ChatSession::place`, `App::chat_keep_places`.
 
 ### Scrolling glides
 
@@ -513,8 +535,9 @@ They describe the state at the time they were written, so some details (the head
 
 A transcript is a file Claude Code appends to, one JSON object per line:
 `~/.claude/projects/<working directory with slashes as dashes>/<session id>.jsonl`, or the same
-under `~/.claude-work`. Each line is something the user typed, something the agent said, a tool
-call, a tool's answer, or bookkeeping (request blobs, modes, snapshots).
+under another account's folder, such as `~/.claude-work`. Each line is something the user
+typed, something the agent said, a tool call, a tool's answer, or bookkeeping (request blobs,
+modes, snapshots).
 
 The GTK view (`src/chatview.rs`) works like this:
 
@@ -805,9 +828,10 @@ the pane's `claude_session` at once and starts `claude --session-id <uuid> || cl
 daemon's session list carries that id, so hangar-next starts its reader as soon as the chat
 is turned on, without waiting for the session-id hook (which runs at the first prompt and
 still reports every later id, so `/clear` keeps working). Before the file exists the view
-says "Esperando a Claude Code…" instead of an error, and the reader checks the two places the
-file can appear (under `~/.claude` and `~/.claude-work`) with one `stat` each every 150 ms;
-every 10 s it also searches every project folder, for a session that moved worktrees.
+says "Esperando a Claude Code…" instead of an error, and the reader checks each place the file
+can appear (the `projects` folder of every account `~/.claude-accounts.json` names) with one
+`stat` each every 150 ms; every 10 s it also searches every project folder, for a session
+that moved worktrees.
 
 **What a poll costs.** Once the file exists, the reader watches the transcript's folder
 (`notify`: ReadDirectoryChangesW on Windows, inotify on Linux), so a written line wakes it at
@@ -1483,9 +1507,6 @@ Nothing new sits above the list. Measured the same way as above
 
 ### The later list, built
 
-- **"Citar en la respuesta".** With text selected, a button above the box puts it in the box as
-  a markdown quote (`> ` before each line) with a blank line after it, and clears the
-  selection.
 - **"trabajó 4 min".** `hangar_chat::model` reads Claude Code's `turn_duration` line into the
   agent turn it closes (`Entry::worked_ms`); a line that arrives after the turn was shown
   redraws it. The turn ends with "trabajó 9 s", "trabajó 4 min" or "trabajó 1 h 5 min".

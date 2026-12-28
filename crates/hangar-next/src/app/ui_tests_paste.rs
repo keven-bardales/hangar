@@ -4,7 +4,7 @@
 
 use super::chat::{ChatMsg, ChatSession};
 use super::ui_tests::{Fake, run, shown, two_tabs, ui};
-use super::ui_tests_chat::{Scratch, answered, said};
+use super::ui_tests_chat::{Scratch, answered, prompt_box, said};
 use super::*;
 use hangar_chat::Follower;
 
@@ -22,6 +22,7 @@ fn chatting(lines: &[String]) -> (App, Arc<Fake>, Scratch) {
     chat.main.apply(update);
     shown(&mut app, "a");
     app.attached["a"].screen.feed(b"\x1b[?2004h");
+    prompt_box(&app, "❯ ");
     (app, fake, scratch)
 }
 
@@ -138,4 +139,53 @@ fn a_short_paste_in_his_turn_still_reads_in_place() {
     let mut ui = ui(&app);
     assert!(ui.find(hangar_chat::harness::PASTED).is_ok(), "its code block, headed as pasted");
     assert!(ui.find("JSON · 1 línea · 8 B").is_err(), "no card");
+}
+
+#[test]
+fn what_is_left_unsent_comes_back_after_a_restart_until_it_is_sent() {
+    let (mut app, _fake, scratch) = chatting(&[answered("hola")]);
+    app.restore_draft("a");
+    let doc = scratch.0.join("informe.pdf");
+    std::fs::write(&doc, "pdf").expect("the scratch file is written");
+    let long = json(40);
+    pasted(&mut app, &long);
+    let _ = app.update(Message::Chat(ChatMsg::Attached("a".into(), Ok((doc.clone(), false)))));
+    let typed = iced::widget::text_editor::Edit::Paste(Arc::new("revisá esto".into()));
+    let edit = iced::widget::text_editor::Action::Edit(typed);
+    let _ = app.update(Message::Chat(ChatMsg::Edit("a".into(), edit)));
+    let kept = app.profile.clone();
+    let file =
+        hangar_core::config::roots(kept.as_deref()).state.join("hangar-next/chat-draft/a.json");
+    let written = |want: bool| {
+        (0..200).any(|_| {
+            let done = std::fs::read_to_string(&file).is_ok_and(|t| t.contains("revis")) == want;
+            if !done {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            done
+        })
+    };
+    assert!(written(true), "kept in the state folder");
+    // A new window over the same folders: the box comes back as it was.
+    let (mut again, _) = two_tabs();
+    again.profile = kept.clone();
+    let _ = again.enter_chat("a");
+    let chat = &again.chats["a"];
+    assert_eq!(chat.draft.text().trim_end(), "revisá esto");
+    assert_eq!(chat.staged, vec![doc]);
+    assert_eq!(chat.pasted.len(), 1);
+    assert_eq!(*chat.pasted[0].text, long);
+    // Sending empties the box, and nothing comes back after that.
+    let chat = again.chats.get_mut("a").expect("chat a");
+    chat.draft = iced::widget::text_editor::Content::new();
+    chat.staged.clear();
+    chat.pasted.clear();
+    again.keep_drafts();
+    assert!((0..200).any(|_| {
+        let gone = !file.exists();
+        if !gone {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        gone
+    }));
 }

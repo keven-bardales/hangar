@@ -1,12 +1,14 @@
 import { router } from 'expo-router';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 
 import type { Session } from '../lib/types';
 import { useApp, useClient } from '../state/app';
 import { useLive } from '../state/live';
+import { sessionShown } from '../state/openSession';
 import { useSheet } from '../state/sheet';
-import { Btn, Field } from './ui';
+import { AgentControls } from './AgentControls';
+import { Btn, Empty, Field } from './ui';
 
 function RenameForm({ session, close }: { session: Session; close: () => void }) {
   const { t } = useApp();
@@ -31,12 +33,66 @@ function RenameForm({ session, close }: { session: Session; close: () => void })
   );
 }
 
+/** The sheet that stops an agent and changes how it works. */
+export function useAgentControls() {
+  const { t } = useApp();
+  const sheet = useSheet();
+  return (session: Session) =>
+    sheet.open({
+      title: t.agentControls,
+      render: (close) => <AgentControls session={session} close={close} />,
+    });
+}
+
+/** Opens an empty terminal in a session's folder, or in the home folder, saying how it goes. */
+export function useNewTerminal() {
+  const { t } = useApp();
+  const sheet = useSheet();
+  return (session?: string) =>
+    sheet.open({ title: t.newTerminal, render: (close) => <NewTerminal session={session} close={close} /> });
+}
+
+function NewTerminal({ session, close }: { session?: string; close: () => void }) {
+  const { t, hasLock } = useApp();
+  const client = useClient();
+  const { refresh } = useLive();
+  const [error, setError] = useState('');
+  useEffect(() => {
+    if (!hasLock) return;
+    (async () => {
+      const made = await client.newTerminal(session);
+      if (!(await sessionShown(client, made.session))) throw new Error(t.stillCreating);
+      await refresh();
+      close();
+      router.push(`/terminal/${made.session}`);
+    })().catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
+    // Once: it opens a terminal each time it runs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  if (hasLock) return <Empty busy={!error} text={error || t.agentBusy} />;
+  return (
+    <View style={styles.form}>
+      <Empty text={t.termLockWhy} />
+      <Btn
+        label={t.termLockGo}
+        tone="primary"
+        onPress={() => {
+          close();
+          router.push('/settings');
+        }}
+      />
+    </View>
+  );
+}
+
 /** What the desktop does to a session with a keystroke, as a sheet of taps. */
 export function useSessionActions() {
   const { t } = useApp();
   const client = useClient();
   const sheet = useSheet();
   const { refresh, patch } = useLive();
+  const openControls = useAgentControls();
+  const openTerminal = useNewTerminal();
 
   const askClose = (session: Session, after?: () => void) =>
     sheet.open({
@@ -60,16 +116,23 @@ export function useSessionActions() {
       ],
     });
 
-  return (session: Session, options: { inChat?: boolean; onClosed?: () => void } = {}) =>
+  return (session: Session, options: { inChat?: boolean; inTerminal?: boolean; onClosed?: () => void } = {}) =>
     sheet.open({
       title: session.title,
       actions: [
-        ...(options.inChat ? [] : [{ label: t.actOpen, onPress: () => router.push(`/session/${session.id}`) }]),
-        { label: t.actTerminal, onPress: () => router.push(`/terminal/${session.id}`) },
-        { label: t.actCode, onPress: () => router.push(`/code/${session.id}`) },
-        { label: t.actChanges, onPress: () => router.push(`/code/${session.id}?tab=changes`) },
+        ...(options.inChat || session.shell ? [] : [{ label: t.actOpen, icon: 'message' as const, onPress: () => router.push(`/session/${session.id}`) }]),
+        ...(session.hasChat
+          ? [{ label: t.agentControls, icon: 'sliders' as const, onPress: () => setTimeout(() => openControls(session), 50) }]
+          : []),
+        ...(options.inTerminal ? [] : [{ label: t.actTerminal, icon: 'terminal' as const, onPress: () => router.push(`/terminal/${session.id}`) }]),
         {
-          label: session.state === 'paused' ? t.actResume : t.actPause,
+          label: t.actNewTerminal, icon: 'plus' as const,
+          onPress: () => setTimeout(() => openTerminal(session.id), 50),
+        },
+        { label: t.actCode, icon: 'code' as const, onPress: () => router.push(`/code/${session.id}`) },
+        { label: t.actChanges, icon: 'diff' as const, onPress: () => router.push(`/code/${session.id}?tab=changes`) },
+        {
+          label: session.state === 'paused' ? t.actResume : t.actPause, icon: session.state === 'paused' ? ('play' as const) : ('clock' as const),
           onPress: async () => {
             try {
               await client.pause(session.id, session.state !== 'paused');
@@ -80,7 +143,7 @@ export function useSessionActions() {
           },
         },
         {
-          label: session.unread ? t.actRead : t.actUnread,
+          label: session.unread ? t.actRead : t.actUnread, icon: 'bell' as const,
           onPress: async () => {
             patch(session.id, { unread: !session.unread });
             try {
@@ -93,7 +156,7 @@ export function useSessionActions() {
         ...(session.asleep
           ? [
               {
-                label: t.actWake,
+                label: t.actWake, icon: 'play' as const,
                 onPress: async () => {
                   try {
                     await client.wake(session.id);
@@ -106,7 +169,7 @@ export function useSessionActions() {
             ]
           : []),
         {
-          label: t.actRename,
+          label: t.actRename, icon: 'rename' as const,
           onPress: () =>
             setTimeout(
               () =>
@@ -118,7 +181,7 @@ export function useSessionActions() {
             ),
         },
         {
-          label: t.actClose,
+          label: t.actClose, icon: 'close' as const,
           tone: 'danger' as const,
           onPress: () => setTimeout(() => askClose(session, options.onClosed), 50),
         },

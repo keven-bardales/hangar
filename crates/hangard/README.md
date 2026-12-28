@@ -21,7 +21,7 @@ the protocol is documented in `crates/hangar-proto/src/lib.rs`, and the design i
 and the terminal waits for their exit code. Started at sign-in, it would open a console
 window. `hangardw.exe` avoids that: it starts `hangard.exe`, next to it, with
 `CREATE_NO_WINDOW`, passes its arguments through, writes what the daemon prints to
-`<state>/hangard.log` (on Windows `~\.local\state\hangar\hangard.log`, emptied at each start)
+`<state>/hangard.log` (on Windows `~\.local\state\hangar\hangard.log`; the previous start's log moves to `hangard.log.1`)
 and exits. The Startup shortcut the installer adds points at `hangardw.exe`; see
 [docs/install.md](../../docs/install.md).
 

@@ -66,6 +66,8 @@ pub struct Extra {
     /// Marked unread by hand.
     pub unread: bool,
     pub links: Vec<String>,
+    /// The ones of `links` attached by hand with `hangar link`.
+    pub attached: Vec<String>,
     /// How long ago its transcript last changed, `None` with no conversation yet.
     pub quiet_ms: Option<u64>,
     /// The footer's "⏭️ Te necesito para" of the agent's last reply.
@@ -127,6 +129,15 @@ pub struct WindowRecord {
     /// The main area's panes: their splits, sessions, the pinned one and the focused one.
     #[serde(default)]
     pub panes: Option<SavedPanes>,
+    /// The letter on this window's icon and title, such as "P".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<char>,
+    /// An extra window's session filter; the first window keeps its own in `config.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<hangar_core::config::ViewRecord>,
+    /// How big the whole window draws, when not its natural size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<f32>,
 }
 
 /// The main area's panes as `window.json` keeps them.
@@ -163,6 +174,7 @@ pub enum SavedView {
     Code,
     Commits,
     Artifacts,
+    PullRequests,
     Review { base: hangar_proto::code::ReviewBase },
 }
 
@@ -210,6 +222,9 @@ pub struct Local {
     /// The states he set by hand ("Marcar como"), with when: they stand over what the
     /// transcript says until something new is written in it.
     pub marked: HashMap<String, (hangar_core::status::State, u64)>,
+    /// The sessions a chat message just went to, with when Enter was pressed: they read as
+    /// working until the daemon says so itself, which waits on Claude Code's hook.
+    pub prompted: HashMap<String, u64>,
     /// Where `config.json` does not read, while it does not: everything above is then from
     /// the last reading that worked.
     pub config_problem: Option<String>,
@@ -403,6 +418,16 @@ struct Seen {
     turns: Vec<Turn>,
 }
 
+/// Where a profile keeps its copies of transcripts: one folder per Claude account, named as
+/// the account's config folder without its dot (`claude/projects` for `~/.claude`).
+fn copies_of(profile: &Path) -> Vec<PathBuf> {
+    hangar_core::accounts::config_dirs()
+        .iter()
+        .filter_map(|dir| dir.file_name())
+        .map(|name| profile.join(name.to_string_lossy().trim_start_matches('.')).join("projects"))
+        .collect()
+}
+
 /// Reads everything every `every`, handing each changed reading to `send` until it says stop.
 pub struct Reader {
     config: PathBuf,
@@ -424,9 +449,7 @@ pub struct Reader {
 impl Reader {
     pub fn new(profile: Option<&Path>) -> Reader {
         let roots = hangar_core::config::roots(profile);
-        let transcripts = profile
-            .map(|dir| vec![dir.join("claude/projects"), dir.join("claude-work/projects")])
-            .unwrap_or_default();
+        let transcripts = profile.map(copies_of).unwrap_or_default();
         Reader {
             config: roots.config,
             state: roots.state,
@@ -491,6 +514,7 @@ impl Reader {
             config,
             notified,
             marked: HashMap::new(),
+            prompted: HashMap::new(),
             config_problem,
         }
     }
@@ -521,6 +545,7 @@ impl Reader {
             last_reply.filter(|t| t.speaker == Speaker::Agent).and_then(|t| estado_in(&t.text));
         Extra {
             unread: pane.unread,
+            attached: pane.links.attached.clone(),
             links,
             quiet_ms: modified.map(age_ms),
             need: chat::last_need(&seen.turns),
@@ -693,6 +718,12 @@ mod tests {
             maximized: true,
             sidebar: Some(420.0),
             focus_mode: true,
+            badge: Some('P'),
+            filters: Some(hangar_core::config::ViewRecord {
+                project: Some("/w/hangar".into()),
+                ..Default::default()
+            }),
+            zoom: Some(1.3),
             panes: Some(SavedPanes::Split {
                 vertical: true,
                 ratio: 0.4,

@@ -15,6 +15,8 @@ pub enum Cmd {
     Commits,
     /// The session's artifacts and documents, as a tab of the pane.
     Artifacts,
+    /// The pull requests of the session's task, as a tab of the pane.
+    PullRequests,
     /// Ctrl+Shift+V: the open Markdown or HTML file formatted.
     Preview,
     Review(ReviewBase),
@@ -86,6 +88,7 @@ pub fn entries() -> Vec<Entry> {
         entry("Revisión: la rama", "", Cmd::Review(ReviewBase::Branch)),
         entry("Commits", "", Cmd::Commits),
         entry("Artifacts y documentos de la sesión", "", Cmd::Artifacts),
+        entry("Pull requests de esta tarea", "", Cmd::PullRequests),
         entry("Vista previa de Markdown o HTML", "Ctrl+Shift+V", Cmd::Preview),
         entry("Cerrar la pestaña", "Ctrl+W", Cmd::CloseTab),
         entry("Pestaña siguiente", "Ctrl+Tab", Cmd::NextTab),

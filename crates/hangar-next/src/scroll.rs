@@ -106,12 +106,9 @@ impl Scroller {
         let reported = mode.intersects(TermMode::MOUSE_MODE) && !wheel.shift;
         let arrows = !reported && mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL);
         // A program that takes the wheel gets one step per notch, and a step per three rows of
-        // touchpad travel; more would be read as a faster wheel.
-        let amount = match (reported, wheel.smooth) {
-            (true, true) => wheel.rows / ROWS_PER_STEP,
-            (true, false) => wheel.rows.signum() * (wheel.rows.abs() / ROWS_PER_STEP).max(1.0),
-            (false, _) => wheel.rows,
-        };
+        // touchpad travel; more would be read as a faster wheel. Part of a notch, which is how
+        // Windows reports a precision touchpad, adds up to a step like touchpad travel.
+        let amount = if reported { wheel.rows / ROWS_PER_STEP } else { wheel.rows };
         // A change of direction starts over rather than paying back the other way's rest.
         let total = if self.rest * amount < 0.0 { amount } else { self.rest + amount };
         // A glide hands a notch out in float steps; their sum lands a hair short of a row.
@@ -163,6 +160,18 @@ mod tests {
         assert!(prompt.contains(TermMode::ALTERNATE_SCROLL));
         assert_eq!(s.scroll(touchpad(2.0), prompt), Scrolled::View(2));
         assert_eq!(s.scroll(notch(-3.0), prompt), Scrolled::View(-3));
+    }
+
+    #[test]
+    fn a_touchpad_that_reports_lines_sends_a_program_one_step_per_notch_of_travel() {
+        // Windows hands a precision touchpad's travel over as tenths of a notch.
+        let mut s = Scroller::default();
+        let program = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+        let tenth = notch(0.1 * ROWS_PER_STEP);
+        let sent: usize =
+            (0..10).filter(|_| matches!(s.scroll(tenth, program), Scrolled::Send(_))).count();
+        assert_eq!(sent, 1, "ten tenths of a notch are one wheel step, not ten");
+        assert!(matches!(s.scroll(notch(ROWS_PER_STEP), program), Scrolled::Send(_)));
     }
 
     #[test]

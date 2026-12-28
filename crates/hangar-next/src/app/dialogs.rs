@@ -1,6 +1,6 @@
 //! The window's dialogs and popovers beyond the sidebar: "Nueva sesión", "Nuevo worktree",
-//! the confirmation and warning boxes, the bell's list, the tab strip's menu, panel mode, full
-//! screen, the lid switch and the F8 dictation pill. Their words and choices come from
+//! the confirmation and warning boxes, the bell's list, panel mode, full screen,
+//! the lid switch and the F8 dictation pill. Their words and choices come from
 //! `crate::dialogs` and `crate::notices`, which are tested on plain data.
 
 use crate::typography as ty;
@@ -8,8 +8,7 @@ use hangar_core::status::State;
 use hangar_core::view;
 use iced::widget::pane_grid::Pane;
 use iced::widget::{
-    Space, button, column, container, mouse_area, opaque, pin, row, scrollable, text, text_input,
-    tooltip,
+    Space, button, column, container, opaque, pin, row, scrollable, text, text_input, tooltip,
 };
 use iced::{Border, Element, Length, Size, Task};
 use std::path::PathBuf;
@@ -68,7 +67,48 @@ impl App {
         self.overlay = Overlay::Picker { needle: String::new() };
         self.menu = None;
         self.options = false;
-        focus("picker")
+        let folders = dialogs::picker(&self.slow.repos, "")
+            .into_iter()
+            .flat_map(|group| group.rows.into_iter().map(|(path, _)| path))
+            .collect();
+        Task::batch([focus("picker"), self.offer_accounts(folders)])
+    }
+
+    /// Reads the accounts a box creating a session offers, with none chosen, and the profile
+    /// the folder rules give each of `folders` on a thread, since that runs git.
+    pub(super) fn offer_accounts(&mut self, folders: Vec<PathBuf>) -> Task<Message> {
+        self.accounts = (self.read_accounts)();
+        self.account = None;
+        let folders: Vec<PathBuf> =
+            folders.into_iter().filter(|f| !self.folder_profiles.contains_key(f)).collect();
+        if self.accounts.is_empty() || folders.is_empty() {
+            return Task::none();
+        }
+        let read = self.read_folder_profiles;
+        super::background(move || Message::FolderProfiles(read(folders)))
+    }
+
+    /// The profile he chose in the open box; `None` leaves the account to the folder rules.
+    pub(super) fn chosen_profile(&self) -> Option<String> {
+        self.account.and_then(|at| self.accounts.get(at)).cloned()
+    }
+
+    /// The chip lit in "Abrir con otra cuenta…" for a session in `folder`: his choice, else the
+    /// first account that is not the one its folder rules give, once read.
+    pub(super) fn lit_other(&self, folder: Option<&std::path::Path>) -> Option<usize> {
+        self.account.or_else(|| {
+            let profile = self.folder_profiles.get(folder?)?;
+            self.accounts.iter().position(|name| name != profile)
+        })
+    }
+
+    /// The chip lit for a session in `folder`: his choice, else the account its folder rules
+    /// give, once read.
+    pub(super) fn lit_account(&self, folder: Option<&std::path::Path>) -> Option<usize> {
+        self.account.or_else(|| {
+            let profile = self.folder_profiles.get(folder?)?;
+            self.accounts.iter().position(|name| name == profile)
+        })
     }
 
     /// "Nuevo worktree", with the project of the session on screen already chosen.
@@ -78,13 +118,15 @@ impl App {
         self.overlay = Overlay::Worktree(QuickWorktree { chosen, ..QuickWorktree::default() });
         self.menu = None;
         self.options = false;
-        focus("worktree-search")
+        let repos = self.local.settings.repos.clone();
+        Task::batch([focus("worktree-search"), self.offer_accounts(repos)])
     }
 
     /// "Crear worktree" with what the dialog holds: an empty name becomes a dated one that is
     /// not taken, read off the window's thread since it asks git.
     pub(super) fn create_worktree(&mut self) -> Task<Message> {
         let workspaces = self.local.settings.workspaces_dir.clone();
+        let account = self.chosen_profile();
         let Overlay::Worktree(quick) = &mut self.overlay else { return Task::none() };
         if quick.busy {
             return Task::none();
@@ -95,11 +137,11 @@ impl App {
                 quick.busy = true;
                 quick.error = Some("Creando…".into());
                 return match branch {
-                    Some(branch) => self.request_worktree(repo, branch),
+                    Some(branch) => self.request_worktree(repo, branch, account),
                     None => super::background(move || {
                         let dated = dialogs::dated_branch(clock::local(now_ms() as i64 / 1000));
                         let free = hangar_core::git::free_branch_name(&repo, &workspaces, &dated);
-                        Message::WorktreeNamed(repo, free)
+                        Message::WorktreeNamed(repo, free, account)
                     }),
                 };
             }
@@ -107,10 +149,15 @@ impl App {
         Task::none()
     }
 
-    pub(super) fn request_worktree(&mut self, repo: PathBuf, branch: String) -> Task<Message> {
+    pub(super) fn request_worktree(
+        &mut self,
+        repo: PathBuf,
+        branch: String,
+        account: Option<String>,
+    ) -> Task<Message> {
         match self.daemon() {
             Some(link) => {
-                let id = link.new_worktree(repo, &branch);
+                let id = link.new_worktree(repo, &branch, account.as_deref());
                 self.pending.insert(id, Pending::Worktree);
             }
             None => {
@@ -123,10 +170,11 @@ impl App {
         Task::none()
     }
 
-    /// Opens a session in `folder` and puts it on screen once the daemon lists it.
-    pub(super) fn open_in(&mut self, folder: PathBuf) {
+    /// Opens a session in `folder`, on the profile `account` when he chose one, and puts it
+    /// on screen once the daemon lists it.
+    pub(super) fn open_in(&mut self, folder: PathBuf, account: Option<String>) {
         if let Some(link) = self.daemon() {
-            let id = link.new_session(folder, false);
+            let id = link.new_session(folder, None, account.as_deref(), false);
             self.pending.insert(id, Pending::Show);
         }
     }
@@ -247,7 +295,7 @@ impl App {
 
     /// The tabs `victims` close; with agents among them, as every tab here is, it asks first.
     pub(super) fn close_tabs(&mut self, victims: Vec<String>) {
-        self.tab_menu = None;
+        self.menu = None;
         let names: Vec<String> =
             victims.iter().filter_map(|id| self.card(id)).map(|c| c.title).collect();
         if names.is_empty() {
@@ -576,38 +624,6 @@ impl App {
         Some(super::shell::with_backdrop(placed.into(), Message::Bell(false)))
     }
 
-    /// The right-click menu of a tab: "Cerrar", then the bulk entries with their counts.
-    pub(super) fn tab_menu_view(&self) -> Option<Element<'_, Message>> {
-        let p = &self.palette;
-        let (id, at) = self.tab_menu.as_ref()?;
-        let order = self.tabs(Some(id));
-        let index = order.iter().position(|t| t == id)?;
-        let mut items = column![row_button(
-            text("Cerrar").size(ty::BODY).into(),
-            false,
-            Message::TabClose(id.clone()),
-            p
-        )]
-        .spacing(2);
-        let choices = dialogs::tab_menu(&order, index);
-        let entries = choices.len() + 1;
-        for (label, victims) in choices {
-            items = items.push(row_button(
-                text(label).size(ty::BODY).into(),
-                false,
-                Message::TabCloseMany(victims),
-                p,
-            ));
-        }
-        let panel = container(items).padding(6).width(240).style(move |_| elevated(p));
-        let backdrop = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill))
-            .on_press(Message::TabMenu(None))
-            .on_right_press(Message::TabMenu(None));
-        let at = super::fit_in_window(*at, 240.0, super::menu_height(entries));
-        let menu = pin(opaque(panel)).x(at.x).y(at.y);
-        Some(iced::widget::stack![backdrop, menu].into())
-    }
-
     pub(super) fn picker_view(&self) -> Element<'_, Message> {
         let p = &self.palette;
         let Overlay::Picker { needle } = &self.overlay else { return Space::new().into() };
@@ -648,7 +664,9 @@ impl App {
             flat_button("+ repo", Some(Message::Ask(Ask::AddRepo(false))), p),
         ]
         .align_y(iced::Alignment::Center);
-        let content = column![
+        // Lit for the folder Enter opens, the first one listed.
+        let first = groups.iter().find_map(|g| g.rows.first()).map(|(path, _)| path.as_path());
+        let mut content = column![
             text("Nueva sesión").font(UI_STRONG).size(ty::READ),
             text_input("Filtrar por proyecto, carpeta o rama", needle)
                 .id(iced::widget::Id::new("picker"))
@@ -657,10 +675,12 @@ impl App {
                 .size(ty::READ)
                 .padding([8, 10])
                 .style(move |_, status| controls::input(p, status)),
-            scrollable(list).height(420),
-            footer,
         ]
         .spacing(10);
+        if let Some(chips) = self.account_choices(self.lit_account(first)) {
+            content = content.push(chips);
+        }
+        let content = content.push(scrollable(list).height(420)).push(footer);
         modal(content.into(), 620.0, p)
     }
 
@@ -721,6 +741,9 @@ impl App {
                 .style(move |_, status| controls::input(p, status)),
         ]
         .spacing(10);
+        if let Some(chips) = self.account_choices(self.lit_account(quick.chosen.as_deref())) {
+            content = content.push(chips);
+        }
         if let Some(error) = &quick.error {
             let shade = if quick.busy { p.text.secondary } else { p.status.danger };
             content = content.push(text(error.clone()).size(ty::SMALL).color(color(shade)));

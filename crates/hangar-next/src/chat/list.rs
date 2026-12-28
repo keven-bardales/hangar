@@ -40,6 +40,12 @@ pub fn offset_to_show(heights: &[f32], index: usize, viewport: f32) -> f32 {
     (below + height - viewport).max(0.0)
 }
 
+/// The height from the top of the row at `index` to the end of the conversation: a row
+/// stays where it is on screen while this and the offset from the end change together.
+pub fn to_end(heights: &[f32], index: usize) -> f32 {
+    heights.iter().skip(index).sum()
+}
+
 /// The oldest turn whose top edge is inside the viewport or above it while its bottom shows:
 /// the one a reader is looking at.
 pub fn top_visible(heights: &[f32], offset: f32, viewport: f32) -> Option<usize> {
@@ -57,6 +63,25 @@ pub fn top_visible(heights: &[f32], offset: f32, viewport: f32) -> Option<usize>
 /// Whether the viewport is near the oldest loaded turn, which is when older turns are paged in.
 pub fn near_top(content: f32, offset: f32, viewport: f32, within: f32) -> bool {
     content > 0.0 && offset + viewport >= content - within
+}
+
+/// What a list reports about itself: its offset from the end, its viewport and its content
+/// height.
+pub type Reading = (f32, f32, f32);
+
+/// Whether a list that last reported `from` can leave `to` unreported for a moment: it moved
+/// less than `slack`, kept its size, and crossed none of the offsets in `lines`, where the
+/// window reacts (the pill that goes back to the end, paging in older turns). Every report
+/// rebuilds the whole window, so scrolling inside the drawn margin stays quiet.
+pub fn quiet(from: Reading, to: Reading, slack: f32, lines: &[f32]) -> bool {
+    if (from.1 - to.1).abs() >= 0.5 || (from.2 - to.2).abs() >= 0.5 {
+        return false;
+    }
+    if (from.0 - to.0).abs() >= slack {
+        return false;
+    }
+    let (low, high) = (from.0.min(to.0), from.0.max(to.0));
+    !lines.iter().any(|line| *line >= low && *line <= high)
 }
 
 #[cfg(test)]
@@ -119,9 +144,41 @@ mod tests {
     }
 
     #[test]
+    fn a_rows_distance_to_the_end_counts_it_and_every_row_after_it() {
+        let heights = [100.0, 50.0, 200.0];
+        assert_eq!(to_end(&heights, 1), 250.0);
+        assert_eq!(to_end(&heights, 0), 350.0);
+        assert_eq!(to_end(&heights, 3), 0.0);
+    }
+
+    #[test]
     fn the_top_is_near_when_the_viewport_reaches_it() {
         assert!(near_top(1000.0, 700.0, 250.0, 100.0));
         assert!(!near_top(1000.0, 500.0, 250.0, 100.0));
         assert!(!near_top(0.0, 0.0, 250.0, 100.0));
+    }
+
+    #[test]
+    fn a_small_scroll_inside_the_drawn_margin_stays_quiet() {
+        let shown = (500.0, 800.0, 9000.0);
+        assert!(quiet(shown, (560.0, 800.0, 9000.0), 100.0, &[1.0, 160.0]));
+        assert!(quiet(shown, (420.0, 800.0, 9000.0), 100.0, &[1.0, 160.0]));
+        assert!(!quiet(shown, (600.0, 800.0, 9000.0), 100.0, &[1.0, 160.0]));
+        assert!(!quiet(shown, (380.0, 800.0, 9000.0), 100.0, &[1.0, 160.0]));
+    }
+
+    #[test]
+    fn a_list_that_changed_size_reports_at_once() {
+        let shown = (500.0, 800.0, 9000.0);
+        assert!(!quiet(shown, (510.0, 700.0, 9000.0), 100.0, &[]));
+        assert!(!quiet(shown, (510.0, 800.0, 9100.0), 100.0, &[]));
+    }
+
+    #[test]
+    fn crossing_an_offset_the_window_reacts_to_reports_at_once() {
+        let lines = [1.0, 60.0, 160.0];
+        assert!(!quiet((170.0, 800.0, 9000.0), (150.0, 800.0, 9000.0), 100.0, &lines));
+        assert!(!quiet((10.0, 800.0, 9000.0), (0.0, 800.0, 9000.0), 100.0, &lines));
+        assert!(quiet((200.0, 800.0, 9000.0), (170.0, 800.0, 9000.0), 100.0, &lines));
     }
 }

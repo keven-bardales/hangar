@@ -1,4 +1,4 @@
-import { ApiError, createClient, joinUrl, pair, type FetchLike } from '../api';
+import { ApiError, createClient, IN_LIST, sized, joinUrl, pair, type FetchLike } from '../api';
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const { createMock } = require('../../../mock/handler');
@@ -140,5 +140,103 @@ describe('client', () => {
       BASE + '/api/sessions/s1/patch?path=src%2Fa.ts&sha=abc123',
       BASE + '/api/sessions/s1/patch?path=src%2Fb.ts&new=1',
     ]);
+  });
+});
+
+describe('answering, evidence and first messages', () => {
+  it('answers the question it shows once, and 409 when it already changed', async () => {
+    const { client } = await paired();
+    await expect(client.choose('s1', 1, 'Another question')).rejects.toMatchObject({ status: 409 });
+    expect(await client.choose('s1', 1, 'Yes, raise it')).toEqual({ sent: 'Yes, raise it' });
+    await expect(client.choose('s1', 1, 'Yes, raise it')).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('lists the evidence and builds an address a picture can load', async () => {
+    const { client, reply } = await paired();
+    const { files } = await client.evidence('s1');
+    expect(files.map((f) => f.kind)).toEqual(['image', 'image', 'pdf']);
+    expect(client.mediaUrl('s1', '/a b/c.png')).toBe(
+      BASE + '/api/sessions/s1/media?path=%2Fa%20b%2Fc.png&t=' + reply.token,
+    );
+    expect(sized(client.mediaUrl('s1', '/c.png', 1700), IN_LIST)).toBe(
+      BASE + '/api/sessions/s1/media?path=%2Fc.png&t=' + reply.token + '&v=1700&w=480',
+    );
+  });
+
+  it('opens the computer once and hands over the file its agent names', async () => {
+    const { client } = await paired();
+    expect((await client.sessions()).computer).toBeNull();
+    const { session } = await client.computer('send me my CV');
+    expect((await client.computer()).session).toBe(session);
+    expect((await client.sessions()).computer).toBe(session);
+    const [file] = (await client.evidence(session)).downloads ?? [];
+    expect(file.name).toBe('CV Alex 2026.pdf');
+    expect((await client.download(session, file.path)).size).toBeGreaterThan(0);
+    await expect(client.download(session, '/etc/passwd')).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('changes how an agent works, and copies it into another session', async () => {
+    const { client } = await paired();
+    const agent = await client.agent('s2');
+    expect(agent).toMatchObject({ mode: 'default', fork: true });
+    expect(agent.modes).toContain('plan');
+    expect(await client.mode('s2', 'plan')).toEqual({ mode: 'plan' });
+    expect((await client.agent('s2')).mode).toBe('plan');
+    await expect(client.mode('s2', 'bypassPermissions')).rejects.toMatchObject({ status: 409 });
+    // A question covers the line, and Shift+Tab would answer it.
+    expect((await client.agent('s1')).mode).toBeNull();
+    await expect(client.mode('s1', 'plan')).rejects.toMatchObject({ status: 409 });
+    const { session } = await client.fork('s2');
+    expect((await client.sessions()).sessions.some((s) => s.id === session)).toBe(true);
+    expect((await client.withAccount('s2', 'trabajo')).session).not.toBe(session);
+  });
+
+  it('asks for the lock before anything else, and carries what opened it', async () => {
+    const { client, mock } = await paired();
+    const token = mock.state.devices[0].token;
+    await expect(client.type('s1', 'ls')).rejects.toMatchObject({ status: 403 });
+    let grant: string | null = null;
+    const onLocked = jest.fn();
+    const phone = createClient({ base: 'http://pc', token, fetch: mock.fetch, unlock: () => grant, onLocked });
+    const answer = { credential: 'k', clientData: 'c', authData: 'a' };
+    await phone.lock({ do: 'challenge' });
+    grant = (await phone.lock({ do: 'on', ...answer })).grant ?? null;
+    expect(await phone.lockState()).toEqual({ on: true, unlocked: true, credential: 'k' });
+    expect(phone.mediaUrl('s1', '/a.png')).toMatch(/&u=g1$/);
+
+    const { session } = await phone.newTerminal('s1');
+    expect(await phone.type(session, 'ls\n')).toEqual({ typed: true });
+    const screen = await phone.live(session, 200);
+    if (!('lines' in screen)) throw new Error('nothing drawn');
+    expect(screen).toMatchObject({ shell: true, asleep: false });
+    expect(JSON.stringify(screen.lines)).toContain('packages');
+    expect(await phone.live(session, 200, screen.version)).toEqual({ same: true });
+
+    grant = null;
+    await expect(phone.sessions()).rejects.toMatchObject({ status: 423 });
+    expect(onLocked).toHaveBeenCalledTimes(1);
+    await phone.lock({ do: 'challenge' });
+    grant = (await phone.lock({ do: 'open', ...answer, signature: 's' })).grant ?? null;
+    expect((await phone.sessions()).sessions).not.toHaveLength(0);
+    expect(await phone.lock({ do: 'off' })).toEqual({ on: false });
+  });
+
+  it('turns the notices of a closed app on, tries one and turns them off', async () => {
+    const { client } = await paired();
+    const endpoint = 'https://web.push.apple.com/abc';
+    expect(await client.pushState(endpoint)).toMatchObject({ on: false });
+    await client.push({ do: 'on', endpoint, p256dh: 'p', auth: 'a', origin: BASE, all: true });
+    expect(await client.pushState(endpoint)).toMatchObject({ on: true, all: true });
+    await client.push({ do: 'test', endpoint });
+    await client.push({ do: 'off', endpoint });
+    expect(await client.pushState(endpoint)).toMatchObject({ on: false });
+    await expect(client.push({ do: 'test', endpoint })).rejects.toThrow('activados');
+  });
+
+  it('starts a session with its first message', async () => {
+    const { client, mock } = await paired();
+    expect(await client.newChat('Logo ideas', 'Give me three')).toMatchObject({ asked: true });
+    const made = mock.state.sessions[mock.state.sessions.length - 1];
+    expect(mock.state.chats[made.id][0].text).toBe('Give me three');
   });
 });

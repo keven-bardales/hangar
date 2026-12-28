@@ -21,6 +21,8 @@ pub enum Payload<'a> {
     Json(&'a Value),
     /// A multipart form: text fields, and one file field with its path.
     Form { fields: &'a [(&'a str, &'a str)], file: (&'a str, &'a Path) },
+    /// Bytes as they are, written to a scratch file first.
+    Bytes(&'a [u8]),
 }
 
 /// The config `curl` reads from stdin for one request. `body` is the file a JSON payload
@@ -33,6 +35,10 @@ pub fn config(url: &str, headers: &[(&str, &str)], payload: &Payload, body: &Pat
     match payload {
         Payload::Json(_) => {
             out.push_str("header = \"Content-Type: application/json\"\n");
+            out.push_str(&format!("data-binary = {}\n", quoted(&format!("@{}", body.display()))));
+        }
+        Payload::Bytes(_) => {
+            out.push_str("header = \"Content-Type: application/octet-stream\"\n");
             out.push_str(&format!("data-binary = {}\n", quoted(&format!("@{}", body.display()))));
         }
         Payload::Form { fields, file: (name, path) } => {
@@ -57,15 +63,21 @@ pub fn post(
     scratch: &Path,
     stop: &Stop,
 ) -> Result<Vec<u8>> {
-    std::fs::create_dir_all(scratch).context("could not make the speech scratch folder")?;
+    std::fs::create_dir_all(scratch).context("could not make the scratch folder")?;
     let file = scratch.join(format!("body-{}-{:x}.json", crate::ids::now_ms(), fastrand()));
-    if let Payload::Json(body) = payload {
-        let text = serde_json::to_vec(body).context("could not write the request")?;
-        crate::config::write_atomic(&file, &text).context("could not write the request")?;
+    let written = match payload {
+        Payload::Json(body) => {
+            Some(serde_json::to_vec(body).context("could not write the request")?)
+        }
+        Payload::Bytes(bytes) => Some(bytes.to_vec()),
+        Payload::Form { .. } => None,
+    };
+    if let Some(bytes) = written {
+        crate::config::write_atomic(&file, &bytes).context("could not write the request")?;
     }
     let mut command = crate::platform::command("curl");
     // `-q` first: a user's `.curlrc` with `verbose` or `trace` would print the key headers.
-    command.args(["-q", "-sS", "--max-time", "170", "-K", "-", "-w"]);
+    command.args(["-q", "-sS", "--globoff", "--max-time", "170", "-K", "-", "-w"]);
     command.arg(format!("{}%{{http_code}}", String::from_utf8_lossy(STATUS_MARK)));
     let result = stop.run(&mut command, config(url, headers, payload, &file).as_bytes());
     let _ = std::fs::remove_file(&file);

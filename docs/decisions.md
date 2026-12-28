@@ -2,6 +2,31 @@
 
 Each entry records a choice that shapes the code, why it was made and what would change it.
 
+## The phone holds a request open instead of a WebSocket
+
+**Problem:** the phone asked every 3 to 8 seconds, so it always showed the past, and a request
+frozen by iOS stopped it from asking again.
+
+**Decision:** `?wait=` on the two routes that matter. The server keeps the request until its
+answer would be different (`docs/phone.md`, "News arrives by itself").
+
+**Not chosen:** a WebSocket or server-sent events. The server is hand-written HTTP with one
+thread per connection and no dependency; both would add a second protocol and their own
+reconnection, for the same half second the daemon's tick already takes.
+
+**Would change if:** the phone has to show an agent's text as it is written.
+
+## The phone asks the agent to merge
+
+**Problem:** the phone shows a pull request with its checks, and merging is the next thing to do.
+
+**Decision:** "Integrar" sends the session a message asking it to merge if the checks pass and
+there are no conflicts. Hangar runs no `gh pr merge` for the phone.
+
+**Not chosen:** a merge route on the server. It would give a lost phone the power to change a
+main branch directly, and Hangar would need each repository's own merge rules, which the agent
+already follows.
+
 ## GTK4 and VTE instead of gpui
 
 **Problem:** the first version used gpui, Zed's UI framework, with the `gpui-terminal`
@@ -323,7 +348,8 @@ worktree has by definition and which prints the same `path:line:column:text` sha
 
 ## A bulk close asks about agents; a single close does not
 
-Right-clicking a tab offers closing it, the others, the ones to its right, or all of them.
+Right-clicking a tab offers its card's menu and, after it, closing the tab, the others, the
+ones to its right, or all of them. The closing entries go last because Enter runs the first one.
 Only the bulk answers ask, with three buttons: cancel, close only the views, or close
 everything including the named agents. Closing one tab is the tab that was clicked, so it
 needs no ceremony and matches its own ×. Closing "all" is the one that can end a Claude Code
@@ -1392,10 +1418,51 @@ and does not count. Afterwards it looks at the box again after 1, 2, 4
 and 8 seconds and presses Enter while the box still starts with the message
 (`chat::prompt::unsent`), but never while a `/` or `@` completion is open. `[Image #N]` and
 `[Pasted text #N]` marks the box held before the send are not counted, so his own draft is
-never submitted. When the box does not show the message within 5 seconds, or still holds it
-after three retries, no more Enter is pressed and that message's bubble says "No se pudo
+never submitted. When the box does not show the message within 60 seconds, or still holds it
+after every retry, no more Enter is pressed and that message's bubble says "No se pudo
 enviar: el mensaje quedó escrito en la terminal. Presiona Enter ahí o reintenta." A session
 with no screen attached keeps the fixed delay.
+
+A wait of 5 seconds gave up on a message of 12 KB with a 46-line paste and a picture that sat
+whole in the prompt, while the daemon took 2.5 to 4 seconds to answer one request. No Enter is
+pressed during the wait, so a long one costs nothing; the screen is read every 100 ms for
+5 seconds and every 500 ms after that.
+
+Before typing, the chat waits until Claude Code can take the message
+(`App::chat_type_when_ready`), reading the screen every 200 ms:
+
+- **The session is asleep.** The daemon drops what is typed into a session with no terminal,
+  so the message is typed once the session runs and shows its input box.
+- **A dialog took the box's place** (`chat::prompt::blocked`): the trust dialog, or a numbered
+  list with the pointer on a choice and no box under it. Words typed there would answer it.
+- **An earlier message of the same chat is still on its way.** Typed after it, both would go
+  out as one.
+
+The message waits up to 120 seconds for those. A screen that shows neither the box nor a dialog
+gets the message after 30 seconds of such screens, since it may be one this reading does not
+know, and Enter still waits for the box. A message behind a failed one that is still in the prompt is not
+typed at all.
+
+A message that was given up on keeps its bubble until it goes or he discards it, with the
+reason under it and three actions. The bubble also goes the moment the transcript shows a turn
+of his that holds the message, even one Claude Code took late or took typed twice, so a message
+that did go never stays marked as failed. "Reintentar" first checks the transcript for that
+turn and types nothing when it is there, then presses Enter again when the prompt still holds
+the message and types it again otherwise, "Copiar" puts his words and every long paste on the
+clipboard, and "Descartar" removes the bubble. The window's log gets one line per message given
+up on, with what the screen showed and none of his words.
+
+Before he is asked, a message that did not go is sent again on its own, up to three times,
+5, 15 and 45 seconds after each try failed (`AUTO_RETRIES`, `retry_wait`). Meanwhile its bubble
+says "no se pudo enviar todavía: reintentando…", the session stays attached and later messages
+wait behind it. Each try, his own "Reintentar" included, counts the clock's waits from that try,
+not from when he wrote the message: counted from the first, a retry of a message older than a
+few minutes was given up on by the next tick. Only after the last retry does the bubble show the
+reason and its three actions.
+
+A command a picker sends (`/model`, `/effort`), the retry of a failed request and a message
+spoken in voice mode go out alone (`App::chat_command`): what he is writing in the box, its
+long pastes and its attached files stay there.
 
 A picture attached to a message still goes as its own bracketed paste of its quoted path after
 the words, not inside one paste with them: Claude Code attaches a pasted path as a picture only
@@ -1409,6 +1476,29 @@ Claude Code that catches up late would read the extra Enters as more submits.
 
 **Would change if:** Claude Code changes how it draws its input box, or the daemon learns to
 tell the window when the program has read its input.
+
+## A dialog of the terminal itself is answered from the chat
+
+**Problem:** the chat drew a card only for what a call of the transcript explains: a
+permission, a question, a plan. A dialog Claude Code opens with no call behind it (the trust
+dialog of a new folder, a menu a command opened) showed only in the terminal, and the chat
+looked stuck until he opened it.
+
+**Decision:** when no call of the transcript explains the screen, the chat reads the terminal
+alone (`App::terminal_prompt`). A numbered list with the pointer on a choice and no input box
+under it shows as "La terminal pregunta" with its choices, and a click sends the choice's
+number, as for a question. The trust dialog gets its own card with "Confiar en la carpeta" and
+"No confiar": its digits do nothing, so the chat presses the down arrow, waits for a screen that
+changed and presses Enter only once the pointer is on the trusting option; "No confiar" sends
+Esc. A second click on the card within 6 seconds of a key is ignored, since the card stays until
+the next screen arrives and its Enter would land on the dialog that follows.
+
+**Not chosen:** pressing Enter after a choice's number, for menus that only move the pointer on
+a digit. Two permission prompts in a row carry the same key and words, and the Enter meant for
+the first could approve the second.
+
+**Would change if:** Claude Code opens dialogs with no numbered list often enough to need their
+own cards; today such a dialog holds messages back and is answered in the terminal.
 
 ## Files open with the system's program only when that cannot run them
 
@@ -1669,3 +1759,413 @@ language than the one chosen goes through the summarizer to be retold in it.
 
 **Would change if:** users mix languages within a session often enough that the last message
 is a poor guide.
+
+## A view of several projects keeps its first project where older readers look
+
+**Problem:** the project filter chose one project, saved as `project` in `config.json` and in
+every saved view. The filter now takes several, and the GTK window, the phone and a `hangar`
+built before the change all read that one field.
+
+**Decision:** `project` stays the first chosen project and a new `more_projects` holds the
+others (`ViewRecord::chosen_projects` joins them). A filter of one project is written as
+before, and an older reader shows the first project of a view that chose several: fewer
+sessions than the view holds, never the sessions of a project the view left out. A view is
+named by all of its projects: `control::allowed` refuses a filter, a save or a delete that
+names a project of another account, and the daemon deletes only the view whose projects are
+exactly the ones named, so an agent cannot reach a view that also shows the other account's
+projects through its first one.
+
+**Not chosen:** replacing `project` with a list, which an older reader would read as no
+project filter and so show every project; a list beside an untouched `project`, with the first
+project in both, which lets the two disagree.
+
+**Would change if:** the GTK window and the phone read `more_projects`, after which one list
+would do.
+
+## The Claude account folders come from the accounts file
+
+Transcripts, skills and commands are looked for in the personal folder `~/.claude` and in the
+folder of each profile `~/.claude-accounts.json` names (`accounts::config_dirs`). The file is
+read once per process, so a profile added or renamed there is seen after Hangar restarts. A
+trial profile keeps its copies of transcripts in one folder per account, named as the
+account's folder without its dot.
+
+**Not chosen:** the fixed pair `~/.claude` and `~/.claude-work`, which stopped finding every
+conversation of the second account the day its folder was renamed; scanning the home folder for
+`.claude-*`, which also finds folders that are not accounts (`~/.claude-sync`) and finds an
+account twice when a link points at it.
+
+**Would change if:** sessions are started with a `CLAUDE_CONFIG_DIR` the file does not name,
+after which the folders of the live sessions would have to be added.
+
+## The header's buttons wait in menus that name each action
+
+The pane header held some seventeen icon buttons: the session's views, the programs outside
+Hangar, the layout and, in a conversation, up, down, search, the end, media, rails, subagents
+and the two folds. Below 1280 px of pane they folded behind "⋯" and an icon alone did not say
+what it did.
+
+- They are grouped by what they are about into three header menus, "Código", "Vista" and
+  "Conversación" (`app/header_menu.rs`). A menu is a popover under its button whose rows show
+  the icon, the name and the shortcut, and it closes on a pick, a click outside or Esc.
+- The conversation's search and "Ir al final" lost their buttons: Ctrl+F and End do the same,
+  and the pill over the list still goes to the end.
+- Only the narrow pane folds now; `FULL_HEADER_WIDTH` went with the fold it decided.
+
+**Not chosen:** one menu with every action. A list of fifteen rows is slower to read than three
+short ones whose button already says where to look.
+
+## A task's pull requests are one tab, read inside Hangar as a diff
+
+A ticket often spreads over several sessions and repositories, and its pull requests showed
+only one at a time: the branch's on its card, the others as links in "En esta conversación".
+The header's pull request button opens the session's Pull requests tab
+(`hangar-next/src/app/task_prs.rs`), a tab like Artifacts because titles are long and each pull
+request carries its author, branches, size, last change, review and checks. It groups them
+into the ones the session opened, its branch's, the ones its agent named and the ones of the
+task's other sessions (`hangar-core/src/task_prs.rs`).
+
+- **What counts as the task's.** A pull request the session opened, its branch's, one its
+  agent wrote in its own reply, and one attached with `hangar link`. A pull request that only
+  appeared in a tool's output (a `gh pr list`, a file the agent read) does not count: one
+  session listed 107 that way. Sessions share a task through their worktree only when it is on
+  a branch of its own; a folder on `main`, `development` or no branch is shared by every task.
+- **Where the details come from.** hangard asks `gh pr view` for `author`, `headRefName`,
+  `baseRefName`, `additions`, `deletions`, `changedFiles`, `reviewDecision` and `updatedAt`
+  with the title, and once more for merged pull requests stored before it asked for them.
+- A click opens the page in the browser. "Ver cambios" opens the branch's whole diff in the
+  code view of the session that has it checked out, which is the pull request's content
+  without leaving Hangar.
+
+**Not chosen:** GitHub's page inside the artifact viewer. That WebView2 loads only claude.ai
+pages on purpose, shares the claude.ai sign-in, and would need a second sign-in to GitHub.
+**Not chosen yet:** `gh search prs <ticket>` to find pull requests no session names; it is one
+network call per ticket and the list already covers the sessions Hangar runs.
+
+## The artifact page hands Ctrl+B and Ctrl+K back to the window
+
+The artifact viewer's page is a WebView2 in its own popup window. Once clicked it holds the
+keyboard, so Ctrl+B and Ctrl+K went to the page and the session list or Ctrl+K's box did not
+open. A script the webview loads with every page catches those two chords before the page and
+posts them to Hangar (`artifacts/web.rs`, `page_key`), which takes the keyboard back and runs
+the action. Only those two messages map to an action, so a page cannot run anything else.
+
+The code view keeps Ctrl+B for its own side panel, as VS Code does.
+
+## A pasted pull request in Ctrl+K says which session owns it
+
+Pasting a pull request's link in Ctrl+K lists every session that holds it. Sessions of one
+ticket often all name the same pull request, so the list read as if each had it as its own.
+Each row now says "PR de su rama" for the session whose branch it is, which comes first, or
+"nombrado en su conversación" for the rest. A session's branch pull request finds it even when
+its conversation never named it. A pull request opened from another repository's checkout has
+no owning session in Hangar, so every row says it was named.
+
+## The Artifacts view says which artifacts the session published
+
+An artifact another session published showed in the same list as this session's own, because
+`artifacts::Store::shared` copies the publisher's title, copy and dates into every session that
+names it. The scanner marks `created` on what the session's own `Artifact` publish call made,
+and `Store::shared` clears that mark on what it copies, so the view splits "Publicados en esta
+sesión" from "Nombrados en la conversación".
+
+## A pull request a session opened is that session's own
+
+Agents often open pull requests from a checkout of another repository, so the branch of the
+session's worktree has none and Hangar showed them only as mentions. Claude Code writes
+`toolUseResult.gitOperation.pr` with `"action": "created"` after a `gh pr create`; hangard reads
+it while scanning the transcript and marks that link `created` (scan version 5, so every
+transcript is read again once). The card shows it when its branch has no pull request, the task's
+list says "abierto en esta sesión", and Ctrl+K says "abierto aquí" and puts that session first.
+
+## Extra windows share hangard and keep their own state folder
+
+A second window of the same profile lets one window follow one project and another a second
+one. hangard already serves several clients, so an extra window is one more client: no second
+daemon and no copy of the sessions. `hangar-next --window <name>` (what "Nueva ventana" starts,
+with the first name from 2 to 9 no open window holds) keeps its layout, its code view state,
+its crash marks and its lock in `state/hangar-next/windows/<name>`, and its session filter in
+its own `window.json` instead of `config.json`, so neither window rewrites the other's. The
+marks, drafts and events seen stay shared, because they describe sessions, not a window.
+
+- **Cost.** An extra window does not ask `gh` every 90 s, since hangard asks for every session
+  already. Toasts go to the window whose filter shows the session (see "Hangar plays its own
+  chime and lights its taskbar button").
+- **Taskbar.** Windows groups windows by AppUserModelID; an extra window names its own,
+  `dev.keven.Hangar.window.<name>`, so it gets its own button, and its title starts with
+  "Hangar <name>".
+- **A letter per window.** A window can carry one letter or digit, drawn with a built-in 5x7
+  pixel font into a circle over the logo, so two windows differ in the taskbar and Alt+Tab
+  without an icon file per window. An extra window also sets its AppUserModelID, relaunch
+  command, name and `icon.ico` on its HWND through COM, because Windows otherwise pins the
+  program itself and a pinned button would open the first window. Windows with a letter are
+  the ones he keeps, so the first window reopens them when it starts.
+- **Not chosen yet:** routing `hangar show`, `open`, `filter` and `shot` to a chosen window.
+  The protocol has no window id, so hangard sends them to the window that connected last.
+
+## An unsent message is kept on disk
+
+Closing Hangar, a crash or a restart of the window used to lose what was typed, attached or
+pasted in a conversation's box. The window now writes the box to
+`state/hangar-next/chat-draft/<session>.json` whenever it changes (off the window's thread)
+and puts it back the first time the conversation opens in a window. Attached files are
+already copies under the state folder, so the draft keeps their paths and drops the ones that
+were deleted. The file is per session, not per window, so a second window shows the same
+draft; if both edit it, the last change wins. Sending or clearing the box deletes the file.
+
+## Hangar plays its own chime and lights its taskbar button
+
+A session that needs the user played the system's notification sound, the same one every
+program uses, and left no trace once the toast faded. The window now synthesizes a two-note
+WAV in memory and plays it with `PlaySoundW`, with the toast's own sound turned off, so no
+sound file ships with Hangar. It also calls `FlashWindowEx` with `FLASHW_TIMERNOFG`, which
+keeps the button highlighted until the window comes forward, the way chat apps do. Each window
+does this for the sessions its own filter shows: the first open extra window by name whose
+filter shows a session tells about it, and the first window tells about every session no
+extra window shows, so a session is never told twice and never left silent. A toast's click
+reaches the process that showed it, so it opens the session in that window.
+
+## Selecting text in the chat only selects it
+
+A selection showed "Citar en la respuesta" above the box, and the button got in the way every
+time he selected text to copy it. It is gone; "Responder" under an answer still quotes the
+whole answer into the box.
+## An agent shows its work as a presentation over the whole window
+
+`hangar present` opens a layer that covers the window, one slide at a time, instead of a
+panel beside the conversation. The user asks to be shown something and stops working on
+anything else while he looks, so the slide gets all the room, and arrows are enough to go
+through it. The deck is built by the command line, so a mistake is the agent's error to fix and
+the window never reads a deck file itself.
+
+**Not chosen:** a side panel, which leaves a video or a page at a third of the window; any web
+address inside the window, which would turn the webview into a browser an agent can point
+anywhere, so only claude.ai pages embed, as in the artifact viewer.
+
+**Would change if:** the user wants to keep working while a presentation stays on screen,
+after which it could live in a pane tab like the artifact viewer.
+
+## The chat keeps the turn he reads still while turns arrive below it
+
+The chat list stays anchored to its end, so loading older turns above him never moves it, and
+the app scrolls by the height that changed below the turn at the top of the list whenever he is
+away from the end. Without that, every turn that arrived, and every card that grew or folded
+below him, shifted what he was reading by its height.
+
+**Not chosen:** anchoring the list to its top, which would move it on every page of older turns
+and stop following the end; measuring the change from the list's whole height, which cannot
+tell a page loaded above from a turn added below.
+
+**Would change if:** iced's scrollable learns to keep a child in place by itself, as the
+browser's `overflow-anchor` does.
+
+## The reply to a finished background task shows as one line
+
+When a subagent or a background command finishes, Claude Code writes a `<task-notification>`
+into the conversation and the agent answers it in a turn of its own. That answer used to show
+as a full message between the user's own messages, took the "📍 Estado" line of the session,
+and folded back the message the user was reading. The chat now folds every agent turn that
+answers a notification down to its first line, leaves the estado and the open message to the
+user's own conversation, and keeps the notice row above it, so he still sees what finished and
+can open the reply with a click. The global agent instructions ask for that first line to carry
+the result and its link.
+
+**Not chosen:** running the work in a separate Hangar session, which keeps the main agent from
+knowing the result; hiding the reply, which would lose the link to what was made.
+
+**Would change if:** Claude Code stops answering task notifications with a turn of its own.
+
+## A new worktree takes a checkout made ahead of time
+
+Making a worktree used to wait for a `git fetch` (1 to 2 s) and then for git to write every
+file of the repository, 8.3 s for a large web repository on Windows. After the
+first worktree of a repository, the daemon now keeps one spare checkout of it in
+`<workspaces_dir>/.hangar-spares/<repo>`, detached on the default branch. A new worktree on a
+new branch moves that folder into place and switches it to the branch, which writes only the
+files the default branch changed since (0.8 s for the same repository), and the daemon makes
+the next spare in the background.
+Every 5 minutes the daemon fetches each repository that has a spare and moves the spare to the
+newest default branch, so a worktree starts from a base at most that old. Hangar's lists of
+worktrees leave the spares out.
+
+**Not chosen:** opening the session before the worktree exists, which would start Claude Code
+in a folder that is not there yet; fetching in the background only, which saves the 1 to 2 s
+of the fetch but not the checkout; asking the user to exclude the workspaces folder from
+Defender, which leaves it unscanned.
+
+**Would change if:** a base up to 5 minutes old causes conflicts often enough to matter, or the
+extra checkout per repository costs too much disk.
+
+## The chat reports its scroll only after it leaves the drawn margin
+
+Every message the chat list published while scrolling rebuilt and laid out the whole window,
+about 9 times per wheel notch, and the list drew 900 px of turns on each side. The list now
+draws 300 px beyond the viewport and holds its position reports until it has moved 100 px, or
+changed size, or crossed an offset the window reacts to; the newest held report goes out 120 ms
+after the scroll stops. `Smooth` (`chat/smooth.rs`) does the holding for any message its
+`judge` marks as waitable. Numbers are in `performance.md`.
+
+The window also stops asking for the integrated GPU, presents in mailbox mode on Windows,
+draws without multisampling and runs at above normal priority, so a build that loads the
+machine delays it less.
+
+**Not chosen:** iced's `lazy` around the turns, because it needs elements that own their data
+(`Element<'static>`) and the turn views borrow the app's state throughout; priority class high,
+which can starve the system when the window spins; keeping multisampling, which nothing in the
+window needs except canvas edges.
+
+**Would change if:** held reports make the "more below" pill or paging late enough to notice,
+or the discrete GPU's power draw bothers a laptop user more than the frame time helps (set
+`WGPU_POWER_PREF=low`).
+
+## A terminal paints a row again only when its cells changed
+
+**Problem:** scrolling a terminal's history while its program printed, and gliding through it,
+painted every row band of the grid on the CPU each frame. alacritty marks the whole screen
+damaged whenever its output scrolls, also while the view stays still in the history, so the
+window rebuilt and painted all rows; and a touchpad or a wheel glide part way through a row
+drew the rows moved by that part into the cached bands, so each glide frame painted them all.
+
+**Decision:** two changes, measured in `docs/performance.md`.
+
+- `Screen::update` compares each row it rebuilds with the row the view holds and reports
+  only the rows whose cells differ. It does not trust alacritty's damage to say what changed,
+  only to say what surely did not, so an alternate screen, a palette change or a selection is
+  caught by its cells with no special case.
+- The pane draws through its own widget, `terminal_view::Terminal`, which runs the canvas
+  program's events unchanged and draws the cached bands moved by the part of a row, inside a
+  layer that clips them to the pane. The row coming into view and the cursor and marks are
+  drawn each frame; the scrollbar gets its own layer so it stays over the moved rows. Each
+  band is still drawn at one place per frame, so the rule in "A terminal grid keeps one
+  drawing per pane" holds.
+
+**Not chosen yet:** a custom iced `shader` widget that keeps the glyphs in a GPU atlas and
+draws the grid in one instanced pass, as Alacritty, WezTerm and Zed do. It is the step that
+removes the remaining cost, a band painted again on the glide frames that cross a whole row
+and the text prepared again on the GPU for every band that moved. The plan:
+
+1. A `shader::Primitive` per pane holding a buffer of cells (position, glyph id, colours,
+   flags) for the rows on screen, written only for the rows `Screen::update` reports.
+2. A glyph atlas filled by rasterizing with the `cosmic-text` swash cache iced already
+   ships, keyed by character, font and style, so wide characters and the symbol font keep
+   their columns.
+3. One instanced draw for the backgrounds and one for the glyphs, with the part of a row as
+   a uniform, so a glide moves the whole grid with no new upload.
+4. Underlines, the cursor and the marks stay in the canvas layer drawn over it.
+
+It is several hundred lines with its own WGSL and needs a manual check on both GPUs, so it is
+a task of its own.
+
+**Not chosen:** a canvas cache per row, kept by the row's cells in one glyph atlas group and
+drawn at the row's new line when output scrolls, so only rows with new cells shape text. It
+was measured on 2026-12-22 (`perf_terminal_under_load`, `docs/performance.md`): the rows
+painted fell from 8 to 40 a frame to 1 to 6, but the GPU time of the changed layers went up for
+Claude Code's subagents and diffs, because each moved row is one more text upload prepared
+again and one more mesh. Text shaping was not the cost the bands paid.
+
+**Would change if:** the GPU text preparation turns out to dominate a glide frame in a
+measurement with the GPU included, which makes the atlas the next change.
+
+## Hangar trusts the folders it made in Claude Code's config before starting it
+
+**Problem:** a new worktree or free chat still opened on Claude Code's "trust this folder"
+question. The daemon answered it by reading the screen: it waited for the dialog to draw, saw it
+on its next 500 ms tick, pressed the down arrow, waited 1.2 s for the redraw and pressed Enter,
+so every new session lost about 2 to 3 s and showed the question to the user meanwhile.
+
+**Decision:** before Claude Code starts in a folder Hangar made (`control::made_by_hangar`), the
+daemon sets `projects["<folder>"].hasTrustDialogAccepted` to `true` in that account's Claude
+Code config: `~/.claude.json` for the personal account, `<config folder>/.claude.json` for
+another, every account's when the wrapper is still to ask which. Claude Code's own "workspace
+has not been trusted" message names this field as the way to trust a folder by hand, and the
+worktrees Orca made already have entries that hold only this field. The folder's own entry is
+written, never a parent's: Claude Code hides the dialog under a trusted parent but still drops
+the folder's project settings, which it looks up by exact path. Claude Code rewrites that file
+whole while it runs, so Hangar reads it, changes the one field, writes its own temporary file
+and renames it into place only if the file still holds what it read, starting over up to three
+times; a file already trusted is not touched. The screen answer stays as the fallback, and the
+follows that run it now look every 100 ms instead of every 500 ms.
+
+This reverses "Writing the folder into Claude Code's trust list in `~/.claude.json` was not
+chosen" in the entry on the account question.
+
+**Not chosen:** trusting the workspaces and chats folders once, which writes the file less often
+but leaves each worktree's project settings ignored; a lock shared with Claude Code, whose
+locking is not documented.
+
+**Would change if:** Claude Code gains a flag or setting to trust a folder at launch, or moves
+the trust record out of `.claude.json`.
+
+## The daemon writes its logs and lists on a thread of its own
+
+**Problem:** `hangard.log` showed the tick's publish step at a median of 79 ms and peaks of 6.9
+to 9.9 s, once 36.8 s; meanwhile the window saw Claude Code's screen late and chat sends timed
+out. Every client request and the tick wait for the daemon's one state lock, and several things
+did disk work under it: each event rewrote `events.json` (139 KB) with a flush to disk, the
+links pass rewrote `links.json` (292 KB), each survey read two hook files per session, and the
+phone view listed the chats folders and locked every terminal's grid. `publish` also wrote
+`sessions.json` before telling the clients, and told them nothing when the write failed. On a
+machine whose disk is busy with builds, one flush can take seconds.
+
+**Decision:** those reads happen before the lock is taken, and `events.json`, `links.json` and
+`sessions.json` are handed as bytes to one writer thread (`hangard/src/saves.rs`) that keeps
+only the newest bytes of each file; the clients hear of a change whatever the disk does. A stop
+waits for the writer. To find the next stall, the state lock logs any hold or wait over 500 ms
+with the place that took it, and a tick over 1 s is logged at once with its slow parts.
+
+**Not chosen:** writing `config.json` on that thread too. Requests answer only after the
+session list is on disk, the e2e tests read it right after the answer, and a daemon killed
+between the answer and the write would lose a session; it stays a flushed write under the lock
+until the lock log shows it holding for long.
+
+**Would change if:** the lock log names `persist` as a slow holder, or the event log has to
+survive a crash to the last event.
+
+## A key is written to its terminal before the daemon notes it
+
+**Problem:** every key a window sent took the daemon's state lock to find its terminal and
+note who typed, before it was written to the program. The tick holds that lock while it
+surveys every session and while it saves `config.json`, and the log of the installed daemon
+shows ticks of seconds. A key then waited with every key behind it on the same connection.
+
+**Decision:** each connection keeps the terminals it typed into (`hangard/src/typing.rs`),
+by weak reference, and writes a key there at once. Only the first key to a session, or the
+first after its program ended, looks the terminal up under the lock. Noting the key (the
+typist, the terminal's size, the turn being typed) runs on a thread of the connection's own,
+in order, and the connection waits for it before it drops the client.
+
+**Cost:** when a second window starts typing into a session, the terminal takes that
+window's size just after the key instead of just before it.
+
+**Would change if:** the state lock is split so the sessions' terminals have one of their own.
+
+## The echo of a key skips the window's output pace
+
+**Problem:** the window hands terminal output to its update at most once per frame of the
+screen (`link::FRAME` and `PACE_US`), so a session streaming output costs one update per
+frame. An echo that arrived just after a batch waited out that pace, up to a frame (16.7 ms at
+60 Hz), before the update even saw it.
+
+**Decision:** the client marks a screen typed into and reports its first output after that
+(`hangar_client::Echoes`). The pace waits on it, so that output goes in a batch at once. Only
+one output per key ends a wait, so a flood still costs one update per frame.
+
+**Would change if:** iced draws a frame without a full update, letting output reach the
+screen without going through the update loop.
+
+## The daemon takes the agents off Windows' power throttling
+
+**Problem:** Windows treats a program with no window of its own as background work and runs it on
+the efficiency cores. On a laptop with 12 fast logical processors and 4 slow ones, measured on
+2026-12-23, the 4 were at 100% and the others under 25% while 13 agents and 4 dev servers
+worked. A busy loop with no window got 16 to 27% of a core, and 92 to 99% off throttling.
+
+**Decision:** `hangard/src/speed.rs` looks at the processes every 250 ms and takes each new one
+under the daemon, the window or Portless Studio off throttling with `SetProcessInformation`. A
+program that chose its own throttling keeps it. The setting is not inherited, so the tree is
+followed instead of set once.
+
+**Cost:** background work draws more power, also on battery. A command shorter than the look
+may finish throttled.
+
+**Would change if:** Windows lets a parent or a job pass the setting on to what it starts.

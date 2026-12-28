@@ -11,6 +11,15 @@ export function age(ms: number, lang: Lang = 'es'): string {
   return Math.round(h / 24) + ' d';
 }
 
+/** How long something takes, to the minute: "3 h 12 min". */
+export function span(ms: number): string {
+  const minutes = Math.floor(Math.max(0, ms) / 60_000);
+  if (minutes < 1) return '< 1 min';
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return [h ? h + ' h' : '', m ? m + ' min' : ''].filter(Boolean).join(' ');
+}
+
 /** The hour a turn was written, with the day when it was not today. */
 export function clock(at: string, lang: Lang = 'es', now: Date = new Date()): string {
   const when = new Date(at);

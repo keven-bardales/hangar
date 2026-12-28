@@ -1,7 +1,8 @@
 //! What starts `hangard` at sign-in on Windows: it runs `hangard.exe`, next to it, with a console
-//! nobody sees, and keeps what the daemon prints in `<state>/hangard.log`. `hangard` stays a
-//! console program, so `hangard stop` and `hangard import` print in a terminal and the programs
-//! the daemon runs share its hidden console instead of each opening a window.
+//! nobody sees, and keeps what the daemon prints in `<state>/hangard.log`, the previous run's in
+//! `hangard.log.1`. `hangard` stays a console program, so `hangard stop` and `hangard import`
+//! print in a terminal and the programs the daemon runs share its hidden console instead of each
+//! opening a window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::PathBuf;
@@ -12,6 +13,15 @@ fn state_for(args: &[String]) -> PathBuf {
     let profile = profile.filter(|dir| !dir.is_empty()).map(PathBuf::from);
     let profile = profile.map(|dir| std::path::absolute(&dir).unwrap_or(dir));
     hangar_core::config::roots(profile.as_deref()).state
+}
+
+/// This run's empty log in `state`, after the last run's is moved to `hangard.log.1`: a
+/// stall seen before a restart is still there to read after it.
+fn open_log(state: &std::path::Path) -> Option<std::fs::File> {
+    let log = state.join("hangard.log");
+    // Nothing to keep the first time, and a failed move only loses the old log.
+    let _ = std::fs::rename(&log, state.join("hangard.log.1"));
+    std::fs::File::create(log).ok()
 }
 
 fn main() -> std::process::ExitCode {
@@ -28,7 +38,7 @@ fn main() -> std::process::ExitCode {
     }
     let state = state_for(&args);
     if std::fs::create_dir_all(&state).is_ok()
-        && let Ok(log) = std::fs::File::create(state.join("hangard.log"))
+        && let Some(log) = open_log(&state)
     {
         if let Ok(copy) = log.try_clone() {
             command.stdout(copy);
@@ -44,6 +54,22 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_previous_log_is_kept_as_log_1_and_the_new_one_starts_empty() {
+        let dir = std::env::temp_dir().join(format!("hangardw-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hangard.log.1"), "oldest").unwrap();
+        std::fs::write(dir.join("hangard.log"), "slow tick").unwrap();
+        let log = open_log(&dir);
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let (kept, fresh) = (read("hangard.log.1"), read("hangard.log"));
+        drop(log);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, "slow tick", "the last run's log is kept");
+        assert_eq!(fresh, "", "this run's log starts empty");
+    }
 
     #[test]
     fn the_log_goes_to_the_state_folder_the_daemon_serves() {

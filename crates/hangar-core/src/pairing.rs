@@ -327,6 +327,7 @@ mod tests {
             token_sha256: token_hash("abc"),
             created: 1,
             last_seen: 1,
+            lock: None,
         }];
         assert_eq!(device_of(&devices, "abc").map(|d| d.id.as_str()), Some("d1"));
         assert!(device_of(&devices, "abd").is_none());

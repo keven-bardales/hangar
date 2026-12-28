@@ -85,7 +85,11 @@
 //!    attached to one session, the terminal takes the size of the last one that typed in it,
 //!    and every client attached to it hears the new size in a [`DaemonMessage::Resized`]: a
 //!    client resizes its own emulator to it, so its grid keeps matching the daemon's even when
-//!    its window shows another size.
+//!    its window shows another size. A `Resize` the terminal does not take, because another
+//!    client typed last or the terminal already has that size, is answered with
+//!    [`DaemonMessage::Redraw`] at the terminal's size and a fresh snapshot: a client resizes
+//!    its own emulator before the daemon hears the size, and that grid would otherwise keep
+//!    the shape the program never drew for.
 //! 5. Closing the connection detaches everything. Every program keeps running in the daemon.
 //!    A client that is done but whose process goes on sends [`ClientMessage::Goodbye`]: the
 //!    daemon then closes its end, which is what ends a read blocked on the socket.
@@ -478,6 +482,11 @@ pub enum ClientMessage {
     ///   Without it the account is left to the wrapper's question, or on Windows to the folder.
     ///
     /// Exactly one of the three; `folder` is left empty for the other two.
+    ///
+    /// In a `folder` or a new worktree, `account` runs the session on that profile whatever
+    /// the folder rules say, and the daemon records it so the session wakes on it later; an
+    /// unknown profile is refused before anything is made. Without it the session starts as
+    /// before.
     ///
     /// `run` picks what the session runs instead of the configured agent command (`command`
     /// in `config.json`): `"shell"` an empty terminal, or a known agent's program, `"claude"`,

@@ -4,17 +4,23 @@
 mod agent;
 mod code;
 mod config_watch;
+mod crews;
 mod daemon;
 mod events;
 mod files;
 mod guard;
+mod held;
 mod live;
 mod outbox;
 mod phone;
 mod render;
 mod runs;
+mod saves;
 mod server;
+#[cfg(windows)]
+mod speed;
 mod titles;
+mod typing;
 
 use hangar_core::config::{self, Config};
 use hangar_proto::{
@@ -184,6 +190,15 @@ fn run(profile: Option<PathBuf>) -> anyhow::Result<()> {
             std::thread::sleep(files::TICK);
         }
     });
+    // Its own loop, the only caller of `drive_follows`, so a session's follows never run twice
+    // at once; with nothing starting it returns at once.
+    let following = daemon.clone();
+    files::background("follows", move || {
+        loop {
+            following.drive_follows();
+            std::thread::sleep(files::FOLLOW_TICK);
+        }
+    });
     let scanning = daemon.clone();
     files::background("git", move || {
         loop {
@@ -210,12 +225,16 @@ fn run(profile: Option<PathBuf>) -> anyhow::Result<()> {
     files::background("pull requests", move || files::look_up_prs(&looking));
     let reading = daemon.clone();
     files::background("links", move || titles::keep_reading(&reading));
+    let sparing = daemon.clone();
+    files::background("spares", move || files::keep_spares(&sparing));
     let watching = daemon.clone();
     files::background("runs", move || runs::keep_watching(&watching));
     let routing = daemon.clone();
     files::background("servers", move || files::read_servers(&routing));
     let editing = daemon.clone();
     files::background("config", move || config_watch::keep_watching(&editing));
+    #[cfg(windows)]
+    files::background("speed", speed::keep_fast);
     server::serve_all(daemon, listeners)?;
     Ok(())
 }

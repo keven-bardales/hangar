@@ -55,10 +55,14 @@ impl Titles {
         }
     }
 
+    /// Hands the titles to the writer thread, since they are saved under the state's lock.
     fn save(&self) {
         let path = self.state.join(artifacts::STORE_FILE);
-        if let Err(e) = std::fs::create_dir_all(&self.state).and_then(|_| self.store.save(&path)) {
-            eprintln!("hangard: could not save the link titles to {}: {e}", path.display());
+        match serde_json::to_vec(&self.store) {
+            Ok(bytes) => crate::saves::queue(path, bytes, crate::saves::Flush::Durable),
+            Err(e) => {
+                eprintln!("hangard: could not save the link titles to {}: {e}", path.display())
+            }
         }
     }
 }
@@ -141,7 +145,7 @@ pub fn refresh(daemon: &Daemon) {
 /// [`GH_REFRESH`]. Returns whether anything was added.
 fn look_up_github_titles(daemon: &Daemon) -> bool {
     let now = Instant::now();
-    let wanted: Vec<(String, String, Option<Option<LinkInfo>>)> = {
+    let mut wanted: Vec<(Rank, String, String, Option<Option<LinkInfo>>)> = {
         let inner = daemon.lock();
         let mut wanted = Vec::new();
         for entry in &inner.sessions {
@@ -163,14 +167,25 @@ fn look_up_github_titles(daemon: &Daemon) -> bool {
                 let known = asked
                     .filter(|(at, _)| now.duration_since(*at) < GH_REFRESH)
                     .map(|(_, answer)| answer.clone());
-                wanted.push((id.clone(), link.canonical, known));
+                let own = links.attached.contains(url)
+                    || inner
+                        .titles
+                        .store
+                        .info(id)
+                        .iter()
+                        .any(|i| i.url == link.canonical && (i.created || i.said));
+                let rank = Rank { refresh: stored.is_some(), mentioned_only: !own };
+                wanted.push((rank, id.clone(), link.canonical, known));
             }
         }
         wanted
     };
+    // With hundreds of links the per-pass budget never reaches the end of the list, so what a
+    // session opened or named is asked first, and links never answered before refreshes.
+    wanted.sort_by_key(|(rank, ..)| *rank);
     let mut asked = 0;
     let mut added = false;
-    for (id, url, known) in wanted {
+    for (_, id, url, known) in wanted {
         let answer = match known {
             Some(answer) => answer,
             None if asked < GH_PER_PASS => {
@@ -197,8 +212,20 @@ fn wants_gh(stored: Option<&LinkInfo>, asked: Option<Duration>) -> bool {
         // Asked this run with no title to give: not again until the refresh.
         return asked.is_none_or(|ago| ago >= GH_REFRESH);
     };
-    let settled = matches!(stored.state.as_deref(), Some("merged" | "closed"));
+    // A pull request answered before its author and branches were asked is asked once more.
+    let pr = session_links::parse(&stored.url).is_some_and(|l| l.kind == Kind::PullRequest);
+    let settled = matches!(stored.state.as_deref(), Some("merged" | "closed"))
+        && (!pr || stored.pr.is_some());
     !settled && asked.is_none_or(|ago| ago >= GH_REFRESH)
+}
+
+/// Which links `gh` is asked about first: lower comes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank {
+    /// It was answered before and is only being refreshed.
+    refresh: bool,
+    /// It only showed up in the conversation's tool output, not opened, named or attached.
+    mentioned_only: bool,
 }
 
 /// The title, state and checks of a pull request or issue, asked of each `gh` account until
@@ -381,6 +408,7 @@ mod tests {
             title: Some("Fix".into()),
             source: SOURCE_GH.into(),
             state: state.map(str::to_string),
+            pr: Some(Default::default()),
             ..LinkInfo::default()
         }
     }
@@ -397,6 +425,20 @@ mod tests {
         assert!(wants_gh(Some(&gh(Some("draft"))), None), "first pass after a restart");
         assert!(!wants_gh(Some(&gh(Some("merged"))), None), "merged is final");
         assert!(!wants_gh(Some(&gh(Some("closed"))), stale));
+        let without_author = LinkInfo { pr: None, ..gh(Some("merged")) };
+        assert!(wants_gh(Some(&without_author), None), "merged, but asked before authors");
+    }
+
+    #[test]
+    fn a_never_answered_link_the_session_opened_goes_first() {
+        let rank = |refresh, mentioned_only| Rank { refresh, mentioned_only };
+        let mut ranks =
+            vec![rank(true, true), rank(false, true), rank(true, false), rank(false, false)];
+        ranks.sort();
+        assert_eq!(
+            ranks,
+            [rank(false, false), rank(false, true), rank(true, false), rank(true, true)]
+        );
     }
 
     #[test]

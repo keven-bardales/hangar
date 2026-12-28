@@ -64,6 +64,14 @@ pub struct Thread {
     pub unfolded: HashSet<TurnId>,
     /// Turns folded down to their head line.
     pub collapsed: HashSet<TurnId>,
+    /// The last message, as [`Thread::open_last`] last saw it.
+    last_seen: Option<TurnId>,
+    /// Whether that message was opened for him and he has not touched its fold since, so it
+    /// folds back once a newer one takes its place.
+    opened_for_him: bool,
+    /// Replies to a finished background task already folded once, so a poll does not fold
+    /// again what he opened.
+    notice_replies: HashSet<TurnId>,
     /// Inline previews opened, by turn and step.
     pub open_previews: HashSet<(TurnId, usize)>,
     /// Long code blocks shown whole, by turn and block.
@@ -123,6 +131,11 @@ impl Thread {
         }
     }
 
+    /// Changes whenever a turn arrives, goes, opens or closes, or changes height.
+    pub fn version(&self) -> (u64, usize, usize, usize, usize) {
+        self.items_key()
+    }
+
     fn items_key(&self) -> (u64, usize, usize, usize, usize) {
         let lengths = (self.turns.len(), self.heights.len(), self.tools_heights.len());
         (self.generation, lengths.0, lengths.1, lengths.2, self.open_tools.len())
@@ -150,7 +163,10 @@ impl Thread {
             self.open_code.clear();
             self.nowrap_code.clear();
             self.unfolded.clear();
+            self.last_seen = None;
+            self.opened_for_him = false;
             self.collapsed.clear();
+            self.notice_replies.clear();
             self.open_tools.clear();
             self.tools_heights.clear();
         }
@@ -182,6 +198,59 @@ impl Thread {
         }
         self.at_start = update.at_start;
         self.loaded = true;
+        self.fold_notice_replies();
+        self.open_last();
+    }
+
+    /// Folds the agent's answer to a finished subagent or background command to its first
+    /// line, so it does not push aside the conversation he is having; the notice row above it
+    /// still tells him it finished.
+    fn fold_notice_replies(&mut self) {
+        // One pass: a stretch of agent turns answers a notice when the turn before it is one.
+        let mut after_notice = false;
+        let mut fold = Vec::new();
+        for view in &self.turns {
+            if !agent(view) {
+                after_notice =
+                    matches!(view.harness, Some(hangar_chat::Harness::TaskNotification(_)));
+                continue;
+            }
+            if after_notice
+                && !view.turn.text.trim().is_empty()
+                && !self.notice_replies.contains(&view.id)
+            {
+                fold.push(view.id);
+            }
+        }
+        for id in fold {
+            self.notice_replies.insert(id);
+            self.collapsed.insert(id);
+            self.heights.remove(&id);
+        }
+    }
+
+    /// Shows the last message whole, since it is the one he reads, and folds back the one it
+    /// replaced unless he folded or opened it himself.
+    fn open_last(&mut self) {
+        let last = self
+            .last_said()
+            .map(|at| &self.turns[at])
+            .filter(|t| !t.folded.is_empty())
+            .map(|t| t.id);
+        if last == self.last_seen {
+            return;
+        }
+        if let Some(old) = self.last_seen
+            && self.opened_for_him
+            && self.unfolded.remove(&old)
+        {
+            self.heights.remove(&old);
+        }
+        self.last_seen = last;
+        self.opened_for_him = last.is_some_and(|id| self.unfolded.insert(id));
+        if let Some(id) = last {
+            self.heights.remove(&id);
+        }
     }
 
     pub fn index_of(&self, id: TurnId) -> Option<usize> {
@@ -282,6 +351,9 @@ impl Thread {
 
     /// Shows a long message whole, or its opening again.
     pub fn toggle_unfolded(&mut self, id: TurnId) {
+        if self.last_seen == Some(id) {
+            self.opened_for_him = false;
+        }
         if !self.unfolded.remove(&id) {
             self.unfolded.insert(id);
         }
@@ -344,11 +416,7 @@ impl Thread {
 
     /// The "📍 Estado" of the agent's last reply.
     pub fn estado(&self) -> Option<String> {
-        let last = self
-            .turns
-            .iter()
-            .rev()
-            .find(|t| t.harness.is_none() && !t.turn.text.trim().is_empty())?;
+        let last = &self.turns[self.last_said()?];
         (last.turn.speaker == Speaker::Agent)
             .then(|| crate::local::estado_in(&last.turn.text))
             .flatten()
@@ -443,6 +511,30 @@ impl Item {
 /// A turn the model wrote, not he nor Claude Code's harness.
 fn agent(view: &View) -> bool {
     view.turn.speaker == Speaker::Agent && view.harness.is_none()
+}
+
+/// Whether the agent turn at `at` belongs to its answer to a finished background task
+/// rather than to something he said: the first turn before its stretch is a notice.
+fn answers_notice(turns: &[View], at: usize) -> bool {
+    if !agent(&turns[at]) {
+        return false;
+    }
+    let before = turns[..at].iter().rev().find(|view| !agent(view));
+    before
+        .is_some_and(|view| matches!(view.harness, Some(hangar_chat::Harness::TaskNotification(_))))
+}
+
+impl Thread {
+    /// The last message his conversation is about: his, or the agent's with words, leaving
+    /// out harness rows and answers to finished background tasks.
+    fn last_said(&self) -> Option<usize> {
+        (0..self.turns.len()).rev().find(|&at| {
+            let view = &self.turns[at];
+            view.harness.is_none()
+                && !view.turn.text.trim().is_empty()
+                && !answers_notice(&self.turns, at)
+        })
+    }
 }
 
 /// The turns as rows. Each stretch of the agent's turns between two of his becomes its work,
@@ -954,6 +1046,34 @@ mod tests {
     }
 
     #[test]
+    fn the_last_message_opens_whole_and_folds_back_when_a_newer_one_arrives() {
+        let long = |id| {
+            let mut v = view(id, Speaker::Agent, "x");
+            v.folded = hangar_chat::md::blocks("x");
+            v
+        };
+        let mut thread = Thread::default();
+        thread.apply(appended(vec![long(1), long(2)]));
+        assert!(thread.unfolded.contains(&2), "the last message shows whole");
+        assert!(!thread.unfolded.contains(&1), "an older one keeps its fold");
+
+        thread.toggle_unfolded(2);
+        thread.apply(Update { updated: vec![long(2)], ..Update::default() });
+        assert!(!thread.unfolded.contains(&2), "a poll does not reopen what he folded");
+
+        thread.toggle_unfolded(2);
+        let mut row = view(4, Speaker::User, "<task-notification>x</task-notification>");
+        row.harness = Some(hangar_chat::Harness::Interrupted);
+        thread.apply(appended(vec![long(3), row]));
+        assert!(thread.unfolded.contains(&3), "a harness row after it is not a message");
+        assert!(thread.unfolded.contains(&2), "what he opened himself stays open");
+
+        thread.apply(appended(vec![long(5)]));
+        assert!(!thread.unfolded.contains(&3), "the one opened for him folds back");
+        assert!(thread.unfolded.contains(&5));
+    }
+
+    #[test]
     fn a_notification_after_the_reply_keeps_its_estado_and_is_not_his_message() {
         let mut row = view(3, Speaker::User, "<task-notification>x</task-notification>");
         row.harness = Some(hangar_chat::Harness::Interrupted);
@@ -972,6 +1092,59 @@ mod tests {
         assert_eq!(thread.estado().as_deref(), Some("probado"));
         assert_eq!(thread.user_turn(0, true), None, "the row is not a stop for Alt+↓");
         assert_eq!(estimate(&thread.turns[2]), HARNESS_ROW);
+    }
+
+    fn notice(id: TurnId) -> View {
+        let said = "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent \"Build the page\" completed</summary>\n</task-notification>";
+        let mut row = view(id, Speaker::User, said);
+        row.harness = hangar_chat::harness::classify(said, false);
+        row
+    }
+
+    fn long(id: TurnId, said: &str) -> View {
+        let mut v = view(id, Speaker::Agent, said);
+        v.folded = hangar_chat::md::blocks(said);
+        v
+    }
+
+    #[test]
+    fn the_reply_to_a_finished_task_shows_folded_to_one_line() {
+        let mut thread = Thread::default();
+        thread.apply(appended(vec![
+            view(1, Speaker::User, "hacé la página"),
+            view(2, Speaker::Agent, "lanzado\n\n📍 Estado: armando la página"),
+            notice(3),
+        ]));
+        thread.apply(appended(vec![view(4, Speaker::Agent, "Página lista: https://x")]));
+        assert!(thread.collapsed.contains(&4), "the reply to the notice folds to its line");
+        assert!(!thread.collapsed.contains(&2), "his conversation stays as it was");
+
+        thread.toggle_collapsed(4);
+        thread.apply(Update {
+            updated: vec![view(4, Speaker::Agent, "Página lista: https://x")],
+            ..Update::default()
+        });
+        assert!(!thread.collapsed.contains(&4), "what he opened himself stays open");
+
+        thread.apply(appended(vec![
+            view(5, Speaker::User, "gracias"),
+            view(6, Speaker::Agent, "de nada"),
+        ]));
+        assert!(!thread.collapsed.contains(&6), "a reply to him is not folded");
+    }
+
+    #[test]
+    fn a_reply_to_a_finished_task_keeps_the_estado_and_the_open_message() {
+        let mut thread = Thread::default();
+        thread.apply(appended(vec![
+            view(1, Speaker::User, "explicame"),
+            long(2, "larga\n\n📍 Estado: explicado"),
+        ]));
+        assert!(thread.unfolded.contains(&2));
+        thread.apply(appended(vec![notice(3), long(4, "listo\n\n📍 Estado: página lista")]));
+        assert_eq!(thread.estado().as_deref(), Some("explicado"));
+        assert!(thread.unfolded.contains(&2), "the message he reads stays open");
+        assert!(!thread.unfolded.contains(&4));
     }
 
     #[test]

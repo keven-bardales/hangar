@@ -248,7 +248,7 @@ export default function FileView() {
         }
       />
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.toolsRow} contentContainerStyle={styles.tools}>
-        <Btn small label="🔍" accessibilityLabel={t.findInFile} onPress={() => setFinding(!finding)} />
+        <Btn small icon="search" label="" accessibilityLabel={t.findInFile} onPress={() => setFinding(!finding)} />
         {!editing ? (
           <>
             <Btn small label={wrap ? t.noWrap : t.wrap} onPress={() => setWrap(!wrap)} />
@@ -288,8 +288,8 @@ export default function FileView() {
               <Text style={{ color: colors.textSecondary, minWidth: 44, textAlign: 'center' }}>
                 {matches.length ? Math.min(at, matches.length - 1) + 1 + '/' + matches.length : '0'}
               </Text>
-              <Btn small label="↑" onPress={() => setAt((at - 1 + matches.length) % Math.max(1, matches.length))} />
-              <Btn small label="↓" onPress={() => setAt((at + 1) % Math.max(1, matches.length))} />
+              <Btn small icon="arrow-up" label="" accessibilityLabel="↑" onPress={() => setAt((at - 1 + matches.length) % Math.max(1, matches.length))} />
+              <Btn small icon="arrow-down" label="" accessibilityLabel="↓" onPress={() => setAt((at + 1) % Math.max(1, matches.length))} />
             </>
           )}
         </View>

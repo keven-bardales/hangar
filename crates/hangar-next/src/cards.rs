@@ -5,7 +5,8 @@
 
 use hangar_core::config::ViewRecord;
 use hangar_core::status::State;
-use hangar_core::view::{self, Candidate, Filters, Grouping, Sort};
+use hangar_core::view::{self, Candidate, Filters};
+pub use hangar_core::view::{PR_FILTERS, Queue, filters_from, narrow, pr_passes, queue_group};
 use hangar_proto::SessionInfo;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,8 @@ pub struct Card {
     /// "hace 3 min", from the transcript, for the hover card.
     pub age: Option<String>,
     pub links: Vec<String>,
+    /// The ones attached by hand with `hangar link`.
+    pub attached: Vec<String>,
     /// What the daemon knows of those links: titles, and the artifacts' files.
     pub link_info: Vec<hangar_proto::LinkInfo>,
     /// Snoozed in the bandeja until this time, in milliseconds since the epoch.
@@ -121,6 +124,9 @@ pub fn state_of(session: &SessionInfo, local: &Local) -> State {
     if let Some(marked) = local.marked.get(&session.id).and_then(|m| by_hand(*m, reported, now())) {
         return marked;
     }
+    if local.prompted.get(&session.id).is_some_and(|at| prompted(*at, reported, now())) {
+        return State::Working;
+    }
     let need = extra.and_then(|e| e.need.as_ref());
     let still = extra.and_then(|e| e.quiet_ms).is_some_and(|q| q >= ENDED_QUIET_MS);
     corrected(reported, need, still)
@@ -144,6 +150,19 @@ pub fn by_hand((state, at): (State, u64), reported: State, now: u64) -> Option<S
     let settling = now.saturating_sub(at) < MARK_SETTLE_MS;
     let resumed = matches!(reported, State::Working | State::NeedsYou);
     (state == State::Paused || settling || !resumed).then_some(state)
+}
+
+/// How long a message sent from the chat makes its session read as working without the daemon
+/// saying so: Claude Code's hook reports in a few seconds, and one that never does is not left
+/// showing work that is not happening.
+pub const PROMPTED_MS: u64 = 30_000;
+
+/// Whether a session a chat message went to at `at` still reads as working on the window's
+/// word: until the daemon reports it working or asking (`reported`), a pause he set, or
+/// [`PROMPTED_MS`].
+pub fn prompted(at: u64, reported: State, now: u64) -> bool {
+    let answered = matches!(reported, State::Working | State::NeedsYou | State::Paused);
+    !answered && now.saturating_sub(at) < PROMPTED_MS
 }
 
 /// The marks still standing, for the daemon's list: one whose session works or asks again
@@ -331,6 +350,7 @@ pub fn card(session: &SessionInfo, local: &Local, selected: Option<&str>) -> Car
         last: extra.last,
         age,
         links: extra.links,
+        attached: extra.attached,
         link_info: Vec::new(),
         snoozed_until: None,
         ci: None,
@@ -344,7 +364,8 @@ pub fn card(session: &SessionInfo, local: &Local, selected: Option<&str>) -> Car
 /// its servers and its snooze. The daemon looks the pull request up for every client, so its
 /// answer wins over the window's own.
 pub fn apply_detail(card: &mut Card, detail: &hangar_proto::SessionDetail, now_ms: u64) {
-    if let Some(pr) = &detail.pr {
+    // An empty answer (no number, no page) is no pull request.
+    if let Some(pr) = detail.pr.as_ref().filter(|pr| pr.number > 0 && !pr.url.is_empty()) {
         card.pr = Some(Pr {
             number: pr.number,
             state: pr.state.clone(),
@@ -375,34 +396,44 @@ pub fn apply_detail(card: &mut Card, detail: &hangar_proto::SessionDetail, now_m
             }),
         }
     }
-    card.snoozed_until = detail.snoozed_until.filter(|until| *until > now_ms);
-}
-
-/// The filters a saved view or the config's current ones stand for. A record of an older
-/// Hangar with one `state` reads as a list of one.
-pub fn filters_from(record: &ViewRecord) -> Filters {
-    let states: Vec<State> = match record.states.is_empty() {
-        true => record.state.as_deref().and_then(State::from_slug).into_iter().collect(),
-        false => record.states.iter().filter_map(|slug| State::from_slug(slug)).collect(),
-    };
-    Filters {
-        project: record.project.clone(),
-        hide_projects: record.hide_projects.clone(),
-        states,
-        unread: record.unread,
-        sort: Sort::from_slug(&record.sort).unwrap_or_default(),
-        group: Grouping::from_slug(&record.group).unwrap_or_default(),
-        hide_default_branch: record.hide_default_branch,
-        hide_detached: record.hide_detached,
-        only_waiting: record.only_waiting,
+    // With no pull request on its branch, the one the session opened is its own: an open one
+    // first, then the newest.
+    if card.pr.is_none() {
+        let opened = card
+            .link_info
+            .iter()
+            .filter(|i| i.created)
+            .filter_map(|i| Some((i, hangar_core::session_links::parse(&i.url)?)))
+            // A published artifact is the session's own too, but not a pull request.
+            .filter(|(_, l)| l.kind == hangar_core::session_links::Kind::PullRequest)
+            .map(|(i, l)| {
+                let number = l.identity.rsplit('#').next().and_then(|n| n.parse().ok());
+                (i, number.unwrap_or(0))
+            })
+            .min_by_key(|(i, number)| {
+                let waiting = matches!(i.state.as_deref(), Some("open" | "draft") | None);
+                (!waiting, std::cmp::Reverse(*number))
+            });
+        if let Some((info, number)) = opened {
+            let state = info.state.clone().unwrap_or_else(|| "open".into());
+            card.pr = Some(Pr {
+                number,
+                label: crate::context::state_label(&state).into(),
+                state,
+                url: info.url.clone(),
+                failed: Vec::new(),
+            });
+            card.ci = info.checks.as_ref().and_then(crate::context::ci_mark);
+        }
     }
+    card.snoozed_until = detail.snoozed_until.filter(|until| *until > now_ms);
 }
 
 /// The record a saved view, or the config's current filters, keep for a set of filters.
 pub fn record_from(name: &str, filters: &Filters) -> ViewRecord {
-    ViewRecord {
+    let mut record = ViewRecord {
         name: name.to_string(),
-        project: filters.project.clone(),
+        project: None,
         state: None,
         states: filters.states.iter().map(|s| s.slug().to_string()).collect(),
         unread: filters.unread,
@@ -413,7 +444,10 @@ pub fn record_from(name: &str, filters: &Filters) -> ViewRecord {
         only_waiting: filters.only_waiting,
         pr: String::new(),
         hide_projects: filters.hide_projects.clone(),
-    }
+        more_projects: Vec::new(),
+    };
+    record.choose_projects(&filters.projects);
+    record
 }
 
 /// Keeps the order the list had while the pointer is over it or a hover card is open: cards
@@ -444,18 +478,6 @@ pub fn hold(previous: &[view::Group], fresh: &[view::Group]) -> Vec<view::Group>
     }
     kept.retain(|g| !g.ids.is_empty());
     kept
-}
-
-/// Where a session stands in "solo lo que te espera", top first: it needs his answer or a
-/// decision, it works, it finished and he has not read it, it finished and he has. The state
-/// is the card's, so a reply that asks him is already `NeedsYou` and his own mark wins.
-pub fn queue_group(state: State, unread: bool) -> u8 {
-    match state {
-        State::NeedsYou => 0,
-        State::Working => 1,
-        _ if unread => 2,
-        _ => 3,
-    }
 }
 
 /// A session's [`queue_group`] and how long it has been quiet, from the daemon's list and
@@ -543,125 +565,23 @@ impl Steady {
     }
 }
 
-/// How long a session that left a group keeps its place there: a state that flickers back
-/// within it returns to where it was instead of the bottom.
-pub const QUEUE_HOLD_MS: u64 = 120_000;
-
-/// The order of "solo lo que te espera" as a queue: inside each [`queue_group`] the session
-/// that came into it first stays first, and one coming in goes to the bottom. Nothing else
-/// moves a card, so activity never reshuffles the list.
-#[derive(Debug, Default)]
-pub struct Queue {
-    /// Each listed session's group and the turn it came into it.
-    seen: HashMap<String, (u8, u64)>,
-    /// The places sessions left lately, by session and group, with when they left.
-    left: HashMap<(String, u8), (u64, u64)>,
-    next: u64,
-}
-
-impl Queue {
-    /// `ids` in queue order at `now_ms`. `place` gives a session's group and how long it has
-    /// been quiet, which orders the ones coming in at once: the one quiet longest has waited
-    /// longest.
-    pub fn arrange(
-        &mut self,
-        ids: &[String],
-        place: impl Fn(&str) -> (u8, u64),
-        now_ms: u64,
-    ) -> Vec<String> {
-        self.seen.retain(|id, _| ids.contains(id));
-        self.left.retain(|_, (_, at)| now_ms.saturating_sub(*at) < QUEUE_HOLD_MS);
-        let mut coming: Vec<(&String, u8, u64)> = Vec::new();
-        for id in ids {
-            let (group, quiet) = place(id);
-            match self.seen.get(id).copied() {
-                Some((was, _)) if was == group => {}
-                Some((was, stamp)) => {
-                    self.left.insert((id.clone(), was), (stamp, now_ms));
-                    coming.push((id, group, quiet));
-                }
-                None => coming.push((id, group, quiet)),
-            }
-        }
-        coming.sort_by_key(|(_, _, quiet)| std::cmp::Reverse(*quiet));
-        for (id, group, _) in coming {
-            let back = self.left.remove(&(id.clone(), group)).map(|(stamp, _)| stamp);
-            let stamp = back.unwrap_or_else(|| {
-                self.next += 1;
-                self.next
-            });
-            self.seen.insert(id.clone(), (group, stamp));
-        }
-        let mut ordered = ids.to_vec();
-        ordered.sort_by_key(|id| self.seen.get(id).copied());
-        ordered
-    }
-}
-
 /// The groups `view::select` gives, the free chats under "chats" when grouping by project.
 pub fn order(sessions: &[SessionInfo], local: &Local, filters: &Filters) -> Vec<view::Group> {
     view::select(&candidates(sessions, local), filters)
 }
 
-/// The pull request filters "Opciones" offers: slug and label. "none" keeps the sessions with
-/// no pull request.
-pub const PR_FILTERS: [(&str, &str); 5] = [
-    ("open", "abierto"),
-    ("draft", "borrador"),
-    ("merged", "integrado"),
-    ("closed", "cerrado"),
-    ("none", "sin PR"),
-];
-
-/// Whether a session whose pull request is in state `pr` passes the PR filter `filter`; an
-/// empty filter passes everything.
-pub fn pr_passes(filter: &str, pr: Option<&str>) -> bool {
-    match (filter, pr) {
-        ("", _) => true,
-        ("none", pr) => pr.is_none(),
-        (filter, pr) => pr == Some(filter),
-    }
-}
-
-/// What the window adds to `view::select`'s order: the PR filter drops what `keep` refuses, and
-/// pinned sessions go first, as their own "Fijadas" group when the list is grouped. Attention
-/// mode keeps its own order, so pins wait outside it.
-pub fn narrow(
-    groups: Vec<view::Group>,
-    keep: impl Fn(&str) -> bool,
-    pinned: &std::collections::BTreeSet<String>,
-    pins: bool,
-) -> Vec<view::Group> {
-    let mut groups: Vec<view::Group> = groups
-        .into_iter()
-        .map(|g| view::Group {
-            title: g.title,
-            ids: g.ids.into_iter().filter(|id| keep(id)).collect(),
-        })
-        .filter(|g| !g.ids.is_empty())
-        .collect();
-    if !pins || pinned.is_empty() {
-        return groups;
-    }
-    let mut first = Vec::new();
-    for group in &mut groups {
-        first.extend(group.ids.iter().filter(|id| pinned.contains(*id)).cloned());
-        group.ids.retain(|id| !pinned.contains(id));
-    }
-    if first.is_empty() {
-        return groups;
-    }
-    let grouped = groups.iter().any(|g| g.title.is_some());
-    groups.retain(|g| !g.ids.is_empty());
-    match (grouped, groups.first_mut()) {
-        (false, Some(only)) => {
-            first.append(&mut only.ids);
-            only.ids = first;
-        }
-        (false, None) => groups.push(view::Group { title: None, ids: first }),
-        (true, _) => groups.insert(0, view::Group { title: Some("Fijadas".into()), ids: first }),
-    }
-    groups
+/// Whether this window tells the user about session `pane`: an extra window (`me`) about the
+/// sessions it is the first to show, the first window about every other one.
+pub fn notifies_here(
+    pane: &str,
+    sessions: &[SessionInfo],
+    local: &Local,
+    windows: &[(String, Filters)],
+    me: Option<&str>,
+) -> bool {
+    let all = candidates(sessions, local);
+    let Some(candidate) = all.iter().find(|c| c.id == pane) else { return me.is_none() };
+    view::notifying_window(candidate, windows) == me
 }
 
 /// The cards for an order, numbered 1 to 9 in sidebar order.
@@ -715,23 +635,49 @@ pub fn ids(sidebar: &Sidebar) -> Vec<String> {
     sidebar.groups.iter().flat_map(|g| g.cards.iter().map(|c| c.id.clone())).collect()
 }
 
-/// The projects the options' list shows for what was typed: the chosen one first, so it
-/// stays in sight whatever the search and the scroll, then every other whose name holds the
+/// The projects the options' list shows for what was typed: the chosen ones first, so they
+/// stay in sight whatever the search and the scroll, then every other whose name holds the
 /// text, in the config's order.
-pub fn project_choices(
-    repos: &[PathBuf],
-    needle: &str,
-    chosen: Option<&std::path::Path>,
-) -> Vec<PathBuf> {
+pub fn project_choices(repos: &[PathBuf], needle: &str, chosen: &[PathBuf]) -> Vec<PathBuf> {
     let needle = needle.trim().to_lowercase();
     let matches = |repo: &PathBuf| {
         needle.is_empty() || hangar_core::git::repo_name(repo).to_lowercase().contains(&needle)
     };
-    let first = chosen.and_then(|c| repos.iter().find(|r| r.as_path() == c)).cloned();
-    first
-        .into_iter()
-        .chain(repos.iter().filter(|r| Some(r.as_path()) != chosen && matches(r)).cloned())
-        .collect()
+    let first = repos.iter().filter(|r| chosen.contains(r));
+    first.chain(repos.iter().filter(|r| !chosen.contains(r) && matches(r))).cloned().collect()
+}
+
+/// A project a filter can choose: its name, its folder for a tooltip, and the folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectChoice {
+    pub name: String,
+    pub tip: String,
+    pub path: PathBuf,
+}
+
+/// What a project filter lists for what was typed: the free chats when there is a chats
+/// folder, then the repositories as [`project_choices`] orders them. `first` are the
+/// repositories that stay in sight whatever was typed.
+pub fn project_list(
+    repos: &[PathBuf],
+    chats: &std::path::Path,
+    needle: &str,
+    first: &[PathBuf],
+) -> Vec<ProjectChoice> {
+    let mut list = Vec::new();
+    if !chats.as_os_str().is_empty() && "chats libres".contains(&needle.trim().to_lowercase()) {
+        list.push(ProjectChoice {
+            name: "Chats libres".into(),
+            tip: "Las conversaciones sin carpeta".into(),
+            path: chats.to_path_buf(),
+        });
+    }
+    list.extend(project_choices(repos, needle, first).into_iter().map(|repo| ProjectChoice {
+        name: hangar_core::git::repo_name(&repo),
+        tip: repo.display().to_string(),
+        path: repo,
+    }));
+    list
 }
 
 /// The letters on a project's icon when it has no logo: the first letters of its first two
@@ -768,6 +714,7 @@ pub fn tint(project: &str) -> usize {
 mod tests {
     use super::*;
     use hangar_core::chat::Need;
+    use hangar_core::view::QUEUE_HOLD_MS;
 
     fn session(id: &str, project: &str, state: &str, attention: Option<usize>) -> SessionInfo {
         SessionInfo {
@@ -812,6 +759,51 @@ mod tests {
         assert_eq!(own.len(), 1);
         assert_eq!(own[0].title.as_deref(), Some("Fix the monitor"));
         assert_eq!(own[0].state.as_deref(), Some("merged"), "the title does not erase the state");
+    }
+
+    #[test]
+    fn without_a_branch_pull_request_the_card_shows_the_one_the_session_opened() {
+        let s = session("a", "hangar", "working", Some(0));
+        let mut card = card(&s, &Local::default(), None);
+        let info = |n: u64, state: &str, created: bool| hangar_proto::LinkInfo {
+            url: format!("https://github.com/acme/models/pull/{n}"),
+            state: Some(state.into()),
+            created,
+            ..hangar_proto::LinkInfo::default()
+        };
+        let detail = hangar_proto::SessionDetail {
+            session: "a".into(),
+            links: vec![
+                info(9, "merged", true),
+                info(1213, "open", true),
+                info(2000, "open", false),
+            ],
+            // An empty answer for the branch, as hangard gives one with no pull request.
+            pr: Some(hangar_core::pr::PrStatus::default()),
+            ..Default::default()
+        };
+        apply_detail(&mut card, &detail, 0);
+        let pr = card.pr.expect("the opened pull request");
+        assert_eq!(
+            (pr.number, pr.state.as_str()),
+            (1213, "open"),
+            "open first; a mention is not its own"
+        );
+        // A published artifact is the session's own too, but no pull request: no "#0".
+        let artifact = hangar_proto::LinkInfo {
+            url: "https://claude.ai/artifact/abc".into(),
+            created: true,
+            ..hangar_proto::LinkInfo::default()
+        };
+        let mut lone = super::card(&s, &Local::default(), None);
+        let only_artifact = hangar_proto::SessionDetail {
+            session: "a".into(),
+            links: vec![artifact],
+            pr: Some(hangar_core::pr::PrStatus::default()),
+            ..Default::default()
+        };
+        apply_detail(&mut lone, &only_artifact, 0);
+        assert!(lone.pr.is_none(), "an artifact is not a pull request");
     }
 
     #[test]
@@ -1009,6 +1001,15 @@ mod tests {
     }
 
     #[test]
+    fn a_prompted_session_reads_working_until_the_daemon_answers_or_the_wait_ends() {
+        assert!(prompted(1_000, State::Done, 2_000), "the daemon has not heard of it yet");
+        assert!(!prompted(1_000, State::Working, 2_000), "the daemon's word takes over");
+        assert!(!prompted(1_000, State::NeedsYou, 2_000), "a question outranks it");
+        assert!(!prompted(1_000, State::Paused, 2_000), "and so does his pause");
+        assert!(!prompted(1_000, State::Done, 1_000 + PROMPTED_MS), "no hook ever reported");
+    }
+
+    #[test]
     fn his_mark_stands_until_something_new_is_said() {
         let later = 100_000 + MARK_SETTLE_MS;
         // Marked done while the daemon still says it asks: done, however long it stays so.
@@ -1166,18 +1167,54 @@ mod tests {
             .iter()
             .map(PathBuf::from)
             .collect();
-        assert_eq!(project_choices(&repos, "", None), repos);
-        let chosen = Some(std::path::Path::new("/c/runway-monorepo"));
+        assert_eq!(project_choices(&repos, "", &[]), repos);
+        let chosen = [PathBuf::from("/c/runway-monorepo")];
         assert_eq!(
-            project_choices(&repos, "", chosen),
+            project_choices(&repos, "", &chosen),
             [repos[2].clone(), repos[0].clone(), repos[1].clone()]
         );
         assert_eq!(
-            project_choices(&repos, "HANG", chosen),
+            project_choices(&repos, "HANG", &chosen),
             [repos[2].clone(), repos[0].clone()],
             "the chosen one is kept even when the search would hide it"
         );
-        assert_eq!(project_choices(&repos, "web", None), [repos[1].clone()]);
+        assert_eq!(project_choices(&repos, "web", &[]), [repos[1].clone()]);
+        let two = [repos[2].clone(), repos[0].clone()];
+        assert_eq!(
+            project_choices(&repos, "web", &two),
+            [repos[0].clone(), repos[2].clone(), repos[1].clone()],
+            "every chosen one stays, in the config's order"
+        );
+    }
+
+    #[test]
+    fn a_project_list_puts_the_free_chats_first_when_they_match() {
+        let repos = [PathBuf::from("/c/hangar"), PathBuf::from("/c/runway-web")];
+        let chats = std::path::Path::new("/h/chats");
+        let names = |needle: &str, chats: &std::path::Path| -> Vec<String> {
+            project_list(&repos, chats, needle, &[]).into_iter().map(|c| c.name).collect()
+        };
+        assert_eq!(names("", chats), ["Chats libres", "hangar", "runway-web"]);
+        assert_eq!(names(" Chat ", chats), ["Chats libres"]);
+        assert_eq!(names("run", chats), ["runway-web"]);
+        assert_eq!(
+            names("", std::path::Path::new("")),
+            ["hangar", "runway-web"],
+            "no chats folder"
+        );
+        let list = project_list(&repos, chats, "run", &[]);
+        assert_eq!((list[0].tip.as_str(), &list[0].path), ("/c/runway-web", &repos[1]));
+    }
+
+    #[test]
+    fn a_saved_view_keeps_every_chosen_project() {
+        let chosen = vec![PathBuf::from("/c/hangar"), PathBuf::from("/c/runway-web")];
+        let filters = Filters { projects: chosen.clone(), ..Filters::default() };
+        let record = record_from("dos", &filters);
+        assert_eq!(record.project, Some(chosen[0].clone()));
+        assert_eq!(filters_from(&record).projects, chosen);
+        let one = ViewRecord { project: Some(chosen[1].clone()), ..ViewRecord::default() };
+        assert_eq!(filters_from(&one).projects, [chosen[1].clone()], "a view of one project");
     }
 
     #[test]

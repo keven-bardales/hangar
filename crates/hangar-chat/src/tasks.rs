@@ -35,12 +35,22 @@ pub struct Subagent {
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-struct Meta {
-    agent_type: Option<String>,
-    description: Option<String>,
+pub(crate) struct Meta {
+    pub agent_type: Option<String>,
+    pub description: Option<String>,
     tool_use_id: Option<String>,
-    finished: Option<bool>,
+    /// The subagent that started this one.
+    pub parent_agent_id: Option<String>,
+    pub finished: Option<bool>,
     request_shape: Option<String>,
+}
+
+/// What the meta file of `agent_id` says, or nothing when it cannot be read.
+pub(crate) fn meta_of(folder: &Path, agent_id: &str) -> Meta {
+    fs::read_to_string(folder.join(format!("agent-{agent_id}.meta.json")))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 /// The subagents of the session whose transcript is `transcript`, oldest file name first.
@@ -65,10 +75,7 @@ pub fn subagents_of(transcript: &Path) -> io::Result<Vec<Subagent>> {
         else {
             continue;
         };
-        let meta = fs::read_to_string(folder.join(format!("agent-{agent_id}.meta.json")))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Meta>(&text).ok())
-            .unwrap_or_default();
+        let meta = meta_of(&folder, agent_id);
         found.push(Subagent {
             agent_id: agent_id.to_string(),
             transcript: path.clone(),

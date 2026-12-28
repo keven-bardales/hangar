@@ -4,6 +4,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const { createMock } = require('./handler');
 
 const TYPES = {
@@ -24,13 +25,26 @@ const PIXEL = Buffer.from(
   'base64',
 );
 
+/** Text goes compressed to whoever takes it, as hangard sends it. */
+function send(req, res, status, headers, body) {
+  const data = Buffer.from(body);
+  const text = /^(text|application)\/|svg|ttf/.test(headers['Content-Type']);
+  if (text && data.length >= 1024 && /\bgzip\b/.test(req.headers['accept-encoding'] || '')) {
+    res.writeHead(status, { ...headers, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' });
+    res.end(zlib.gzipSync(data, { level: 5 }));
+    return;
+  }
+  res.writeHead(status, headers);
+  res.end(data);
+}
+
 function start(port = 4478, options = {}) {
   const mock = createMock(options);
   const dist = options.dist ?? path.join(__dirname, '..', 'dist');
   const server = http.createServer((req, res) => {
     const cors = {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': 'Content-Type, X-Hangar-Token',
+      'Access-Control-Allow-Headers': 'Content-Type, X-Hangar-Token, X-Hangar-Unlock',
       'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
     };
     if (req.method === 'OPTIONS') {
@@ -50,24 +64,30 @@ function start(port = 4478, options = {}) {
           body = {};
         }
         const token = req.headers['x-hangar-token'] || null;
-        const reply = mock.handle({ method: req.method, path: pathname, query, token, body });
+        const unlock = req.headers['x-hangar-unlock'] || null;
+        const reply = mock.handle({ method: req.method, path: pathname, query, token, unlock, body });
         if (reply.picture) {
           res.writeHead(200, { ...cors, 'Content-Type': 'image/png' });
           res.end(PIXEL);
           return;
         }
+        if (reply.file) {
+          res.writeHead(200, { ...cors, 'Content-Type': 'application/octet-stream' });
+          res.end(String(reply.body));
+          return;
+        }
         const type = reply.text ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8';
-        res.writeHead(reply.status, { ...cors, 'Content-Type': type, 'Cache-Control': 'no-store' });
-        res.end(reply.text ? String(reply.body) : JSON.stringify(reply.body));
+        const headers = { ...cors, 'Content-Type': type, 'Cache-Control': 'no-store' };
+        send(req, res, reply.status, headers, reply.text ? String(reply.body) : JSON.stringify(reply.body));
         return;
       }
-      serveStatic(dist, pathname, res);
+      serveStatic(dist, pathname, req, res);
     });
   });
   return new Promise((resolve) => server.listen(port, '127.0.0.1', () => resolve({ server, mock })));
 }
 
-function serveStatic(dist, pathname, res) {
+function serveStatic(dist, pathname, req, res) {
   const safe = path.normalize(decodeURIComponent(pathname)).replace(/^[/\\]+/, '');
   let file = path.join(dist, safe);
   if (!file.startsWith(dist) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
@@ -79,8 +99,7 @@ function serveStatic(dist, pathname, res) {
     return;
   }
   const type = TYPES[path.extname(file)] || 'application/octet-stream';
-  res.writeHead(200, { 'Content-Type': type });
-  fs.createReadStream(file).pipe(res);
+  send(req, res, 200, { 'Content-Type': type }, fs.readFileSync(file));
 }
 
 if (require.main === module) {

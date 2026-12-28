@@ -175,7 +175,7 @@ not yet in a window he drove:
 - [x] Closing a file tab with unsaved edits saves them first (src/app.rs:1621) Tested: `ide::tests::closing_a_tab_with_unsaved_changes_saves_them_first`.
 - [x] Ctrl+PageDown / Ctrl+PageUp walk the strip (src/app.rs:6874) Tested: `ctrl_page_down_walks_the_tabs_and_ctrl_w_never_closes_a_terminal` (`ui_tests_parity.rs`).
 - [x] Ctrl+W closes the tab on screen unless it is a terminal (src/app.rs:6866) Tested: same test and `the_viewer_is_a_tab_of_its_pane_that_closes_with_its_cross_or_ctrl_w`.
-- [x] Right-click a tab: "Cerrar", "Cerrar las demás (N)", "Cerrar las de la derecha (N)", "Cerrar todas (N)" (src/app.rs:1426) Tested: `dialogs::the_tab_menu_offers_only_what_exists_and_counts_it`.
+- [x] Right-click a tab: "Cerrar", "Cerrar las demás (N)", "Cerrar las de la derecha (N)", "Cerrar todas (N)" (src/app.rs:1426) Tested: `dialogs::the_tab_menu_offers_only_what_exists_and_counts_it`. They follow the card's own entries. Tested: `a_right_click_on_a_tab_opens_its_cards_menu_with_the_closing_entries_after_it` (`ui_tests_parity.rs`).
 - [x] Bulk close that takes a terminal asks "¿Cerrar también el agente?" / "¿Cerrar también los N agentes?", offers "Cancelar", "Solo las vistas", "Cerrar todo, el agente incluido" (src/app.rs:1500) Tested: `dialogs::closing_agents_asks_with_their_names_and_counts`, `a_confirmation_has_cancelar_and_its_named_action`.
 - [x] Each session remembers whether it was left on the conversation or the terminal, across restarts (README.md:574, crates/hangar-core/src/config.rs:26) Tested: `a_session_left_on_its_conversation_opens_on_it_after_a_restart`.
 
@@ -295,7 +295,7 @@ tested, the key is not), the clip and Ctrl+V of a picture (system dialogs), the 
 its recorders (no engine installed here), the notes, and the cursor landing in the box (iced's
 focus is not observable in the simulator).
 
-- [x] "❝ Citar en la respuesta" quotes the selection into the box; a turn ends with "trabajó 4 min"; his queued messages wait as "En cola" chips; a minimap beside the list marks his messages and failures and jumps to them
+- [x] A turn ends with "trabajó 4 min"; his queued messages wait as "En cola" chips; a minimap beside the list marks his messages and failures and jumps to them
 
 ## Gallery and screenshots
 
@@ -361,13 +361,24 @@ against the daemon.
 
 - [x] Served on `127.0.0.1:4477` with a token, reachable over Tailscale; installs to the home screen (docs/phone.md:12, crates/hangar-core/src/phone.rs)
 - [x] Session list with filters and search (docs/phone.md:118)
+- [x] The window's own list on the phone: its filters, order, headings and pins, and each saved view's (crates/hangar-core/src/view.rs `arranged`)
+- [x] A numbered question answered from its card or the end of its conversation (crates/hangar-core/src/choices.rs)
+- [x] Pull request checks, diffs with comments on their lines, screenshots, videos and documents (docs/phone.md "The app's screens")
+- [x] Two panes with the phone turned sideways (apps/mobile/src/state/layout.ts)
 - [x] Conversation from the transcript, file links, images, optimistic "enviando…" bubble (docs/phone.md:137)
 - [x] Answer with text, photo, file, slash command or dictation (docs/phone.md:174, docs/phone.md:183)
+- [x] Dictation through the computer's engine where the browser cannot listen (crates/hangar-core/src/phone.rs `dictate_reply`)
+- [x] `hangar` blocks drawn, answers to background tasks folded, and cards for the captures and the pull request, on both the phone and the desktop (apps/mobile/src/lib/blocks.ts, crates/hangar-next/src/app/chat_work.rs)
 - [x] Terminal keys to answer a prompt, and the terminal screen (docs/phone.md:321)
 - [x] Account question answered with a button (docs/phone.md:306)
 - [x] Files, ripgrep search, edit and save, definitions, branch changes, commits and diffs (docs/phone.md:223, docs/phone.md:252)
 - [x] Start a session, a worktree or a free chat; rename, pause, mark unread, close (docs/phone.md:269, src/app.rs:4301)
 - [x] Notices panel with "avisos del teléfono", mark all read, empty list (docs/phone.md:341, src/app.rs:4320)
+- [x] Notices with the phone's app closed, encrypted for each phone and dropped when he read them on the computer (docs/phone.md "With the app closed", crates/hangar-core/src/push.rs)
+- [x] "Mi computadora", an agent in the home folder first on the list, and the files any agent names by their whole path handed over (docs/phone.md "Mi computadora", crates/hangar-core/src/evidence.rs `downloads`)
+- [x] The agent's controls: stop, model, effort, permission mode, another account and fork (docs/phone.md "Controlling the agent", crates/hangar-core/src/permission_mode.rs)
+- [x] Face ID to open the app, checked by the server (docs/phone.md "Face ID", crates/hangar-core/src/unlock.rs)
+- [x] The terminal live with its colours, a line box, and empty terminals from the phone (docs/phone.md "The terminal", crates/hangar-core/src/terminal/drawn.rs)
 - [x] Not on the phone by design: sidebar and panel modes, tab strip, font size, full screen, VS Code, adding a repo, project icons (docs/phone.md:354)
 
 ## Accounts

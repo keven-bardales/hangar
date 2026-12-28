@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copies the phone app's web build into <folder>/phone-web, beside hangard, which serves it to
-# phones (docs/phone.md). Build it first with `npm ci && npx expo export -p web` in apps/mobile;
+# phones (docs/phone.md). Build it first with `npm ci && npm run export:web` in apps/mobile;
 # HANGAR_PHONE_WEB names another build folder.
 #
 #   packaging/phone-web.sh <folder that holds hangard>

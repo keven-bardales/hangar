@@ -49,7 +49,7 @@ jobs:
           cache-dependency-path: apps/mobile/package-lock.json
       - run: npm ci
       - name: Export the web build
-        run: npx expo export -p web
+        run: npm run export:web
       - name: The build has its page, manifest and service worker
         run: |
           for f in index.html manifest.json sw.js icon-192.png icon-512.png; do

@@ -1,8 +1,10 @@
 import { router, useFocusEffect } from 'expo-router';
 import { useCallback, useState } from 'react';
-import { ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { Btn, Header, Row, SectionTitle } from '../../components/ui';
+import { LockSettings } from '../../components/LockSettings';
+import { PushSettings } from '../../components/PushSettings';
+import { Btn, Header, Row, SectionTitle, SwitchRow } from '../../components/ui';
 import { when } from '../../lib/format';
 import type { Device, InfoReply } from '../../lib/types';
 import { alertBlocked, alertOn, setAlert } from '../../platform/alerts';
@@ -69,13 +71,13 @@ export default function Settings() {
 
   return (
     <View style={[styles.fill, { backgroundColor: colors.base }]}>
-      <Header back={false} title={t.settingsTitle} sub={server?.base} />
+      <Header title={t.settingsTitle} sub={server?.base} />
       <ScrollView contentContainerStyle={styles.body}>
         <SectionTitle text={t.servers} />
         {servers.map((s) => (
           <Row
             key={s.id}
-            icon={s.id === server?.id ? '●' : '○'}
+            icon={s.id === server?.id ? 'check' : 'terminal'}
             iconColor={s.id === server?.id ? colors.working : undefined}
             title={s.host}
             detail={s.base}
@@ -103,7 +105,7 @@ export default function Settings() {
         {(devices ?? []).map((d) => (
           <Row
             key={d.id}
-            icon={d.current ? '●' : '·'}
+            icon={d.current ? 'check' : 'globe'}
             iconColor={d.current ? colors.accent : undefined}
             title={d.name}
             detail={t.lastSeen(when(d.last_seen, lang))}
@@ -115,15 +117,12 @@ export default function Settings() {
           <Btn label={t.disconnectThis} tone="danger" onPress={() => void app.disconnectThis()} />
         </View>
 
+        <SectionTitle text={t.lockTitle} />
+        <LockSettings />
+
         <SectionTitle text={t.alerts} />
-        <View style={[styles.switchRow, { borderBottomColor: colors.border }]}>
-          <Text style={[styles.text, styles.flex, { color: colors.text }]}>{t.alertsOn}</Text>
-          <Switch
-            value={ring}
-            onValueChange={async (on) => setRing(await setAlert(on))}
-            accessibilityLabel={t.alerts}
-          />
-        </View>
+        <PushSettings />
+        <SwitchRow label={t.alertsOn} value={ring} onChange={async (on) => setRing(await setAlert(on))} />
         {alertBlocked() ? (
           <Text style={[styles.text, { color: colors.danger }]}>{t.alertsBlocked}</Text>
         ) : null}
@@ -142,11 +141,4 @@ const styles = StyleSheet.create({
   body: { paddingBottom: 40 },
   pad: { padding: 12 },
   text: { fontSize: 14, paddingHorizontal: 14, paddingVertical: 6, lineHeight: 20 },
-  flex: { flex: 1 },
-  switchRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingRight: 14,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-  },
 });

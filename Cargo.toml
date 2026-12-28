@@ -6,7 +6,7 @@ default-members = ["crates/hangar-core", "crates/hangar-proto", "crates/hangard"
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A desktop app that runs many coding agents side by side, with sessions that outlive the window."
 license = "MIT OR Apache-2.0"
@@ -27,14 +27,20 @@ libc = "0.2"
 # Wakes the daemon's PTY reader on output, input and child exit; already under alacritty.
 polling = "3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-# WinRT, only for the notifications.
+# Claude Code's config is edited in place, so its key order and numbers must survive a rewrite.
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+# WinRT for the notifications, COM for the taskbar details of an extra window.
 windows = { version = "0.62", features = [
   "Data_Xml_Dom",
   "Foundation",
   "UI_Notifications",
+  "Win32_Storage_EnhancedStorage",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
   "Win32_System_Registry",
   "Win32_System_Threading",
+  "Win32_System_Variant",
+  "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows-sys = { version = "0.61", features = [

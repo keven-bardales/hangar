@@ -13,7 +13,8 @@ use std::path::Path;
 pub const DOCUMENT_HEAD: usize = 256 * 1024;
 
 /// The fields hangard asks `gh pr view --json` for.
-pub const GH_PR_FIELDS: &str = "number,state,isDraft,url,title,statusCheckRollup";
+pub const GH_PR_FIELDS: &str = "number,state,isDraft,url,title,statusCheckRollup,author,\
+headRefName,baseRefName,additions,deletions,changedFiles,reviewDecision,updatedAt";
 
 /// The fields hangard asks `gh issue view --json` for.
 pub const GH_ISSUE_FIELDS: &str = "title,state";
@@ -210,8 +211,24 @@ pub fn github_details(url: &str, json: &str) -> Option<LinkInfo> {
         source: SOURCE_GH.into(),
         state: state.map(str::to_string),
         checks,
+        pr: (link.kind == Kind::PullRequest).then(|| pr_facts(&value)),
         ..LinkInfo::default()
     })
+}
+
+fn pr_facts(value: &serde_json::Value) -> session_links::PrFacts {
+    let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let count = |key: &str| value.get(key).and_then(|v| v.as_u64()).unwrap_or_default();
+    session_links::PrFacts {
+        author: value.pointer("/author/login").and_then(|v| v.as_str()).unwrap_or_default().into(),
+        head: text("headRefName"),
+        base: text("baseRefName"),
+        additions: count("additions"),
+        deletions: count("deletions"),
+        files: count("changedFiles"),
+        review: text("reviewDecision"),
+        updated_at: text("updatedAt"),
+    }
 }
 
 /// Every ticket a Jira or Linear tool result names with its title: a Jira issue's `key`,
@@ -378,6 +395,18 @@ mod tests {
         assert_eq!((checks.failing, checks.passing), (1, 1));
         assert_eq!(checks.failed, ["test"]);
         assert_eq!(checks_label(&checks).as_deref(), Some("1 check falla"));
+    }
+
+    #[test]
+    fn a_pull_request_gives_its_author_branches_size_and_review() {
+        let json = r#"{"title":"Add currency","state":"OPEN","author":{"login":"alex"},
+            "headRefName":"feat/currency","baseRefName":"main","additions":120,"deletions":8,
+            "changedFiles":5,"reviewDecision":"APPROVED","updatedAt":"2026-12-10T15:00:00Z"}"#;
+        let facts = github_details(PR, json).unwrap().pr.unwrap();
+        assert_eq!((facts.author.as_str(), facts.head.as_str()), ("alex", "feat/currency"));
+        assert_eq!((facts.base.as_str(), facts.review.as_str()), ("main", "APPROVED"));
+        assert_eq!((facts.additions, facts.deletions, facts.files), (120, 8, 5));
+        assert_eq!(facts.updated_at, "2026-12-10T15:00:00Z");
     }
 
     #[test]

@@ -434,11 +434,11 @@ pub fn wake(daemon: &Arc<Daemon>, session: &str) -> Result<String, String> {
     }
 }
 
-/// `hangar view <nombre> --delete`.
-pub fn delete_view(daemon: &Daemon, name: &str, project: Option<&Path>) -> Result<String, String> {
+/// `hangar view <nombre> --delete`: the view of that name that shows exactly `projects`.
+pub fn delete_view(daemon: &Daemon, name: &str, projects: &[PathBuf]) -> Result<String, String> {
     let mut inner = daemon.lock();
     let before = inner.config.views.len();
-    inner.config.views.retain(|v| !(v.name == name && v.project.as_deref() == project));
+    inner.config.views.retain(|v| !v.is_view(name, projects));
     if inner.config.views.len() == before {
         return Err(format!("no encontré la vista «{name}»"));
     }

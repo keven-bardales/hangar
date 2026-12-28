@@ -170,17 +170,22 @@ fn a_tab_dragged_to_a_pane_edge_opens_beside_it_and_a_click_is_not_a_drag() {
 #[test]
 fn a_pinned_pane_keeps_its_session_and_the_list_opens_in_the_other() {
     let mut app = on_screen();
-    // Two panes of a 1440 px window beside the list are under 560 px: "Fijar" folds into the more button.
+    // Two panes offer the pin in the header's "Vista" menu.
     app.sidebar = false;
     let _ = app.update(Message::Run(Action::SplitBeside));
     let right = app.focus;
     let _ = app.update(Message::Select("b".into()));
     let left = app.panes.iter().map(|(p, _)| *p).find(|p| *p != right).expect("two panes");
     let _ = app.update(Message::PaneClicked(left));
+    let session = app.panes.get(left).and_then(|s| s.session.clone()).expect("a session");
+    let view = super::header_menu::Group::View;
+    let _ = app.update(Message::HeaderMenu(Some((session, left, view))));
     {
         let mut ui = super::ui_tests::ui(&app);
-        assert!(ui.find("Fijar").is_ok(), "two panes offer the pin");
+        let pin = "Fijar este panel: lo demás abre en el otro";
+        assert!(ui.find(pin).is_ok(), "two panes offer the pin");
     }
+    let _ = app.update(Message::HeaderMenu(None));
     let _ = app.update(views(Views::Pin(left)));
     assert_eq!(app.layout.pinned, Some(left));
     // The list (and Ctrl+K, the attention keys) open in the other pane.
@@ -297,4 +302,35 @@ fn each_split_pane_has_a_button_that_closes_it() {
     assert_eq!(app.panes.len(), 1, "the clicked pane closed");
     assert!(app.panes.get(empty).is_none());
     assert_eq!(app.focused(), Some("a"), "the session stays in the pane left");
+}
+
+#[test]
+fn a_header_menu_names_each_action_with_its_keys_and_closes_on_escape_or_a_pick() {
+    let (mut app, _) = super::ui_tests::two_tabs();
+    let code = super::header_menu::Group::Code;
+    let messages: Vec<Message> = {
+        let mut ui = super::ui_tests::ui(&app);
+        assert!(ui.find("Árbol de archivos").is_err(), "closed until its button is pressed");
+        ui.click(super::header_menu::button_id("a", code)).expect("the Código button");
+        ui.into_messages().collect()
+    };
+    super::ui_tests::run(&mut app, messages);
+    {
+        let mut ui = super::ui_tests::ui(&app);
+        for said in ["Código", "Árbol de archivos", "Ctrl+Shift+B", "Cambios sin commitear"] {
+            assert!(ui.find(said).is_ok(), "{said:?} is in the menu");
+        }
+        assert!(ui.find("Abrir en VS Code").is_ok() && ui.find("Ctrl+Shift+E").is_ok());
+    }
+    let escape = crate::keymap::Stroke {
+        key: crate::keymap::KeyName::Escape,
+        ctrl: false,
+        alt: false,
+        shift: false,
+    };
+    assert!(app.overlay_key(escape).is_some());
+    assert!(app.header_menu.is_none(), "Esc closes it");
+    super::ui_tests::menu_pick(&mut app, "a", code, "Commits de la rama");
+    assert!(app.header_menu.is_none(), "a pick closes it");
+    assert!(app.ides.on("a"), "and runs the row's action");
 }

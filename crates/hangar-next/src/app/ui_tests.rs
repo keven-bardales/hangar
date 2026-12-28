@@ -76,11 +76,28 @@ impl DaemonLink for Fake {
     fn save_config(&self, config: &hangar_core::config::Config) {
         self.saved.lock().unwrap().push(config.clone());
     }
-    fn new_session(&self, folder: PathBuf, _: bool) -> u64 {
-        self.tell(format!("new {}", folder.display()))
+    fn new_session(
+        &self,
+        folder: PathBuf,
+        name: Option<String>,
+        account: Option<&str>,
+        _: bool,
+    ) -> u64 {
+        let mut said = format!("new {}", folder.display());
+        if let Some(name) = name {
+            said.push_str(&format!(" named {name}"));
+        }
+        if let Some(account) = account {
+            said.push_str(&format!(" as {account}"));
+        }
+        self.tell(said)
     }
-    fn new_worktree(&self, repo: PathBuf, branch: &str) -> u64 {
-        self.ask(format!("worktree {} {branch}", repo.display()));
+    fn new_worktree(&self, repo: PathBuf, branch: &str, account: Option<&str>) -> u64 {
+        let mut said = format!("worktree {} {branch}", repo.display());
+        if let Some(account) = account {
+            said.push_str(&format!(" as {account}"));
+        }
+        self.ask(said);
         0
     }
     fn new_tab(&self, folder: PathBuf, run: hangar_client::Run) -> u64 {
@@ -138,7 +155,8 @@ pub(super) fn app() -> (App, Arc<Fake>) {
     app.handle = Some(Handle(fake.clone(), wake));
     app.link = Link::Up;
     // The machine's own ~/.claude-accounts.json stays out of the tests.
-    app.read_chat_accounts = Vec::new;
+    app.read_accounts = Vec::new;
+    app.read_folder_profiles = |_| HashMap::new();
     (app, fake)
 }
 
@@ -149,6 +167,45 @@ pub(super) fn ui(app: &App) -> Simulator<'_, Message> {
         ..iced::Settings::default()
     };
     Simulator::with_size(settings, (1440.0, 900.0), app.view())
+}
+
+/// Opens `group`'s menu in `session`'s header of a `width` by `height` window and clicks its
+/// row `label`, running what both clicks asked for.
+pub(super) fn menu_pick_at(
+    app: &mut App,
+    (width, height): (f32, f32),
+    session: &str,
+    group: super::header_menu::Group,
+    label: &str,
+) {
+    let settings = || iced::Settings {
+        fonts: FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect(),
+        default_font: UI,
+        ..iced::Settings::default()
+    };
+    let messages: Vec<Message> = {
+        let mut ui = Simulator::with_size(settings(), (width, height), app.view());
+        let button = super::header_menu::button_id(session, group);
+        ui.click(button).unwrap_or_else(|_| panic!("the {group:?} menu's button is on screen"));
+        ui.into_messages().collect()
+    };
+    run(app, messages);
+    let messages: Vec<Message> = {
+        let mut ui = Simulator::with_size(settings(), (width, height), app.view());
+        ui.click(label).unwrap_or_else(|_| panic!("{label:?} is in the {group:?} menu"));
+        ui.into_messages().collect()
+    };
+    run(app, messages);
+}
+
+/// [`menu_pick_at`] in the 1440 by 900 window of [`ui`].
+pub(super) fn menu_pick(
+    app: &mut App,
+    session: &str,
+    group: super::header_menu::Group,
+    label: &str,
+) {
+    menu_pick_at(app, (1440.0, 900.0), session, group, label);
 }
 
 /// Runs what a simulator produced through the window, as the runtime would.
@@ -262,11 +319,11 @@ fn the_project_filter_shows_whole_names_filters_as_typed_and_keeps_the_chosen_on
     };
     run(&mut app, messages);
     assert!(app.options, "scrolling the list keeps the popover open");
-    app.filters.project = Some(PathBuf::from("/c/runway-web"));
+    app.filters.projects = vec![PathBuf::from("/c/runway-web")];
     let choices = cards::project_choices(
         &app.local.settings.repos,
         &app.project_search,
-        app.filters.project.as_deref(),
+        &app.filters.projects,
     );
     let mut ui = ui(&app);
     let all = ui.find("Todos los proyectos").is_ok();
@@ -626,7 +683,7 @@ fn a_dropped_file_goes_to_the_pane_under_the_pointer() {
 #[test]
 fn a_new_free_chat_asks_the_account_with_personal_chosen() {
     let (mut app, fake) = app();
-    app.read_chat_accounts = || vec!["personal".into(), "work".into()];
+    app.read_accounts = || vec!["personal".into(), "work".into()];
     let _ = app.update(Message::Ask(Ask::NewChat));
     let _ = app.update(Message::PromptInput("plan".into()));
     {
@@ -648,7 +705,7 @@ fn a_new_free_chat_asks_the_account_with_personal_chosen() {
     assert_eq!(fake.said().last().map(String::as_str), Some("chat cliente Some(\"work\")"));
 
     let _ = app.update(Message::Ask(Ask::NewChat));
-    assert_eq!(app.chat_account, 0, "every new chat starts on the personal account");
+    assert_eq!(app.account, Some(0), "every new chat starts on the personal account");
 }
 
 #[test]
@@ -659,6 +716,130 @@ fn a_new_free_chat_with_one_account_asks_nothing() {
     assert!(ui(&app).find("Cuenta").is_err());
     let _ = app.update(Message::PromptSubmit);
     assert_eq!(fake.said().last().map(String::as_str), Some("chat plan None"));
+}
+
+/// Two accounts, and a picker listing `/w/hangar` and its worktree `/w/hangar/fix`, whose
+/// folder rules give `work`.
+fn with_two_accounts() -> (App, Arc<Fake>) {
+    let (mut app, fake) = app();
+    app.read_accounts = || vec!["personal".into(), "work".into()];
+    let wt = |path: &str, is_main| hangar_core::git::Worktree {
+        path: PathBuf::from(path),
+        branch: Some("main".into()),
+        is_main,
+    };
+    app.slow.repos = vec![crate::dialogs::Repo {
+        path: PathBuf::from("/w/hangar"),
+        name: "hangar".into(),
+        worktrees: vec![wt("/w/hangar", true), wt("/w/hangar/fix", false)],
+    }];
+    app.local.settings.repos = vec![PathBuf::from("/w/hangar")];
+    let profiles = [("/w/hangar", "work"), ("/w/hangar/fix", "work")];
+    let profiles = profiles.into_iter().map(|(f, p)| (PathBuf::from(f), p.to_string())).collect();
+    let _ = app.update(Message::FolderProfiles(profiles));
+    (app, fake)
+}
+
+fn click_label(app: &mut App, label: &str) {
+    let messages: Vec<Message> = {
+        let mut ui = ui(app);
+        ui.click(label).unwrap_or_else(|_| panic!("{label:?} is offered"));
+        ui.into_messages().collect()
+    };
+    run(app, messages);
+}
+
+#[test]
+fn a_new_session_in_a_folder_lights_its_folder_s_account_and_keeps_it_unless_changed() {
+    let (mut app, fake) = with_two_accounts();
+    let _ = app.update(Message::Run(Action::NewSession));
+    assert!(ui(&app).find("Cuenta").is_ok(), "the picker offers the accounts");
+    assert_eq!(app.lit_account(Some(std::path::Path::new("/w/hangar"))), Some(1), "work is lit");
+    let _ = app.update(Message::PickerFirst);
+    assert_eq!(fake.said().last().map(String::as_str), Some("new /w/hangar"));
+
+    let _ = app.update(Message::Run(Action::NewSession));
+    assert_eq!(app.account, None, "each box starts with no choice of his");
+    click_label(&mut app, "personal");
+    let _ = app.update(Message::PickerOpen(PathBuf::from("/w/hangar/fix")));
+    assert_eq!(fake.said().last().map(String::as_str), Some("new /w/hangar/fix as personal"));
+}
+
+#[test]
+fn a_new_worktree_takes_the_account_he_chose() {
+    let (mut app, fake) = with_two_accounts();
+    let _ = app.update(Message::Run(Action::NewWorktree));
+    let _ = app.update(Message::WorktreeChoose(PathBuf::from("/w/hangar")));
+    app.overlay = Overlay::None;
+    let _ = app.update(Message::Run(Action::NewWorktree));
+    assert!(ui(&app).find("Cuenta").is_ok(), "the worktree dialog offers the accounts");
+    assert_eq!(app.lit_account(Some(std::path::Path::new("/w/hangar"))), Some(1));
+    click_label(&mut app, "personal");
+    let _ = app.update(Message::WorktreeName("ED-9".into()));
+    let _ = app.update(Message::WorktreeChoose(PathBuf::from("/w/hangar")));
+    assert_eq!(fake.asked(), ["worktree /w/hangar ED-9 as personal"]);
+
+    let _ = app.update(Message::Ask(Ask::NewBranch(PathBuf::from("/w/hangar"))));
+    assert!(ui(&app).find("Cuenta").is_ok(), "the branch box offers the accounts too");
+    click_label(&mut app, "personal");
+    let _ = app.update(Message::PromptInput("ED-10".into()));
+    let _ = app.update(Message::PromptSubmit);
+    assert_eq!(
+        fake.asked().last().map(String::as_str),
+        Some("worktree /w/hangar ED-10 as personal")
+    );
+}
+
+#[test]
+fn with_one_account_a_new_session_asks_nothing() {
+    let (mut app, fake) = with_two_accounts();
+    app.read_accounts = Vec::new;
+    let _ = app.update(Message::Run(Action::NewSession));
+    assert!(ui(&app).find("Cuenta").is_err());
+    let _ = app.update(Message::PickerFirst);
+    assert_eq!(fake.said().last().map(String::as_str), Some("new /w/hangar"));
+}
+
+#[test]
+fn a_session_opens_again_on_another_account_from_its_menu() {
+    let (mut app, fake) = two_tabs();
+    app.read_accounts = || vec!["personal".into(), "work".into()];
+    let _ = app.update(Message::FolderProfiles(
+        [(PathBuf::from("/w/hangar/x"), "work".to_string())].into_iter().collect(),
+    ));
+    let _ = app.update(Message::Menu(Some("a".into())));
+    click_label(&mut app, "Abrir con otra cuenta…");
+    assert!(
+        matches!(&app.overlay, Overlay::Prompt { ask: Ask::OtherAccount(id), .. } if id == "a")
+    );
+    assert!(ui(&app).find("Abrir tarea a con otra cuenta").is_ok());
+    assert_eq!(
+        app.lit_other(Some(std::path::Path::new("/w/hangar/x"))),
+        Some(0),
+        "personal, not work"
+    );
+    let _ = app.update(Message::PromptSubmit);
+    assert_eq!(fake.said().last().map(String::as_str), Some("new /w/hangar/x as personal"));
+
+    let _ = app.update(Message::Ask(Ask::OtherAccount("a".into())));
+    click_label(&mut app, "work");
+    let _ = app.update(Message::PromptInput("en work".into()));
+    let _ = app.update(Message::PromptSubmit);
+    assert_eq!(
+        fake.said().last().map(String::as_str),
+        Some("new /w/hangar/x named en work as work")
+    );
+}
+
+#[test]
+fn with_one_account_the_menu_s_other_account_says_so_and_opens_nothing() {
+    let (mut app, fake) = two_tabs();
+    let _ = app.update(Message::Ask(Ask::OtherAccount("a".into())));
+    assert!(ui(&app).find(ONE_ACCOUNT).is_ok());
+    let before = fake.said().len();
+    let _ = app.update(Message::PromptSubmit);
+    assert_eq!(fake.said().len(), before, "no session opens");
+    assert!(matches!(app.overlay, Overlay::Prompt { .. }), "the box stays");
 }
 
 #[test]
@@ -676,7 +857,7 @@ fn a_box_with_typed_text_keeps_it_on_an_outside_click() {
 fn the_list_holds_its_order_while_a_menu_is_open() {
     let (mut app, _) = two_tabs();
     let before = app.order.clone();
-    app.menu = Some(("a".into(), Point::ORIGIN));
+    app.menu = Some(CardMenu::on_card("a".into(), Point::ORIGIN));
     app.snapshot.sessions.reverse();
     app.snapshot.sessions[0].state = "needs-you".into();
     app.snapshot.sessions[0].attention = Some(0);

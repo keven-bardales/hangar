@@ -58,8 +58,10 @@ stopping a single agent. The GTK window was removed once `hangar-next` replaced 
   `control/requests` and `replies`, and `control/sessions.json`. The `hangar` CLI and the Claude
   Code hooks keep working with no change. Requests that change what is on screen (`Show`, which
   `hangar show` and `hangar next` send, `Open` and `Filter`) and `hangar shot` are
-  forwarded to the client that said it is a window; with none attached the daemon answers that no
-  window is open, and a shot request waits for one. Saving a view only edits `config.json`, so
+  forwarded to a client that said it is a window. With several windows open (the work
+  one is a second window), it is the one the user used last: a window sends `Showing` when he
+  opens a session in it or brings it to the front, and the newest window wins before any did.
+  With none attached the daemon answers that no window is open, and a shot request waits for one. Saving a view only edits `config.json`, so
   the daemon does it itself. The daemon marks its `sessions.json` with `"writer": "hangard"`.
 - **The lid ("☕").** The daemon holds the `handle-lid-switch` inhibitor (`systemd-inhibit` on
   Linux, a no-sleep request on Windows) for `hangar lid` and for `ClientMessage::Lid`, and says
@@ -205,8 +207,16 @@ every session it starts, so a window opened from inside one is a client of that 
 When the daemon's terminal for a session changes size (another client typed into it, or the
 attach found it at another size) the window hears `Resized` and gives its own grid that size
 without sending it back as its own, so the bytes that follow draw on the grid they were written
-for. `Redraw` resets the screen as `Attached` does, and `Bye` ends the connection, after which
-the client reconnects as it does when the daemon goes away.
+for. The window resizes its own grid as soon as its pane changes and the daemon hears the size
+100 ms later, so a size the terminal does not take (another client typed last, or the pane
+shrank and grew back to the size the terminal already has) is answered with `Redraw` and a
+fresh snapshot; without it that grid kept a shape the program never drew for and the pane
+showed black. `Redraw` resets the screen as `Attached` does, and `Bye` ends the connection, after which
+the client reconnects as it does when the daemon goes away. The reset empties the window's
+scrollback, and the snapshot that follows writes it again from the oldest line down. When the
+user had scrolled up, the window keeps the same line at the top of the pane, found by its
+position from the oldest line, while the snapshot arrives and for 2 seconds after it, unless
+the user scrolls in that time. The text being read stays where it is.
 
 ## Protocol
 
@@ -312,10 +322,10 @@ Switching is: close the installed Hangar, start `hangard`, start a client. Going
 ## Known gaps
 
 - The state held while the user types is a window feature the daemon does not compute.
-  `sessions.json`'s `active` is the session the newest window last reported with
+  `sessions.json`'s `active` is the session the window used last reported with
   `ClientMessage::Showing`.
-- Estado lines come from transcripts under `~/.claude/projects` and `~/.claude-work/projects`
-  only; a status line copy exists only while the user's `statusLine` tee is installed.
+- Estado lines come from transcripts under the `projects` folder of each account (`~/.claude`,
+  `~/.claude-work`) only; a status line copy exists only while the user's `statusLine` tee is installed.
 - The daemon sends `DaemonMessage::ConfigChanged` to every other client when one saves
   settings, which applies them at once. Two windows changing
   the same top-level field: the later save wins.

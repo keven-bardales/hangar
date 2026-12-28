@@ -318,10 +318,13 @@ pub enum Action {
     Wake {
         session: String,
     },
-    /// Forget a saved view.
+    /// Forget the saved view of this name that shows exactly these projects: `project` and
+    /// `more_projects` as its `ViewRecord` holds them.
     DeleteView {
         name: String,
         project: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more_projects: Vec<PathBuf>,
     },
     /// Open a session's folder in one of [`OUTSIDE`].
     Outside {
@@ -339,6 +342,15 @@ pub enum Action {
     Raise {
         #[serde(default)]
         args: Vec<String>,
+    },
+    /// Show a presentation over the whole window; with `add`, its slides join the one on
+    /// screen. `at` is the slide to show, from 0.
+    Present {
+        deck: crate::present::Deck,
+        #[serde(default)]
+        add: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<usize>,
     },
     /// An action a newer program sent that this one does not know; answered as not done.
     #[serde(other)]
@@ -371,6 +383,7 @@ impl Action {
             Action::Show { .. }
             | Action::Open { .. }
             | Action::Filter { .. }
+            | Action::Present { .. }
             | Action::Close { .. } => true,
             Action::New { background, .. } => !background,
             Action::Send { .. }
@@ -432,6 +445,7 @@ impl Action {
             | Action::RemoveProject { .. }
             | Action::Icon { .. }
             | Action::Filter { .. }
+            | Action::Present { .. }
             | Action::SaveView { .. }
             | Action::Lid { .. }
             | Action::Detail { .. }
@@ -499,19 +513,25 @@ pub fn allowed(
         Action::New { .. } => false,
         Action::AddProject { repo }
         | Action::RemoveProject { repo }
-        | Action::Icon { repo, .. }
-        | Action::Filter { record: ViewRecord { project: Some(repo), .. } }
-        | Action::SaveView { record: ViewRecord { project: Some(repo), .. } }
-        | Action::DeleteView { project: Some(repo), .. } => resolver.for_folder(repo) == caller,
+        | Action::Icon { repo, .. } => resolver.for_folder(repo) == caller,
+        // A view names every project it shows; one of another account refuses the whole view.
+        Action::Filter { record } | Action::SaveView { record } => {
+            record.chosen_projects().iter().all(|repo| resolver.for_folder(repo) == caller)
+        }
+        // The daemon deletes only the view that shows exactly the projects named here, so a
+        // view with a project of another account is out of the caller's reach.
+        Action::DeleteView { project, more_projects, .. } => {
+            project.iter().chain(more_projects).all(|repo| resolver.for_folder(repo) == caller)
+        }
         // These name nothing that belongs to an account; the daemon leaves the sessions
         // and events of other accounts out of `Detail` and `Events` itself.
-        Action::Filter { .. }
-        | Action::SaveView { .. }
-        | Action::DeleteView { .. }
-        | Action::Lid { .. }
+        Action::Lid { .. }
         | Action::Detail { .. }
         | Action::Events { .. }
         | Action::Quiet { .. } => true,
+        // A presentation shows the user files the agent can already read, and none of
+        // another account's sessions.
+        Action::Present { .. } => true,
         action => match (action.session(), session_folder) {
             (Some(session), Some(folder)) => resolver.account_of(session, folder) == caller,
             _ => false,
@@ -947,6 +967,17 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_of_any_account_presents() {
+        use crate::accounts::{Resolver, Rules};
+        let home = Path::new("/h");
+        let rules = Rules::parse(r#"{"profiles":{"personal":"","work":"/h/.claude-work"}}"#);
+        let resolver = Resolver::fixed(home, rules, Default::default(), Path::new("/none"));
+        let present = Action::Present { deck: Default::default(), add: false, at: None };
+        let agent = request(Some("/h/.claude-work"), present);
+        assert!(allowed(&resolver, &agent, None, Path::new("/h/hangar-chats")));
+    }
+
+    #[test]
     fn a_missing_transcript_waits_for_claude_only_while_the_session_is_new() {
         let now = 1_795_874_709_000;
         let id = |ms: u64| format!("{:x}", u128::from(ms) * 1_000_000 + 123);
@@ -1058,13 +1089,50 @@ mod tests {
             Action::RemoveWorktree { session: session.clone(), force: false },
             Action::Wake { session: session.clone() },
             Action::Outside { session: session.clone(), program: "code".into() },
-            Action::DeleteView { name: "v".into(), project: Some("/h/work/repo".into()) },
+            Action::DeleteView {
+                name: "v".into(),
+                project: Some("/h/work/repo".into()),
+                more_projects: Vec::new(),
+            },
             Action::Open { session, what: Target::Chat },
         ] {
             assert!(check(mine, action.clone(), Some("/h/x")), "{action:?}");
             assert!(!check(theirs, action.clone(), Some("/h/x")), "{action:?}");
         }
         assert!(check(theirs, Action::Filter { record: ViewRecord::default() }, None));
+        // A view of several projects is theirs only when every one of them is.
+        let (work_repo, home_repo) = (PathBuf::from("/h/work/repo"), PathBuf::from("/h/own"));
+        let several = |first: &PathBuf, other: &PathBuf| ViewRecord {
+            project: Some(first.clone()),
+            more_projects: vec![other.clone()],
+            ..Default::default()
+        };
+        let no_first = ViewRecord { more_projects: vec![work_repo.clone()], ..Default::default() };
+        for record in [several(&home_repo, &work_repo), several(&work_repo, &home_repo), no_first] {
+            for action in [
+                Action::Filter { record: record.clone() },
+                Action::SaveView { record: record.clone() },
+            ] {
+                assert!(!check(theirs, action.clone(), None), "{action:?}");
+                assert!(check(None, action, None), "the user chooses any project");
+            }
+        }
+        // Deleting names every project of the view, so a mixed one is nobody's to delete.
+        let delete = |first: Option<&PathBuf>, more: &[PathBuf]| Action::DeleteView {
+            name: "mixta".into(),
+            project: first.cloned(),
+            more_projects: more.to_vec(),
+        };
+        let (work, home) = (std::slice::from_ref(&work_repo), std::slice::from_ref(&home_repo));
+        assert!(!check(mine, delete(Some(&work_repo), home), None));
+        assert!(!check(theirs, delete(Some(&work_repo), home), None));
+        assert!(!check(theirs, delete(None, work), None), "nor one with no first project");
+        assert!(check(mine, delete(Some(&work_repo), work), None));
+        assert!(check(theirs, delete(None, &[]), None), "a view of every project is anyone's");
+        assert!(check(None, delete(Some(&work_repo), home), None), "the user deletes any view");
+        let both_work = several(&work_repo, &PathBuf::from("/h/work/other"));
+        assert!(check(mine, Action::Filter { record: both_work.clone() }, None));
+        assert!(!check(theirs, Action::SaveView { record: both_work }, None));
         // These answer only with what the caller may see, so they are let through.
         assert!(check(theirs, Action::Detail { sessions: vec!["w".into()] }, None));
         assert!(check(theirs, Action::Events { since_ms: 0, wait_ms: 0 }, None));

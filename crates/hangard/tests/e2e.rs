@@ -110,6 +110,8 @@ fn profile(test: &str, command: &str) -> (Scratch, PathBuf, PathBuf) {
 fn hangard(profile: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_hangard"));
     command.args(args).arg("--profile").arg(profile);
+    // Never write the real home's Claude Code config from a test.
+    command.env("HANGAR_NO_CLAUDE_TRUST", "1");
     command
 }
 
@@ -270,6 +272,53 @@ fn every_attached_client_hears_the_size_the_last_typist_gave_the_terminal() {
     assert_eq!(heard, vec![(80, 20), (100, 30)]);
 }
 
+/// The first `redraw` notice for `session`, gathering output on the way.
+fn redraw_of(
+    rx: &mpsc::Receiver<Frame<DaemonMessage>>,
+    session: &str,
+    output: &mut String,
+) -> (u16, u16) {
+    wait_for(rx, output, "the redraw", |f, _| match f {
+        Frame::Message(DaemonMessage::Redraw { session: s, cols, rows }) if s == session => {
+            Some((*cols, *rows))
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn a_resize_the_terminal_does_not_take_sends_that_client_the_screen_again() {
+    let (mut scratch, profile, folder) = profile("resize-redraw", &format!("echo {MARKER}"));
+    scratch.daemon = Some(start_daemon(&profile));
+    let endpoint = endpoint_of(&profile);
+    let (a, a_rx) = client(&endpoint);
+    let session = new_session(&a, &a_rx, &folder, 1);
+    attach(&a, &session, 2, 100, 30);
+    let mut a_out = String::new();
+    wait_for(&a_rx, &mut a_out, "the marker", |_, out| out.contains(MARKER).then_some(()));
+    type_line(&a, &session, "echo a-typed");
+    wait_for(&a_rx, &mut a_out, "A's echo", |_, out| out.contains("a-typed\r").then_some(()));
+
+    // A window that shrank its grid and grew it back asks for the size the terminal has.
+    let same = ClientMessage::Resize { session: session.clone(), cols: 100, rows: 30 };
+    send(&a, Frame::Message(same));
+    let mut redrawn = String::new();
+    assert_eq!(redraw_of(&a_rx, &session, &mut redrawn), (100, 30));
+    wait_for(&a_rx, &mut redrawn, "the screen again", |_, out| {
+        out.contains("a-typed").then_some(())
+    });
+
+    // A window that did not type last keeps the typist's size and gets the screen at it.
+    let (b, b_rx) = client(&endpoint);
+    attach(&b, &session, 1, 100, 30);
+    wait_for(&b_rx, &mut String::new(), "B attached", |f, _| {
+        matches!(f, Frame::Message(DaemonMessage::Attached { .. })).then_some(())
+    });
+    let other = ClientMessage::Resize { session: session.clone(), cols: 80, rows: 20 };
+    send(&b, Frame::Message(other));
+    assert_eq!(redraw_of(&b_rx, &session, &mut String::new()), (100, 30));
+}
+
 #[test]
 fn a_client_that_never_reads_keeps_the_daemon_small_while_another_gets_the_whole_flood() {
     let (mut scratch, profile, folder) = profile("flood", &format!("echo {MARKER}"));
@@ -427,6 +476,7 @@ fn a_client_sees_a_session_s_output_types_into_it_and_the_cli_renames_it() {
     let daemon = Command::new(env!("CARGO_BIN_EXE_hangard"))
         .arg("--profile")
         .arg(&profile)
+        .env("HANGAR_NO_CLAUDE_TRUST", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1078,6 +1128,43 @@ fn a_new_worktree_and_a_new_free_chat_each_open_a_session() {
     assert!(!answer(&rx, 4).0, "a repository Hangar does not know is refused");
 }
 
+/// A folder session and a new worktree take an account, refused when
+/// `~/.claude-accounts.json` does not name it; without one they open as before.
+#[test]
+fn a_new_session_s_account_must_be_a_known_profile() {
+    let (mut scratch, profile, repo) = profile_with_repo("new-account");
+    scratch.daemon = Some(start_daemon(&profile));
+    let (stream, rx) = client(&endpoint_of(&profile));
+    // No machine names a profile like this, so the refusal does not depend on its file.
+    let nobody = "no-such-account-e2e".to_string();
+    let new = |id: u64, folder: PathBuf, repo: Option<PathBuf>, account: Option<String>| {
+        ClientMessage::New {
+            id,
+            folder,
+            name: None,
+            asleep: true,
+            branch: repo.as_ref().map(|_| "feat-acct".to_string()),
+            repo,
+            chat: None,
+            account,
+            run: None,
+        }
+    };
+    send(&stream, Frame::Message(new(1, repo.clone(), None, Some(nobody.clone()))));
+    let (ok, said) = answer(&rx, 1);
+    assert!(!ok && said.contains("no conozco la cuenta"), "{said}");
+
+    send(&stream, Frame::Message(new(2, PathBuf::new(), Some(repo.clone()), Some(nobody))));
+    let (ok, said) = answer(&rx, 2);
+    assert!(!ok && said.contains("no conozco la cuenta"), "{said}");
+    let made = scratch.root.join("workspaces/repo/feat-acct");
+    assert!(!made.exists(), "a refused account leaves no worktree behind");
+
+    send(&stream, Frame::Message(new(3, repo.clone(), None, None)));
+    let (ok, said) = answer(&rx, 3);
+    assert!(ok, "without an account a folder opens as before: {said}");
+}
+
 /// One HTTP request to the phone server on `port`: the status line and the body.
 fn http(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> (String, String) {
     use std::io::{Read, Write};
@@ -1166,6 +1253,28 @@ fn the_phone_lists_sessions_with_the_token_and_what_it_says_reaches_the_terminal
     wait_for(&rx, &mut out, "the phone's message typed", |_, o| {
         o.contains("phone-42").then_some(())
     });
+
+    // The live terminal draws the same grid, and a held request answers when it changes.
+    let live = |query: &str| {
+        let path = format!("/api/sessions/{session}/live?n=100{query}");
+        let (status, body) = http(port, "GET", &path, Some(&settings.token), "");
+        assert!(status.contains("200"), "{status} {body}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()
+    };
+    let drawn = live("");
+    assert!(drawn["lines"].to_string().contains("phone-42"), "{drawn}");
+    assert_eq!((&drawn["cols"], &drawn["asleep"]), (&100.into(), &false.into()));
+    let version = drawn["version"].as_str().unwrap().to_string();
+    let (status, _) = http(port, "POST", &path, Some(&settings.token), r#"{"text":"echo again"}"#);
+    assert!(status.contains("200"), "{status}");
+    let changed = live(&format!("&known={version}&wait=15"));
+    assert!(changed["lines"].is_array(), "news before the wait is over: {changed}");
+
+    // The old link's token is not a phone with Face ID, so it types nothing by itself.
+    for (what, body) in [("type", r#"{"text":"ls"}"#), ("fit", r#"{"cols":40,"rows":30}"#)] {
+        let path = format!("/api/sessions/{session}/{what}");
+        assert!(http(port, "POST", &path, Some(&settings.token), body).0.contains("403"));
+    }
 }
 
 #[test]
@@ -1497,10 +1606,27 @@ fn the_daemon_answers_an_agent_s_reads_and_changes_of_a_session() {
 
     let record = hangar_core::config::ViewRecord { name: "mías".into(), ..Default::default() };
     assert!(ask(&profile, None, Action::SaveView { record }).ok);
-    let delete = || Action::DeleteView { name: "mías".into(), project: None };
+    let delete =
+        || Action::DeleteView { name: "mías".into(), project: None, more_projects: Vec::new() };
     let deleted = ask(&profile, None, delete());
     assert_eq!((deleted.ok, deleted.message.as_str()), (true, "borré la vista «mías»"));
     assert!(!ask(&profile, None, delete()).ok, "a deleted view is gone");
+    // A view of two projects is deleted by naming both, never by its first alone.
+    let (first, other) = (std::path::PathBuf::from("/w/uno"), std::path::PathBuf::from("/w/dos"));
+    let record = hangar_core::config::ViewRecord {
+        name: "dos".into(),
+        project: Some(first.clone()),
+        more_projects: vec![other.clone()],
+        ..Default::default()
+    };
+    assert!(ask(&profile, None, Action::SaveView { record }).ok);
+    let by = |more_projects: Vec<std::path::PathBuf>| Action::DeleteView {
+        name: "dos".into(),
+        project: Some(first.clone()),
+        more_projects,
+    };
+    assert!(!ask(&profile, None, by(Vec::new())).ok, "its first project does not name it");
+    assert!(ask(&profile, None, by(vec![other.clone()])).ok);
 
     let quiet = ask(&profile, None, Action::Quiet { on: true, until_ms: None });
     assert_eq!(quiet.message, "No molestar encendido hasta que lo apagues");

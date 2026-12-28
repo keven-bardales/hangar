@@ -117,6 +117,14 @@ pub fn ghost_on(p: &Palette, on: bool, status: button::Status) -> button::Style 
     s
 }
 
+/// How wide the ring of the control under the keyboard is: `border.focus_width` of the tokens.
+pub const RING: f32 = 2.0;
+
+/// The border of a control while the keyboard is on it: the accent, keeping its corners.
+pub fn ring(p: &Palette, base: Border) -> Border {
+    Border { color: color(p.accent.default), width: RING, ..base }
+}
+
 /// A chip that toggles a filter: a 1 px border, the accent's soft fill and border when on.
 pub fn chip(p: &Palette, on: bool, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);

@@ -1,5 +1,7 @@
+use crate::config::ViewRecord;
 use crate::pr::PrState;
 use crate::status::State;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 /// How the session list is ordered. `Attention` is the default: whatever asks for the user comes
@@ -119,7 +121,8 @@ fn pr_group_title(pr: Option<PrState>) -> String {
 /// What the sidebar is currently showing: `None` in a filter means "everything".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filters {
-    pub project: Option<PathBuf>,
+    /// The projects the list shows; empty means every project.
+    pub projects: Vec<PathBuf>,
     /// Projects left out of the list, whatever else is chosen: "everything but these".
     pub hide_projects: Vec<PathBuf>,
     /// The states the sidebar is showing. Empty means every state, which is what it opens with.
@@ -184,8 +187,8 @@ pub struct Group {
 }
 
 fn keep(candidate: &Candidate, filters: &Filters) -> bool {
-    if let Some(project) = &filters.project
-        && candidate.project.as_ref() != Some(project)
+    if !filters.projects.is_empty()
+        && !candidate.project.as_ref().is_some_and(|p| filters.projects.contains(p))
     {
         return false;
     }
@@ -450,6 +453,16 @@ pub fn select(candidates: &[Candidate], filters: &Filters) -> Vec<Group> {
         .collect()
 }
 
+/// The extra window a session's notifications belong to: the first, by the order given, whose
+/// filters show it. `None` leaves them to the first window, so a session that no extra window
+/// shows still reaches the user.
+pub fn notifying_window<'a>(
+    candidate: &Candidate,
+    windows: &'a [(String, Filters)],
+) -> Option<&'a str> {
+    windows.iter().find(|(_, filters)| keep(candidate, filters)).map(|(name, _)| name.as_str())
+}
+
 /// Every visible session id, flat, in the order the sidebar shows them.
 pub fn flat(candidates: &[Candidate], filters: &Filters) -> Vec<String> {
     select(candidates, filters).into_iter().flat_map(|g| g.ids).collect()
@@ -546,9 +559,241 @@ pub fn peek_size(window_width: i32, window_height: i32, sidebar_width: i32) -> (
     (width, height)
 }
 
+/// The filters a saved view or the config's current ones stand for. A record of an older
+/// Hangar with one `state` reads as a list of one.
+pub fn filters_from(record: &ViewRecord) -> Filters {
+    let states: Vec<State> = match record.states.is_empty() {
+        true => record.state.as_deref().and_then(State::from_slug).into_iter().collect(),
+        false => record.states.iter().filter_map(|slug| State::from_slug(slug)).collect(),
+    };
+    Filters {
+        projects: record.chosen_projects(),
+        hide_projects: record.hide_projects.clone(),
+        states,
+        unread: record.unread,
+        sort: Sort::from_slug(&record.sort).unwrap_or_default(),
+        group: Grouping::from_slug(&record.group).unwrap_or_default(),
+        hide_default_branch: record.hide_default_branch,
+        hide_detached: record.hide_detached,
+        only_waiting: record.only_waiting,
+    }
+}
+
+/// Where a session stands in "solo lo que te espera", top first: it needs his answer or a
+/// decision, it works, it finished and he has not read it, it finished and he has. The state
+/// is the card's, so a reply that asks him is already `NeedsYou` and his own mark wins.
+pub fn queue_group(state: State, unread: bool) -> u8 {
+    match state {
+        State::NeedsYou => 0,
+        State::Working => 1,
+        _ if unread => 2,
+        _ => 3,
+    }
+}
+
+/// How long a session that left a group keeps its place there: a state that flickers back
+/// within it returns to where it was instead of the bottom.
+pub const QUEUE_HOLD_MS: u64 = 120_000;
+
+/// The order of "solo lo que te espera" as a queue: inside each [`queue_group`] the session
+/// that came into it first stays first, and one coming in goes to the bottom. Nothing else
+/// moves a card, so activity never reshuffles the list.
+#[derive(Debug, Default)]
+pub struct Queue {
+    /// Each listed session's group and the turn it came into it.
+    seen: HashMap<String, (u8, u64)>,
+    /// The places sessions left lately, by session and group, with when they left.
+    left: HashMap<(String, u8), (u64, u64)>,
+    next: u64,
+}
+
+impl Queue {
+    /// `ids` in queue order at `now_ms`. `place` gives a session's group and how long it has
+    /// been quiet, which orders the ones coming in at once: the one quiet longest has waited
+    /// longest.
+    pub fn arrange(
+        &mut self,
+        ids: &[String],
+        place: impl Fn(&str) -> (u8, u64),
+        now_ms: u64,
+    ) -> Vec<String> {
+        self.seen.retain(|id, _| ids.contains(id));
+        self.left.retain(|_, (_, at)| now_ms.saturating_sub(*at) < QUEUE_HOLD_MS);
+        let mut coming: Vec<(&String, u8, u64)> = Vec::new();
+        for id in ids {
+            let (group, quiet) = place(id);
+            match self.seen.get(id).copied() {
+                Some((was, _)) if was == group => {}
+                Some((was, stamp)) => {
+                    self.left.insert((id.clone(), was), (stamp, now_ms));
+                    coming.push((id, group, quiet));
+                }
+                None => coming.push((id, group, quiet)),
+            }
+        }
+        coming.sort_by_key(|(_, _, quiet)| std::cmp::Reverse(*quiet));
+        for (id, group, _) in coming {
+            let back = self.left.remove(&(id.clone(), group)).map(|(stamp, _)| stamp);
+            let stamp = back.unwrap_or_else(|| {
+                self.next += 1;
+                self.next
+            });
+            self.seen.insert(id.clone(), (group, stamp));
+        }
+        let mut ordered = ids.to_vec();
+        ordered.sort_by_key(|id| self.seen.get(id).copied());
+        ordered
+    }
+}
+
+/// The pull request filters "Opciones" offers: slug and label. "none" keeps the sessions with
+/// no pull request.
+pub const PR_FILTERS: [(&str, &str); 5] = [
+    ("open", "abierto"),
+    ("draft", "borrador"),
+    ("merged", "integrado"),
+    ("closed", "cerrado"),
+    ("none", "sin PR"),
+];
+
+/// Whether a session whose pull request is in state `pr` passes the PR filter `filter`; an
+/// empty filter passes everything.
+pub fn pr_passes(filter: &str, pr: Option<&str>) -> bool {
+    match (filter, pr) {
+        ("", _) => true,
+        ("none", pr) => pr.is_none(),
+        (filter, pr) => pr == Some(filter),
+    }
+}
+
+/// What the window adds to [`select`]'s order: the PR filter drops what `keep` refuses, and
+/// pinned sessions go first, as their own "Fijadas" group when the list is grouped. Attention
+/// mode keeps its own order, so pins wait outside it.
+pub fn narrow(
+    groups: Vec<Group>,
+    keep: impl Fn(&str) -> bool,
+    pinned: &std::collections::BTreeSet<String>,
+    pins: bool,
+) -> Vec<Group> {
+    let mut groups: Vec<Group> = groups
+        .into_iter()
+        .map(|g| Group { title: g.title, ids: g.ids.into_iter().filter(|id| keep(id)).collect() })
+        .filter(|g| !g.ids.is_empty())
+        .collect();
+    if !pins || pinned.is_empty() {
+        return groups;
+    }
+    let mut first = Vec::new();
+    for group in &mut groups {
+        first.extend(group.ids.iter().filter(|id| pinned.contains(*id)).cloned());
+        group.ids.retain(|id| !pinned.contains(id));
+    }
+    if first.is_empty() {
+        return groups;
+    }
+    let grouped = groups.iter().any(|g| g.title.is_some());
+    groups.retain(|g| !g.ids.is_empty());
+    match (grouped, groups.first_mut()) {
+        (false, Some(only)) => {
+            first.append(&mut only.ids);
+            only.ids = first;
+        }
+        (false, None) => groups.push(Group { title: None, ids: first }),
+        (true, _) => groups.insert(0, Group { title: Some("Fijadas".into()), ids: first }),
+    }
+    groups
+}
+
+/// Puts the `pinned` sessions first whatever the list keeps, for attention mode: he pins what
+/// he focuses on, so it stays on top even when the list would leave it out.
+pub fn pins_first(groups: &mut Vec<Group>, pinned: Vec<String>) {
+    if pinned.is_empty() {
+        return;
+    }
+    for group in groups.iter_mut() {
+        group.ids.retain(|id| !pinned.contains(id));
+    }
+    match groups.first_mut() {
+        Some(group) => {
+            group.ids.splice(0..0, pinned);
+        }
+        None => groups.push(Group { title: None, ids: pinned }),
+    }
+}
+
+/// The whole list a `record` of filters shows, in the window's order: its filters, its pull
+/// request filter, the pins and, in attention mode, the `queue`. The phone draws this, so both
+/// screens agree without the phone repeating the rules.
+pub fn arranged(
+    candidates: &[Candidate],
+    record: &ViewRecord,
+    pinned: &BTreeSet<String>,
+    queue: &mut Queue,
+    now_ms: u64,
+) -> Vec<Group> {
+    let filters = filters_from(record);
+    let find = |id: &str| candidates.iter().find(|c| c.id == id);
+    let mut groups = narrow(
+        select(candidates, &filters),
+        |id| pr_passes(&record.pr, find(id).and_then(|c| c.pr).map(PrState::slug)),
+        pinned,
+        !filters.only_waiting,
+    );
+    if filters.only_waiting {
+        let place =
+            |id: &str| find(id).map_or((3, 0), |c| (queue_group(c.state, c.unread), c.quiet_ms));
+        for group in &mut groups {
+            group.ids = queue.arrange(&group.ids, place, now_ms);
+        }
+        let here = candidates.iter().filter(|c| pinned.contains(&c.id));
+        pins_first(&mut groups, here.map(|c| c.id.clone()).collect());
+    }
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_notifies_in_the_first_extra_window_that_shows_it_or_else_the_first_window() {
+        let phase = candidate("p", State::NeedsYou, "pagos", "/w/portal", 1);
+        let api = candidate("a", State::NeedsYou, "monitor", "/w/api", 1);
+        let only = |project: &str| Filters {
+            projects: vec![PathBuf::from(project)],
+            only_waiting: true,
+            ..Filters::default()
+        };
+        let windows =
+            vec![("2".to_string(), only("/w/portal")), ("3".to_string(), Filters::default())];
+        assert_eq!(notifying_window(&phase, &windows), Some("2"));
+        assert_eq!(notifying_window(&api, &windows), Some("3"), "window 3 shows every project");
+        assert_eq!(notifying_window(&api, &windows[..1]), None, "no extra window shows it");
+        assert_eq!(notifying_window(&phase, &[]), None);
+    }
+
+    #[test]
+    fn the_shared_list_applies_the_pull_request_filter_pins_and_attention_queue() {
+        let mut open = candidate("a", State::Done, "a", "/r", 1);
+        open.pr = Some(PrState::Open);
+        let list = [
+            open,
+            candidate("b", State::Working, "b", "/r", 2),
+            candidate("c", State::NeedsYou, "c", "/r", 3),
+        ];
+        let ids = |record: &ViewRecord, pinned: &[&str]| -> Vec<String> {
+            let pinned = pinned.iter().map(|id| id.to_string()).collect();
+            let groups = arranged(&list, record, &pinned, &mut Queue::default(), 1_000);
+            groups.into_iter().flat_map(|group| group.ids).collect()
+        };
+        let mut record = ViewRecord { pr: "open".into(), ..ViewRecord::default() };
+        assert_eq!(ids(&record, &[]), ["a"]);
+        record.pr = String::new();
+        assert_eq!(ids(&record, &["b"])[0], "b", "a pinned session goes first");
+        record.only_waiting = true;
+        assert_eq!(ids(&record, &["b"])[0], "b", "and in attention mode, whatever its state");
+        assert!(ids(&record, &[]).contains(&"c".to_string()));
+    }
 
     /// `activity` is a step on an arbitrary scale: a session with a higher one was opened later
     /// and moved later, which is all any order here needs.
@@ -803,8 +1048,30 @@ mod tests {
     }
 
     #[test]
+    fn several_chosen_projects_show_together_and_the_rest_stays_out() {
+        let mut all = sample();
+        all.push(candidate("e", State::Done, "otra", "atlas", 500));
+        let mut loose = candidate("f", State::Done, "suelta", "x", 600);
+        loose.project = None;
+        all.push(loose);
+        let chosen = vec![PathBuf::from("runway"), PathBuf::from("atlas")];
+        let filters = Filters { projects: chosen.clone(), ..Filters::default() };
+        let mut shown = flat(&all, &filters);
+        shown.sort();
+        assert_eq!(shown, ["a", "c", "e"], "hangar and the session with no project stay out");
+        // A chosen project he also left out stays out.
+        let filters = Filters {
+            projects: chosen,
+            hide_projects: vec![PathBuf::from("atlas")],
+            states: vec![State::Working],
+            ..Filters::default()
+        };
+        assert_eq!(flat(&all, &filters), ["c"], "the other filters still apply");
+    }
+
+    #[test]
     fn filters_by_project_and_by_state_together() {
-        let filters = Filters { project: Some(PathBuf::from("runway")), ..Filters::default() };
+        let filters = Filters { projects: vec![PathBuf::from("runway")], ..Filters::default() };
         assert_eq!(flat(&sample(), &filters), ["a", "c"]);
 
         let filters = Filters { states: vec![State::NeedsYou], ..Filters::default() };

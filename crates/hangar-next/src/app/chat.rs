@@ -29,6 +29,7 @@ use super::{App, Message, UI_MEDIUM, UI_STRONG, background, color, later};
 use crate::chat::hover::SYMBOL_LINK;
 use crate::chat::markup::{self, Piece};
 use crate::chat::select::{self, Gesture, LineKey, Selectable};
+use crate::chat::smooth::Verdict;
 use crate::chat::status::{Source as StatusSource, Status};
 use crate::chat::voice;
 use crate::chat::worker::{Agent, Command, Event, Requests, Source, Watch};
@@ -47,8 +48,13 @@ use iced::widget::text::LineHeight;
 const MEDIA_PANEL: f32 = 300.0;
 /// The tallest the spoken presentation above the box grows; a taller visual scrolls.
 const PRESENTATION_HEIGHT: f32 = 420.0;
-/// How far above and below the viewport turns are still drawn.
-const OVERDRAW: f32 = 900.0;
+/// How far above and below the viewport turns are still drawn. Every turn drawn is laid out
+/// and painted on every scroll frame, so the margin is as small as scrolling a frame or two
+/// ahead of the list's report allows.
+pub(super) const OVERDRAW: f32 = 300.0;
+/// How far the list scrolls before it reports, which rebuilds the whole window: a third of
+/// the margin, so what scrolls into view was already drawn.
+const REPORT_EVERY: f32 = OVERDRAW / 3.0;
 /// The viewport assumed before the list first reports its size.
 const FIRST_VIEWPORT: f32 = 900.0;
 /// Older turns paged in when the top comes near.
@@ -94,14 +100,52 @@ const REWIND_KEY: Duration = Duration::from_millis(200);
 const ENTER_DELAY: Duration = Duration::from_millis(300);
 /// How often the prompt is read while Claude Code has not shown all of a message yet.
 const ECHO_POLL: Duration = Duration::from_millis(100);
-/// The longest wait for the prompt to show a message before Enter is pressed anyway; a picture
-/// is only shown once Claude Code has read its file.
+/// How long the prompt is read that often: nearly every message shows within it.
 const ECHO_WAIT: Duration = Duration::from_secs(5);
+/// How often the prompt is read after [`ECHO_WAIT`], while a message still has not shown.
+const ECHO_POLL_SLOW: Duration = Duration::from_millis(500);
+/// The longest wait for the prompt to show a message before it is given up on. No Enter is
+/// pressed meanwhile, so waiting is safe: a daemon busy with many sessions hands over a long
+/// paste and the screen that shows it many seconds late.
+pub(super) const ECHO_WAIT_MAX: Duration = Duration::from_secs(60);
+/// How often the screen is read while a message waits to be typed.
+const READY_POLL: Duration = Duration::from_millis(200);
+/// The longest a message waits to be typed while its session wakes, a dialog is on screen or
+/// an earlier message is still on its way.
+pub(super) const READY_WAIT: Duration = Duration::from_secs(120);
+/// The longest a message waits for the input box of a session that is awake and asks nothing;
+/// after it the message is typed anyway, as when no screen can be read.
+pub(super) const BOX_WAIT: Duration = Duration::from_secs(30);
+/// How old a message still waiting to be typed is when the clock settles it: past the longest
+/// its own looks wait, [`READY_WAIT`] then [`BOX_WAIT`].
+const TYPE_OVERDUE: Duration = Duration::from_secs(160);
+/// How old a typed message still not let go is when the clock gives up on it: past the
+/// longest wait to be typed, [`ECHO_WAIT_MAX`] and every Enter retry.
+const SEND_OVERDUE: Duration = Duration::from_secs(360);
 /// How long after Enter the prompt is first looked at again; each later look waits twice as
-/// long, for a Claude Code too busy to read the key at once.
+/// long, up to [`ENTER_CHECK_MAX`], for a Claude Code too busy to read the key at once.
 const ENTER_CHECK: Duration = Duration::from_millis(1000);
-/// How many more times Enter is pressed while the message stays in the prompt.
-const ENTER_RETRIES: u8 = 3;
+/// The longest wait between two Enters, so one pressed after a busy spell comes soon after it.
+const ENTER_CHECK_MAX: Duration = Duration::from_secs(8);
+/// How many more times Enter is pressed while the message stays in the prompt. Together they
+/// cover about 90 seconds: Claude Code ignores Enter while its Stop hooks run after a reply, and
+/// a hook may take a minute.
+pub(super) const ENTER_RETRIES: u8 = 12;
+/// How many times a message that did not go is sent again on its own before he is asked.
+pub(super) const AUTO_RETRIES: u8 = 3;
+/// The wait before the first of those retries; each later one waits three times longer.
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+
+/// How long to wait before sending a message again on its own for the `done` + 1th time.
+pub(super) fn retry_wait(done: u8) -> Duration {
+    RETRY_FIRST.saturating_mul(3u32.saturating_pow(u32::from(done)))
+}
+
+/// How long to wait before looking at the prompt again after Enter number `retried` + 2.
+pub(super) fn enter_wait(retried: u8) -> Duration {
+    let doubled = ENTER_CHECK.saturating_mul(2u32.saturating_pow(u32::from(retried) + 1));
+    doubled.min(ENTER_CHECK_MAX)
+}
 /// How many rows at the bottom of the screen hold Claude Code's prompt, a long message
 /// wrapped over many rows included.
 const PROMPT_ROWS: usize = 40;
@@ -160,6 +204,25 @@ pub struct Scroll {
     pub viewport: f32,
     pub content: f32,
 }
+
+/// The turn he reads while away from the end, so turns that arrive or change height below it
+/// do not move it on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    /// Kept in the subagent's conversation rather than the session's.
+    sub: bool,
+    /// The first turn of the row at the top of the list.
+    turn: TurnId,
+    /// The height from that row's top to the end of the conversation.
+    to_end: f32,
+    /// The thread's version this was worked out on.
+    version: (u64, usize, usize, usize, usize),
+    /// The height of the cards under the turns, part of `to_end`.
+    cards: f32,
+}
+
+/// Closer to the end than this, the list follows the conversation instead of keeping a turn.
+const AT_END: f32 = 1.0;
 
 /// A picture inside a transcript line: the file, the line's byte offset, which image of that
 /// line, and its encoded length.
@@ -276,8 +339,13 @@ pub struct ChatSession {
     /// The newest turn when he scrolled away from the end, while he is away: the pill back to
     /// the end counts the messages after it.
     pub left_end: Option<TurnId>,
+    /// The turn he reads away from the end; `None` at the end or right after a jump.
+    pub place: Option<Place>,
     /// The code block whose "Copiar" was pressed last, which shows a check mark.
     pub copied_code: Option<(TurnId, usize)>,
+    /// When the last key went to the trust dialog, and the screen it was pressed on.
+    pub trust_keyed_ms: u64,
+    pub trust_seen: Vec<String>,
     pub note: Option<String>,
     /// The "/" list's commands, read once per session; `None` until read.
     pub slash: Option<Vec<slash::Command>>,
@@ -310,6 +378,8 @@ pub struct ChatSession {
     pub voice: Option<crate::chat::voice::Voice>,
     /// Names in code already looked up, by name, for this session.
     pub symbols: HashMap<String, HoverBody>,
+    /// The captures and the pull request drawn under the turns.
+    pub work: super::chat_work::Reading,
     /// The media panel is open beside the turns.
     pub media_open: bool,
     /// Everything the conversation shared, once read; `None` until the panel first opens.
@@ -333,6 +403,10 @@ pub struct ChatSession {
     /// Long text he pasted, shown above the box as a chip named by what it holds instead of
     /// filling the box; sending pastes it into Claude Code after his words.
     pub pasted: Vec<Pasted>,
+    /// The unsent box kept from an earlier run was put back, or there was none.
+    pub draft_restored: bool,
+    /// What the box held when it was last written to the state folder.
+    pub draft_saved: Option<super::chat_draft::Draft>,
     /// When the view first found no transcript to read, for "Iniciando Claude Code…" to turn
     /// into "Claude Code espera en la terminal" after [`STARTING`].
     pub starting_since: std::cell::Cell<Option<u64>>,
@@ -357,8 +431,120 @@ pub struct Sending {
     /// The names of the files sent with it, which Claude Code adds to his words as
     /// `[Image #N]` or the file.
     pub files: Vec<String>,
-    /// Enter was pressed several times and Claude Code's prompt still holds it.
-    pub failed: bool,
+    /// The long pastes and the files that go after his words, kept to type them once Claude
+    /// Code is ready, to type them again and to copy them.
+    pub pasted: Vec<Pasted>,
+    pub staged: Vec<PathBuf>,
+    pub phase: Phase,
+    /// The milliseconds it waited on a screen with no input box and no dialog.
+    pub box_waited: u64,
+    /// When it was last sent on its way, by him or by a retry: the clock's waits count from it.
+    pub tried_ms: u64,
+    /// How many times it was sent again on its own after it did not go.
+    pub auto_retries: u8,
+    /// When it is sent again on its own, while it did not go and retries are left.
+    pub retry_ms: Option<u64>,
+}
+
+/// How far a sent message got on its way into Claude Code's prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Not typed yet: its session wakes or starts, a dialog is on screen, or an earlier
+    /// message is still on its way.
+    Waiting,
+    /// Typed into the prompt; Enter goes once the prompt shows it whole.
+    Typed,
+    /// Enter was pressed, and the prompt is watched until it lets the message go.
+    Entered,
+    /// The prompt let it go; the transcript does not show it yet.
+    Sent,
+    /// Given up on, for the reason its bubble gives.
+    Failed(Unsent),
+}
+
+/// Why a message was given up on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsent {
+    /// Claude Code's prompt holds it: it never showed whole there, or stayed after every Enter.
+    Kept,
+    /// It was never typed: Claude Code did not show its input box in time.
+    NotTyped,
+    /// It was never typed: a dialog stayed on the terminal's screen.
+    Asked,
+    /// It was never typed: an earlier message is still in the prompt, or on its way there.
+    Behind,
+}
+
+impl Unsent {
+    /// What the bubble says under the message.
+    fn note(self) -> &'static str {
+        match self {
+            Unsent::Kept => UNSENT,
+            Unsent::NotTyped => {
+                "No se pudo enviar: Claude Code no mostró su cuadro de texto. Revisa la terminal o reintenta."
+            }
+            Unsent::Asked => {
+                "No se pudo enviar: Claude Code espera una respuesta. Contéstala y reintenta."
+            }
+            Unsent::Behind => {
+                "No se pudo enviar: hay un mensaje anterior sin enviar en la terminal. Reintenta ese primero."
+            }
+        }
+    }
+}
+
+impl Sending {
+    /// A message with nothing attached, waiting to be typed.
+    pub fn new(said: &str, after: Option<TurnId>, at_ms: u64) -> Sending {
+        Sending {
+            said: said.to_string(),
+            after,
+            at_ms,
+            files: Vec::new(),
+            pasted: Vec::new(),
+            staged: Vec::new(),
+            phase: Phase::Waiting,
+            box_waited: 0,
+            tried_ms: at_ms,
+            auto_retries: 0,
+            retry_ms: None,
+        }
+    }
+
+    pub fn failed(&self) -> bool {
+        matches!(self.phase, Phase::Failed(_))
+    }
+
+    /// Not typed yet, typed and not yet let go by the prompt, or to be sent again on its own.
+    pub fn on_its_way(&self) -> bool {
+        matches!(self.phase, Phase::Waiting | Phase::Typed | Phase::Entered) || self.retrying()
+    }
+
+    /// It did not go, and the chat sends it again on its own before asking him.
+    pub fn retrying(&self) -> bool {
+        self.failed() && self.retry_ms.is_some()
+    }
+
+    /// Whether the bubble still shows: always while the message is on its way or failed, so
+    /// his words are never lost, and for [`SENDING_KEPT_MS`] once the prompt let it go.
+    fn kept(&self, now_ms: u64) -> bool {
+        self.phase != Phase::Sent || now_ms < self.tried_ms + SENDING_KEPT_MS
+    }
+
+    /// What typing it puts in the prompt, to find it there.
+    fn typed(&self) -> crate::chat::prompt::Typed {
+        let mut typed = typed_for(&self.said, &self.staged, self.pasted.len());
+        typed.sent_at = self.at_ms;
+        typed
+    }
+
+    /// His words and every long paste, as "Copiar" puts them on the clipboard.
+    pub(super) fn copied(&self) -> String {
+        let pastes = self.pasted.iter().map(|p| p.text.as_str());
+        let parts: Vec<&str> =
+            std::iter::once(self.said.as_str()).chain(pastes).filter(|p| !p.is_empty()).collect();
+        parts.join("\n\n")
+    }
 }
 
 /// How long a sent message waits as "enviando…" before it is given up on: a message Claude
@@ -374,7 +560,7 @@ const STARTING_NOTE: f32 = 24.0;
 
 impl ChatSession {
     /// Drops what the transcript or Claude Code's queue now shows as his.
-    fn settle_sending(&mut self, now_ms: u64) {
+    pub(super) fn settle_sending(&mut self, now_ms: u64) {
         let thread = &self.main;
         let queued = &thread.queued;
         self.sending.retain(|sent| {
@@ -383,17 +569,22 @@ impl ChatSession {
                 thread.turns.iter().rev().take_while(|v| Some(v.id) > sent.after).any(|view| {
                     let words = unpasted(&his_words(view));
                     let same = match sent.files.is_empty() {
-                        true => words == said,
+                        // A message typed twice into the prompt went out as one doubled turn.
+                        true => words == said || (said.len() >= HELD_IN && words.contains(&said)),
                         // Claude Code puts the pictures' placeholders after his words.
                         false => words.starts_with(&said),
                     };
                     view.turn.speaker == Speaker::User && same
                 });
             let waiting = queued.iter().any(|q| unpasted(q) == said);
-            !shown && !waiting && now_ms < sent.at_ms + SENDING_KEPT_MS
+            !shown && !waiting && sent.kept(now_ms)
         });
     }
 }
+
+/// How long, without whitespace, a message is before a longer turn of his that holds it
+/// counts as it: shorter words show up inside other messages by chance.
+const HELD_IN: usize = 32;
 
 /// Text compared the way the transcript keeps it: line ends of one kind, no outer space.
 fn same_text(said: &str) -> String {
@@ -537,6 +728,70 @@ impl ChatSession {
         }
     }
 
+    /// The height of the cards under the turns.
+    fn cards_height(&self) -> f32 {
+        match self.open {
+            Open::Session => self.work.work.height(),
+            _ => 0.0,
+        }
+    }
+
+    /// How far the list is scrolled from the end of the turns, which the cards push up.
+    pub(super) fn turns_offset(&self) -> f32 {
+        self.scroll.offset - self.cards_height()
+    }
+
+    /// The turn at the top of the list where it last scrolled, unless it is at the end.
+    fn place_now(&self) -> Option<Place> {
+        if self.scroll.offset <= AT_END {
+            return None;
+        }
+        let thread = self.thread();
+        let (items, heights) = thread.items();
+        let row = list::top_visible(&heights, self.turns_offset(), viewport_of(self.scroll))?;
+        let cards = self.cards_height();
+        let turn = thread.turns.get(items.get(row)?.first())?.id;
+        Some(Place {
+            sub: matches!(self.open, Open::Agent(_)),
+            turn,
+            to_end: list::to_end(&heights, row) + cards,
+            version: thread.version(),
+            cards,
+        })
+    }
+
+    /// How far the list must scroll so the kept turn stays where it was, once the turns or
+    /// their heights changed; the place is kept up to date or dropped when its turn is gone.
+    fn keep_place(&mut self) -> Option<f32> {
+        let place = self.place?;
+        let thread = self.thread();
+        if place.sub != matches!(self.open, Open::Agent(_)) {
+            self.place = None;
+            return None;
+        }
+        let version = thread.version();
+        let cards = self.cards_height();
+        if version == place.version && cards == place.cards {
+            return None;
+        }
+        let to_end = thread.index_of(place.turn).and_then(|at| {
+            let (items, heights) = thread.items();
+            let row = items.iter().position(|item| item.holds(at))?;
+            Some(list::to_end(&heights, row) + cards)
+        });
+        let Some(to_end) = to_end else {
+            self.place = None;
+            return None;
+        };
+        let grown = to_end - place.to_end;
+        self.place = Some(Place { to_end, version, cards, ..place });
+        if grown.abs() < 0.5 {
+            return None;
+        }
+        self.scroll.offset = (self.scroll.offset + grown).max(0.0);
+        Some(grown)
+    }
+
     fn requests(&self) -> Option<&Requests> {
         match self.open {
             Open::Agent(_) => self.sub_requests.as_ref(),
@@ -644,6 +899,16 @@ pub enum ChatMsg {
     /// A while after Enter: pressed again, up to [`ENTER_RETRIES`] times, while the prompt
     /// still holds the message (`chat::prompt::unsent`), with the retries made so far.
     EnterCheck(String, crate::chat::prompt::Typed, u8),
+    /// While Claude Code cannot take the message sent at this time yet: look again, with the
+    /// milliseconds waited so far.
+    TypeWhenReady(String, u64, u64),
+    /// "Reintentar", "Copiar" and "Descartar" under a message that did not go, by its time.
+    Resend(String, u64),
+    CopySent(String, u64),
+    Discard(String, u64),
+    /// "Confiar en la carpeta" (true) or "No confiar" on Claude Code's trust dialog, with the
+    /// arrows pressed so far.
+    Trust(String, bool, u8),
     /// "Bifurcar": a new session going on from this conversation as a copy.
     Fork(String),
     /// "Push" in the right rail, and its answer.
@@ -667,6 +932,10 @@ pub enum ChatMsg {
     ToggleKeys(String),
     /// Makes the box tall enough to read a long prompt, or back to its usual size.
     ToggleTall(String),
+    /// What the session's work produced was read.
+    WorkRead(String, Box<super::chat_work::Work>),
+    /// Time to read it again.
+    WorkDue(String),
     /// Ctrl+C in the box while the conversation has a selection and the box has none.
     CopySelection(String),
     /// Space in the box, pressed or repeated by the keyboard.
@@ -680,8 +949,6 @@ pub enum ChatMsg {
     VoicePoll(String),
     /// A minimap mark: scrolls to its turn.
     JumpTo(String, TurnId),
-    /// "Citar en la respuesta": the selection, as a quote, into the box.
-    Quote(String),
     /// "Responder" under an answer: the whole answer, as a quote, into the box.
     Reply(String, TurnId),
     /// "Escuchar" under an answer: reads it aloud, or "Detener" stops it.
@@ -749,10 +1016,8 @@ fn to_app(message: ChatMsg) -> Message {
 pub(super) struct ChatBar<'a> {
     /// The model, the context and the use, as chips.
     pub chips: Element<'a, Message>,
-    /// Up, down, search, to the end, the pictures and the rails.
-    pub nav: Element<'a, Message>,
-    /// "Plegar todo" and "Desplegar todo".
-    pub folds: Element<'a, Message>,
+    /// The pane's width, which decides whether the rails fit beside the reading column.
+    pub pane_width: f32,
 }
 
 /// The reading column inside the list.
@@ -883,10 +1148,30 @@ impl App {
 
     /// Shows a session as its conversation, its box ready to type in.
     pub(super) fn enter_chat(&mut self, id: &str) -> Task<Message> {
+        Task::batch([self.chat_ready(id), iced::widget::operation::focus(box_id(id))])
+    }
+
+    /// Reads a session as its conversation: its draft, its transcript, its "/" list.
+    pub(super) fn chat_ready(&mut self, id: &str) -> Task<Message> {
         self.chats.entry(id.to_string()).or_default().on = true;
+        self.restore_draft(id);
         self.send(|l| l.set_chatting(id, true));
         let branch = self.chat_read_branch(id);
-        Task::batch([iced::widget::operation::focus(box_id(id)), self.read_commands(id), branch])
+        Task::batch([self.read_commands(id), branch, self.chat_read_work(id)])
+    }
+
+    /// Types `typed` where a session's box has its cursor.
+    pub(super) fn type_into_box(&mut self, id: &str, typed: char) {
+        if let Some(chat) = self.chats.get_mut(id) {
+            chat.draft.perform(text_editor::Action::Edit(text_editor::Edit::Insert(typed)));
+        }
+    }
+
+    /// Puts `line` at the end of a session's box, a blank line after anything already there.
+    pub(super) fn add_to_box(&mut self, id: &str, line: &str) {
+        if let Some(chat) = self.chats.get_mut(id) {
+            quote_into_box(chat, line);
+        }
     }
 
     /// Reads the "/" list's commands for a session once, off the window's thread.
@@ -971,6 +1256,24 @@ impl App {
     }
 
     pub(super) fn chat_message(&mut self, message: ChatMsg) -> Task<Message> {
+        let task = self.chat_handle(message);
+        Task::batch([task, self.chat_keep_places()])
+    }
+
+    /// Scrolls each list away from its end by what changed below the turn he reads, so that
+    /// turn stays where it is on screen.
+    fn chat_keep_places(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for (id, chat) in self.chats.iter_mut().filter(|(_, chat)| chat.on) {
+            if let Some(grown) = chat.keep_place() {
+                let by = AbsoluteOffset { x: 0.0, y: grown };
+                tasks.push(iced::widget::operation::scroll_by(list_id(id), by));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn chat_handle(&mut self, message: ChatMsg) -> Task<Message> {
         match message {
             ChatMsg::Event(watch, event) => return self.chat_event(watch, event),
             ChatMsg::Edit(id, action) => {
@@ -1151,30 +1454,58 @@ impl App {
             ChatMsg::EnterWhenShown(id, typed, waited) => {
                 let lines = self.prompt_rows(&id);
                 let shown = crate::chat::prompt::echoed(&lines, &typed);
-                if !shown && Duration::from_millis(waited) < ECHO_WAIT {
-                    let waited = waited + ECHO_POLL.as_millis() as u64;
-                    return later(ECHO_POLL, to_app(ChatMsg::EnterWhenShown(id, typed, waited)));
+                if !shown && Duration::from_millis(waited) < ECHO_WAIT_MAX {
+                    let poll = match Duration::from_millis(waited) < ECHO_WAIT {
+                        true => ECHO_POLL,
+                        false => ECHO_POLL_SLOW,
+                    };
+                    let waited = waited + poll.as_millis() as u64;
+                    return later(poll, to_app(ChatMsg::EnterWhenShown(id, typed, waited)));
                 }
                 // A blind Enter could answer a dialog that took the box's place.
                 if !shown {
-                    self.not_sent(&id, &typed);
+                    self.not_sent(&id, typed.sent_at, Unsent::Kept);
                     return Task::none();
                 }
                 self.send(|l| l.input(&id, b"\r"));
+                self.set_phase(&id, &typed, Phase::Entered);
+                self.prompted(&id);
                 return later(ENTER_CHECK, to_app(ChatMsg::EnterCheck(id, typed, 0)));
             }
+            ChatMsg::TypeWhenReady(id, at_ms, waited) => {
+                return self.chat_type_when_ready(&id, at_ms, waited);
+            }
+            ChatMsg::Resend(id, at_ms) => return self.chat_resend(&id, at_ms),
+            ChatMsg::CopySent(id, at_ms) => {
+                let Some(chat) = self.chats.get_mut(&id) else { return Task::none() };
+                let Some(sent) = chat.sending.iter().find(|s| s.at_ms == at_ms) else {
+                    return Task::none();
+                };
+                let copied = sent.copied();
+                chat.note = Some("Mensaje copiado".into());
+                return iced::clipboard::write(copied);
+            }
+            ChatMsg::Discard(id, at_ms) => {
+                if let Some(chat) = self.chats.get_mut(&id) {
+                    chat.sending.retain(|s| s.at_ms != at_ms || !s.failed());
+                }
+            }
+            ChatMsg::Trust(id, accept, step) => return self.chat_trust(&id, accept, step),
             ChatMsg::EnterCheck(id, typed, retried) => {
                 let lines = self.prompt_rows(&id);
                 if crate::chat::prompt::unsent(&lines, &typed) != Some(true) {
+                    self.set_phase(&id, &typed, Phase::Sent);
                     return Task::none();
                 }
                 if retried < ENTER_RETRIES {
                     self.send(|l| l.input(&id, b"\r"));
-                    let wait = ENTER_CHECK * 2u32.pow(u32::from(retried) + 1);
-                    return later(wait, to_app(ChatMsg::EnterCheck(id, typed, retried + 1)));
+                    return later(
+                        enter_wait(retried),
+                        to_app(ChatMsg::EnterCheck(id, typed, retried + 1)),
+                    );
                 }
                 // Left where it is: pressing on could submit it twice once Claude Code catches up.
-                self.not_sent(&id, &typed);
+                self.not_sent(&id, typed.sent_at, Unsent::Kept);
             }
             ChatMsg::Measured(id, sub, turn, height) => {
                 if let Some(chat) = self.chats.get_mut(&id) {
@@ -1185,6 +1516,7 @@ impl App {
             ChatMsg::Scrolled(id, scroll) => {
                 if let Some(chat) = self.chats.get_mut(&id) {
                     chat.scroll = scroll;
+                    chat.place = chat.place_now();
                     // Leaving the end keeps the newest turn then, which the pill counts from.
                     if scroll.offset <= panels::BACK_AT_END {
                         chat.left_end = None;
@@ -1285,7 +1617,7 @@ impl App {
                 if let Some(chat) = self.chats.get_mut(&id) {
                     chat.pickers_open = false;
                 }
-                return self.chat_say(&id, command);
+                return self.chat_command(&id, command);
             }
             ChatMsg::Recall(id, older) => {
                 let Some(chat) = self.chats.get_mut(&id) else { return Task::none() };
@@ -1393,7 +1725,7 @@ impl App {
                 let said =
                     self.chats.get(&id).and_then(|c| crate::chat::failure::last_said(&c.main));
                 if let Some(said) = said {
-                    return self.chat_say(&id, said);
+                    return self.chat_command(&id, said);
                 }
             }
             ChatMsg::Diagram(id, turn, block) => {
@@ -1442,16 +1774,6 @@ impl App {
                     return Task::none();
                 }
                 return self.chat_scroll_to(Some(turn));
-            }
-            ChatMsg::Quote(id) => {
-                let Some(chat) = self.chats.get_mut(&id) else { return Task::none() };
-                let Some(selection) = chat.selection.filter(|s| !s.is_empty()) else {
-                    return Task::none();
-                };
-                let quoted = quote(&selected_text(chat.thread(), selection));
-                quote_into_box(chat, &quoted);
-                chat.selection = None;
-                return iced::widget::operation::focus(box_id(&id));
             }
             ChatMsg::Reply(id, turn) => {
                 let Some(chat) = self.chats.get_mut(&id) else { return Task::none() };
@@ -1505,6 +1827,8 @@ impl App {
                 }
                 return Task::none();
             }
+            ChatMsg::WorkRead(id, work) => self.chat_work_read(&id, *work),
+            ChatMsg::WorkDue(id) => return self.chat_work_due(&id),
             ChatMsg::ToggleTall(id) => {
                 if let Some(chat) = self.chats.get_mut(&id) {
                     chat.box_tall = !chat.box_tall;
@@ -1656,7 +1980,7 @@ impl App {
                 let thread = chat.thread();
                 let (items, heights) = thread.items();
                 let viewport = viewport_of(chat.scroll);
-                let from = list::top_visible(&heights, chat.scroll.offset, viewport)
+                let from = list::top_visible(&heights, chat.turns_offset(), viewport)
                     .and_then(|at| items.get(at))
                     .map_or(thread.turns.len().saturating_sub(1), |item| item.first());
                 let target = thread.user_turn(from, forward).map(|at| thread.turns[at].id);
@@ -1664,6 +1988,9 @@ impl App {
             }
             ChatMsg::End => {
                 if let Some(id) = self.focused().map(String::from) {
+                    if let Some(chat) = self.chats.get_mut(&id) {
+                        chat.place = None;
+                    }
                     return iced::widget::operation::scroll_to(
                         list_id(&id),
                         AbsoluteOffset { x: None, y: Some(0.0) },
@@ -1681,6 +2008,7 @@ impl App {
                         // Another conversation opens at its own end, not at the old offset.
                         chat.scroll = Scroll::default();
                     }
+                    chat.place = None;
                     match &open {
                         Open::Agent(task) | Open::Output(task) => {
                             chat.seen_failed.insert(task.clone());
@@ -1831,14 +2159,19 @@ impl App {
     }
 
     /// Scrolls the focused conversation so the turn's top is at the top of the list.
-    fn chat_scroll_to(&self, turn: Option<TurnId>) -> Task<Message> {
-        let (Some(turn), Some(id)) = (turn, self.focused()) else { return Task::none() };
-        let Some(chat) = self.chats.get(id) else { return Task::none() };
+    fn chat_scroll_to(&mut self, turn: Option<TurnId>) -> Task<Message> {
+        let Some(id) = self.focused().map(String::from) else { return Task::none() };
+        let (Some(turn), Some(chat)) = (turn, self.chats.get_mut(&id)) else { return Task::none() };
+        // Until the list says where it landed, nothing below it should move it again.
+        chat.place = None;
+        let id = id.as_str();
         let thread = chat.thread();
         let Some(at) = thread.index_of(turn) else { return Task::none() };
         let (items, heights) = thread.items();
         let Some(row) = items.iter().position(|item| item.holds(at)) else { return Task::none() };
-        let offset = list::offset_to_show(&heights, row, viewport_of(chat.scroll));
+        // The cards take the part of the screen under the last turn.
+        let cards = chat.cards_height();
+        let offset = list::offset_to_show(&heights, row, viewport_of(chat.scroll) - cards);
         iced::widget::operation::scroll_to(list_id(id), AbsoluteOffset { x: None, y: Some(offset) })
     }
 
@@ -1866,6 +2199,9 @@ impl App {
             Event::Ready(requests) => chat.sub_requests = Some(requests),
             Event::Update(update) => {
                 let reset = update.reset;
+                if reset {
+                    chat.place = None;
+                }
                 let thread = if main { &mut chat.main } else { &mut chat.sub };
                 thread.apply(owned(update));
                 if main {
@@ -1896,7 +2232,11 @@ impl App {
             self.converse_arrived(&watch.session);
         }
         let branch = self.chat_read_branch(&watch.session);
-        Task::batch([branch, self.chat_script_step(&watch.session)])
+        let work = match main {
+            true => self.chat_read_work(&watch.session),
+            false => Task::none(),
+        };
+        Task::batch([branch, work, self.chat_script_step(&watch.session)])
     }
 
     /// Reads the mark of his last visit once a transcript loads, then keeps the newest turn
@@ -1974,20 +2314,22 @@ impl App {
                     .rev()
                     .find(|t| !t.images.is_empty() || !t.pictures.is_empty());
                 let Some(turn) = newest else { return Task::none() };
+                let picture = turn.pictures.last().cloned();
+                let first = turn.images.first().map(|first| (first.line, first.encoded_len));
                 let jump = self.chat_scroll_to(Some(turn.id));
                 if what == "picture" {
                     self.chat_script = None;
                     return jump;
                 }
-                if let Some(path) = turn.pictures.last() {
+                if let Some(path) = picture {
                     self.chat_viewer = Some(image::Handle::from_path(path));
                     self.chat_script = None;
                     return jump;
                 }
-                let (Some(transcript), Some(first)) = (transcript, turn.images.first()) else {
+                let (Some(transcript), Some((line, encoded_len))) = (transcript, first) else {
                     return Task::none();
                 };
-                let key = (transcript, first.line, 0, first.encoded_len);
+                let key = (transcript, line, 0, encoded_len);
                 self.chat_script = Some("image-open".into());
                 Task::batch([jump, self.chat_message(ChatMsg::LoadImage(key))])
             }
@@ -2131,9 +2473,8 @@ impl App {
         }
     }
 
-    /// Types `said` into the session, then pastes the files attached above the box, and
-    /// submits it, emptying the box. The files go after the words: Claude Code reads a pasted
-    /// picture's file before it shows `[Image #N]`, and words typed meanwhile would land first.
+    /// Sends `said` with the long pastes and the files attached above the box, and empties
+    /// the box.
     pub(super) fn chat_say(&mut self, id: &str, said: String) -> Task<Message> {
         let up = self.up();
         let Some(chat) = self.chats.get_mut(id) else { return Task::none() };
@@ -2142,13 +2483,39 @@ impl App {
             return Task::none();
         }
         chat.draft = text_editor::Content::new();
-        chat.note = None;
         chat.slash_closed = false;
-        // Shown at once; the transcript's own turn replaces it when Claude Code writes it.
-        let after = chat.main.turns.last().map(|view| view.id);
-        let at_ms = hangar_core::ids::now_ms();
         let staged = std::mem::take(&mut chat.staged);
         let pasted = std::mem::take(&mut chat.pasted);
+        self.chat_post(id, said, staged, pasted)
+    }
+
+    /// Sends `said` on its own, as a picker's command or a retry is: what he is writing in the
+    /// box, its long pastes and its attached files stay there.
+    pub(super) fn chat_command(&mut self, id: &str, said: String) -> Task<Message> {
+        let up = self.up();
+        let Some(chat) = self.chats.get_mut(id) else { return Task::none() };
+        if !up {
+            chat.note = Some("sin conexión con hangard: no se mandó".into());
+            return Task::none();
+        }
+        self.chat_post(id, said, Vec::new(), Vec::new())
+    }
+
+    /// Shows a message as his at once and types it as soon as Claude Code can take it.
+    fn chat_post(
+        &mut self,
+        id: &str,
+        said: String,
+        staged: Vec<PathBuf>,
+        pasted: Vec<Pasted>,
+    ) -> Task<Message> {
+        let Some(chat) = self.chats.get_mut(id) else { return Task::none() };
+        chat.note = None;
+        // Shown at once; the transcript's own turn replaces it when Claude Code writes it.
+        let after = chat.main.turns.last().map(|view| view.id);
+        // The time names the bubble, so two messages of one millisecond get different ones.
+        let newest = chat.sending.iter().map(|s| s.at_ms).max().unwrap_or(0);
+        let at_ms = hangar_core::ids::now_ms().max(newest + 1);
         let files = pasted
             .iter()
             .map(|p| p.label.clone())
@@ -2156,10 +2523,139 @@ impl App {
                 p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             }))
             .collect();
-        chat.sending.push(Sending { said: said.clone(), after, at_ms, files, failed: false });
+        chat.sending.push(Sending { files, pasted, staged, ..Sending::new(&said, after, at_ms) });
+        chat.place = None;
         if self.session(id).is_some_and(|s| s.asleep) {
             self.send(|l| l.wake(id));
         }
+        let end = iced::widget::operation::scroll_to(
+            list_id(id),
+            AbsoluteOffset { x: None, y: Some(0.0) },
+        );
+        Task::batch([end, self.chat_type_when_ready(id, at_ms, 0)])
+    }
+
+    /// Types the message sent at `at_ms` once Claude Code can take it, and looks again a moment
+    /// later while it cannot: the daemon drops what is typed into a session that is asleep,
+    /// a dialog would read the words as its answer, and text typed after an earlier message
+    /// that is still in the prompt would go out as part of it.
+    fn chat_type_when_ready(&mut self, id: &str, at_ms: u64, waited: u64) -> Task<Message> {
+        let Some(chat) = self.chats.get(id) else { return Task::none() };
+        let waiting = |s: &Sending| s.at_ms == at_ms && s.phase == Phase::Waiting;
+        let Some(at) = chat.sending.iter().position(waiting) else { return Task::none() };
+        let lines = self.prompt_rows(id);
+        let earlier = &chat.sending[..at];
+        let stuck = |s: &Sending| {
+            s.phase == Phase::Failed(Unsent::Kept)
+                && crate::chat::prompt::unsent(&lines, &s.typed()) == Some(true)
+        };
+        if earlier.iter().any(stuck) {
+            self.not_sent(id, at_ms, Unsent::Behind);
+            return Task::none();
+        }
+        let attached = self.attached.contains_key(id);
+        // What keeps it from being typed now, which is also why it would be given up on.
+        let why = if earlier.iter().any(Sending::on_its_way) {
+            Some(Unsent::Behind)
+        } else if self.session(id).is_some_and(|s| s.asleep) {
+            Some(Unsent::NotTyped)
+        } else if attached && crate::chat::prompt::blocked(&lines) {
+            Some(Unsent::Asked)
+        } else {
+            None
+        };
+        let no_box = attached && !crate::chat::prompt::ready(&lines);
+        let typed = chat.sending[at].typed();
+        let held = attached && crate::chat::prompt::unsent(&lines, &typed) == Some(true);
+        let again = |waited: u64| {
+            let waited = waited + READY_POLL.as_millis() as u64;
+            later(READY_POLL, to_app(ChatMsg::TypeWhenReady(id.to_string(), at_ms, waited)))
+        };
+        match why {
+            Some(_) if Duration::from_millis(waited) < READY_WAIT => again(waited),
+            Some(why) => {
+                self.not_sent(id, at_ms, why);
+                Task::none()
+            }
+            None if no_box && !self.box_wait_over(id, at) => again(waited),
+            // An earlier typing of it can show in the prompt late: typing again would send it
+            // twice, so only Enter is left to press.
+            None if held => {
+                if let Some(sent) = self.chats.get_mut(id).and_then(|chat| chat.sending.get_mut(at))
+                {
+                    sent.phase = Phase::Typed;
+                }
+                later(ECHO_POLL, to_app(ChatMsg::EnterWhenShown(id.to_string(), typed, 0)))
+            }
+            // A screen that shows neither the box nor a dialog may be one this reading does
+            // not know: the message is typed anyway, and Enter still waits for the box.
+            None => self.chat_type(id, at),
+        }
+    }
+
+    /// Settles every message whose own looks at the screen should have settled it already, so
+    /// no bubble stays on its way for good when a look was lost: one still waiting to be typed
+    /// is typed now or given up on with its reason, and one typed long ago is left in the prompt
+    /// as [`Unsent::Kept`]. Also sends again each message whose retry on its own is due. Runs
+    /// on the window's clock.
+    pub(super) fn chat_overdue(&mut self) -> Task<Message> {
+        let now = hangar_core::ids::now_ms();
+        let age = |s: &Sending| Duration::from_millis(now.saturating_sub(s.tried_ms));
+        let mut waiting = Vec::new();
+        let mut typed = Vec::new();
+        let mut due = Vec::new();
+        for (id, chat) in &mut self.chats {
+            for sent in &mut chat.sending {
+                if sent.retrying() && sent.retry_ms.is_some_and(|at| at <= now) {
+                    due.push((id.clone(), sent.at_ms));
+                    continue;
+                }
+                match sent.phase {
+                    Phase::Waiting if age(sent) >= TYPE_OVERDUE => {
+                        sent.box_waited = BOX_WAIT.as_millis() as u64;
+                        waiting.push((id.clone(), sent.at_ms));
+                    }
+                    Phase::Typed | Phase::Entered if age(sent) >= SEND_OVERDUE => {
+                        typed.push((id.clone(), sent.at_ms));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (id, at_ms) in typed {
+            self.not_sent(&id, at_ms, Unsent::Kept);
+        }
+        let waited = READY_WAIT.as_millis() as u64;
+        let mut looks: Vec<Task<Message>> = waiting
+            .into_iter()
+            .map(|(id, at_ms)| self.chat_type_when_ready(&id, at_ms, waited))
+            .collect();
+        looks.extend(due.into_iter().map(|(id, at_ms)| self.chat_resend(&id, at_ms)));
+        Task::batch(looks)
+    }
+
+    /// Counts one more look at a screen with no input box and no dialog, and says whether the
+    /// `at`th message already waited [`BOX_WAIT`] on such screens. The time it waited for its
+    /// session to wake does not count: Claude Code draws its box some seconds after that.
+    fn box_wait_over(&mut self, id: &str, at: usize) -> bool {
+        let Some(sent) = self.chats.get_mut(id).and_then(|chat| chat.sending.get_mut(at)) else {
+            return true;
+        };
+        let over = Duration::from_millis(sent.box_waited) >= BOX_WAIT;
+        sent.box_waited += READY_POLL.as_millis() as u64;
+        over
+    }
+
+    /// Types the `at`th waiting message into the session: his words, then each long paste,
+    /// then the attached files. The files go last: Claude Code reads a pasted picture's file
+    /// before it shows `[Image #N]`, and words typed meanwhile would land first.
+    fn chat_type(&mut self, id: &str, at: usize) -> Task<Message> {
+        let Some(sent) = self.chats.get_mut(id).and_then(|chat| chat.sending.get_mut(at)) else {
+            return Task::none();
+        };
+        sent.phase = Phase::Typed;
+        let (said, staged, pasted) = (sent.said.clone(), sent.staged.clone(), sent.pasted.clone());
+        let mut typed = sent.typed();
         // An LF is a line break inside Claude Code's prompt; the CR after it submits.
         // A message with line breaks goes as one bracketed paste, so Claude Code knows where
         // it ends and reads the Enter after it as submit, not as one more line of it.
@@ -2167,9 +2663,7 @@ impl App {
             a.screen.mode().contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE)
         });
         let length = said.len() + pasted.iter().map(|p| p.text.len()).sum::<usize>();
-        let mut typed = typed_for(&said, &staged, pasted.len());
         typed.before = crate::chat::prompt::marks(&self.prompt_rows(id));
-        typed.sent_at = at_ms;
         if !said.is_empty() {
             let alone = staged.is_empty() && pasted.is_empty();
             let said = match self.voice_note_for(id, &said) {
@@ -2193,17 +2687,43 @@ impl App {
             let pasted = crate::app::terminal::paste::for_claude(&staged);
             self.send(|l| l.input(id, &pasted));
         }
-        let end = iced::widget::operation::scroll_to(
-            list_id(id),
-            AbsoluteOffset { x: None, y: Some(0.0) },
-        );
         // Enter goes once Claude Code shows the whole message in its prompt: an Enter that
         // reaches it in the same read as the text, or while it reads a pasted picture, is lost.
-        let enter = match self.attached.contains_key(id) {
+        match self.attached.contains_key(id) {
             true => later(ECHO_POLL, to_app(ChatMsg::EnterWhenShown(id.to_string(), typed, 0))),
-            false => later(enter_delay(length), to_app(ChatMsg::Enter(id.to_string()))),
-        };
-        Task::batch([end, enter])
+            false => {
+                // No screen to read the prompt from: Enter goes after a fixed wait, unchecked.
+                self.set_phase(id, &typed, Phase::Sent);
+                self.prompted(id);
+                later(enter_delay(length), to_app(ChatMsg::Enter(id.to_string())))
+            }
+        }
+    }
+
+    /// "Reintentar" under a message that did not go, or the retry the chat makes on its own:
+    /// Enter again when the prompt still holds it, and otherwise the whole message typed again
+    /// once Claude Code can take it.
+    fn chat_resend(&mut self, id: &str, at_ms: u64) -> Task<Message> {
+        let lines = self.prompt_rows(id);
+        let Some(chat) = self.chats.get_mut(id) else { return Task::none() };
+        // Claude Code may have taken it after all: typing it again would send it twice.
+        chat.settle_sending(hangar_core::ids::now_ms());
+        let failed = |s: &&mut Sending| s.at_ms == at_ms && s.failed();
+        let Some(sent) = chat.sending.iter_mut().find(failed) else { return Task::none() };
+        // A new try: the clock's waits count from now, not from when he wrote it.
+        sent.tried_ms = hangar_core::ids::now_ms();
+        sent.retry_ms = None;
+        sent.box_waited = 0;
+        let typed = sent.typed();
+        if crate::chat::prompt::unsent(&lines, &typed) == Some(true) {
+            sent.phase = Phase::Typed;
+            return later(ECHO_POLL, to_app(ChatMsg::EnterWhenShown(id.to_string(), typed, 0)));
+        }
+        sent.phase = Phase::Waiting;
+        if self.session(id).is_some_and(|s| s.asleep) {
+            self.send(|l| l.wake(id));
+        }
+        self.chat_type_when_ready(id, at_ms, 0)
     }
 
     /// Whether a message to `id` carries the voice mode's note, which asks its agent for a
@@ -2242,17 +2762,54 @@ impl App {
         )
     }
 
-    /// Marks the bubble of this one send as not sent, so it stops saying "enviando…".
-    fn not_sent(&mut self, id: &str, typed: &crate::chat::prompt::Typed) {
-        if let Some(chat) = self.chats.get_mut(id) {
-            let this = |s: &&mut Sending| s.at_ms == typed.sent_at && s.said == typed.said;
-            for sent in chat.sending.iter_mut().filter(this) {
-                sent.failed = true;
-            }
+    /// Gives up on this try of the message sent at `at_ms`. While [`AUTO_RETRIES`] are left the
+    /// clock sends it again after [`retry_wait`]; after them its bubble says why and offers to
+    /// send it again. The window's log keeps what the screen showed, without his words.
+    fn not_sent(&mut self, id: &str, at_ms: u64, why: Unsent) {
+        let lines = self.prompt_rows(id);
+        let Some(chat) = self.chats.get_mut(id) else { return };
+        let Some(sent) = chat.sending.iter_mut().find(|s| s.at_ms == at_ms) else { return };
+        sent.phase = Phase::Failed(why);
+        let wait = (sent.auto_retries < AUTO_RETRIES).then(|| retry_wait(sent.auto_retries));
+        sent.auto_retries += u8::from(wait.is_some());
+        sent.retry_ms = wait.map(|w| hangar_core::ids::now_ms() + w.as_millis() as u64);
+        let ready = crate::chat::prompt::ready(&lines);
+        let blocked = crate::chat::prompt::blocked(&lines);
+        let next = match wait {
+            Some(wait) => format!("sent again in {} s", wait.as_secs()),
+            None => "no retries left".to_string(),
+        };
+        eprintln!(
+            "hangar-next: message to {id} not sent ({why:?}): input box on screen {ready}, \
+             dialog on screen {blocked}; {next}"
+        );
+        // An Enter that left the message in the prompt started no work.
+        if why == Unsent::Kept && self.local.prompted.remove(id).is_some() {
+            self.models.clear();
+        }
+        self.release(id);
+    }
+
+    /// Shows `id` working from the moment Enter submits a message to it, until the daemon,
+    /// which hears it from Claude Code's hook seconds later, says so itself.
+    fn prompted(&mut self, id: &str) {
+        self.local.prompted.insert(id.to_string(), hangar_core::ids::now_ms());
+        self.models.clear();
+    }
+
+    /// Moves the bubble of one send to `phase`, unless it was given up on meanwhile.
+    fn set_phase(&mut self, id: &str, typed: &crate::chat::prompt::Typed, phase: Phase) {
+        let Some(chat) = self.chats.get_mut(id) else { return };
+        let this = |s: &&mut Sending| s.at_ms == typed.sent_at && s.said == typed.said;
+        for sent in chat.sending.iter_mut().filter(this).filter(|s| !s.failed()) {
+            sent.phase = phase;
+        }
+        // A session kept attached only for this message is let go once it went.
+        if phase == Phase::Sent {
+            self.release(id);
         }
     }
 
-    /// The bottom rows of a session's screen, where Claude Code draws its prompt.
     fn prompt_rows(&self, id: &str) -> Vec<String> {
         self.attached.get(id).map(|a| a.screen.last_lines(PROMPT_ROWS)).unwrap_or_default()
     }
@@ -2962,15 +3519,11 @@ impl App {
     }
 
     /// The conversation's part of the session header, for a pane `width` wide: its chips
-    /// (model, context, use), the buttons that move through it, and "Plegar todo" and
-    /// "Desplegar todo", which wait behind the header's "⋯" with the session's other buttons.
+    /// (model, context, use); its buttons wait in the header's "Conversación" menu.
     /// `None` when the session has no conversation.
     pub(super) fn chat_bar<'a>(&'a self, id: &str, width: f32) -> Option<ChatBar<'a>> {
         let p = &self.palette;
         let chat = self.chats.get(id)?;
-        // The rails fit beside the column, so their button shows or hides them for good; on a
-        // narrow pane it opens "En esta conversación" as a panel instead.
-        let wide = self.rails_fit(chat, width);
         let mut chips = row![].spacing(6).align_y(iced::Alignment::Center);
         if let Some(status) = &chat.status {
             for (at, label) in status.chips().into_iter().enumerate() {
@@ -2988,76 +3541,75 @@ impl App {
                 ));
             }
         }
-        let tip = |b: Element<'a, Message>, t: &'a str| -> Element<'a, Message> {
-            hover_tip(b, tip_box(t, p), tooltip::Position::Bottom).into()
+        Some(ChatBar { chips: chips.into(), pane_width: width })
+    }
+
+    /// Whether the rails fit beside the reading column of `id`'s conversation in a pane
+    /// `width` wide.
+    pub(super) fn chat_rails_fit(&self, id: &str, width: f32) -> bool {
+        self.chats.get(id).is_some_and(|chat| self.rails_fit(chat, width))
+    }
+
+    /// The rows of the header's "Conversación" menu. Ctrl+F searches and End goes to the end,
+    /// so neither takes a row.
+    pub(super) fn chat_menu_entries(&self, id: &str, wide: bool) -> Vec<super::header_menu::Entry> {
+        use super::header_menu::Entry;
+        let Some(chat) = self.chats.get(id) else { return Vec::new() };
+        let row = |icon: Icon, label: &str, keys: Option<&'static str>, on: bool, msg: ChatMsg| {
+            Entry::Row { icon, label: label.to_string(), keys, on, message: Box::new(to_app(msg)) }
         };
-        let nav = row![
-            tip(
-                icon_flat(Icon::ArrowUp, Some(to_app(ChatMsg::JumpUser(false))), p),
-                "Tu mensaje anterior (Alt+↑)"
-            ),
-            tip(
-                icon_flat(Icon::ArrowDown, Some(to_app(ChatMsg::JumpUser(true))), p),
-                "Tu mensaje siguiente (Alt+↓)"
-            ),
-            tip(
-                icon_flat(Icon::Search, Some(to_app(ChatMsg::SearchOpen)), p),
-                "Buscar en la conversación (Ctrl+F)"
-            ),
-            tip(
-                icon_flat(Icon::ToEnd, Some(to_app(ChatMsg::End)), p),
-                "Ir al final y seguirlo (End)"
-            ),
-            tip(
-                icon_flat(Icon::Image, Some(to_app(ChatMsg::ToggleMedia(id.to_string()))), p),
-                "Medios: imágenes, capturas, documentos y rutas de esta conversación"
-            ),
-            if wide {
+        let rails = match wide {
+            true => {
                 let hidden = self.local.settings.chat.hide_rails;
-                tip(
-                    icon_flat(Icon::PanelRight, Some(to_app(ChatMsg::ToggleRails)), p),
-                    if hidden {
-                        "Mostrar los costados: tus mensajes y lo que cambió la conversación"
-                    } else {
-                        "Ocultar los costados: tus mensajes y lo que cambió la conversación"
-                    },
-                )
-            } else {
-                tip(
-                    icon_flat(
-                        Icon::PanelRight,
-                        Some(to_app(ChatMsg::ToggleRailPanel(id.to_string()))),
-                        p,
-                    ),
-                    "En esta conversación: archivos cambiados, tareas y enlaces",
-                )
-            },
-            tip(
-                container(icon_flat(
-                    Icon::Sparkles,
-                    Some(to_app(ChatMsg::ToggleSubagents(id.to_string()))),
-                    p,
-                ))
-                .id(subagents_button_id(id))
-                .into(),
-                match chat.subagents_open {
-                    true => "Cerrar los subagentes (Ctrl+. j)",
-                    false => "Subagentes: qué hace cada uno ahora (Ctrl+. j)",
-                },
+                let label = match hidden {
+                    true => "Mostrar los costados: tus mensajes y lo que cambió",
+                    false => "Ocultar los costados: tus mensajes y lo que cambió",
+                };
+                row(Icon::PanelRight, label, None, !hidden, ChatMsg::ToggleRails)
+            }
+            false => row(
+                Icon::PanelRight,
+                "En esta conversación: archivos, tareas y enlaces",
+                None,
+                false,
+                ChatMsg::ToggleRailPanel(id.to_string()),
+            ),
+        };
+        vec![
+            Entry::Heading("Moverse"),
+            row(
+                Icon::ArrowUp,
+                "Tu mensaje anterior",
+                Some("Alt+↑"),
+                false,
+                ChatMsg::JumpUser(false),
+            ),
+            row(
+                Icon::ArrowDown,
+                "Tu mensaje siguiente",
+                Some("Alt+↓"),
+                false,
+                ChatMsg::JumpUser(true),
+            ),
+            row(Icon::FoldAll, "Plegar todo", None, false, ChatMsg::FoldAll(true)),
+            row(Icon::UnfoldAll, "Desplegar todo", None, false, ChatMsg::FoldAll(false)),
+            Entry::Heading("Paneles"),
+            row(
+                Icon::Image,
+                "Medios: imágenes, capturas, documentos y rutas",
+                None,
+                chat.media_open,
+                ChatMsg::ToggleMedia(id.to_string()),
+            ),
+            rails,
+            row(
+                Icon::Sparkles,
+                "Subagentes: qué hace cada uno ahora",
+                Some("Ctrl+. j"),
+                chat.subagents_open,
+                ChatMsg::ToggleSubagents(id.to_string()),
             ),
         ]
-        .spacing(2)
-        .align_y(iced::Alignment::Center);
-        let folds = row![
-            tip(icon_flat(Icon::FoldAll, Some(to_app(ChatMsg::FoldAll(true))), p), "Plegar todo"),
-            tip(
-                icon_flat(Icon::UnfoldAll, Some(to_app(ChatMsg::FoldAll(false))), p),
-                "Desplegar todo"
-            ),
-        ]
-        .spacing(2)
-        .align_y(iced::Alignment::Center);
-        Some(ChatBar { chips: chips.into(), nav: nav.into(), folds: folds.into() })
     }
 
     fn breadcrumb<'a>(&'a self, id: &str, chat: &'a ChatSession) -> Element<'a, Message> {
@@ -3141,7 +3693,7 @@ impl App {
             let new = thread.turns.iter().find(|v| v.id > mark && v.harness.is_none());
             new.filter(|_| seen_before).map(|v| v.id)
         });
-        for item in list::rows(&heights, chat.scroll.offset, viewport, OVERDRAW) {
+        for item in list::rows(&heights, chat.turns_offset(), viewport, OVERDRAW) {
             match item {
                 list::Row::Gap(height) => list = list.push(Space::new().height(height)),
                 list::Row::Turn(row) => {
@@ -3220,14 +3772,24 @@ impl App {
         }
         if chat.open == Open::Session {
             let now = hangar_core::ids::now_ms();
-            for sent in chat.sending.iter().filter(|s| now < s.at_ms + SENDING_KEPT_MS) {
-                list = list.push(self.sending_view(sent, cols.column));
+            for sent in chat.sending.iter().filter(|s| s.kept(now)) {
+                list = list.push(self.sending_view(id, sent, cols.column));
             }
+            list = list.push(self.work_view(id, &chat.work.work));
         }
         let column =
             container(list.padding([8.0, side::GUTTER])).id(column_id(id)).width(cols.column);
         let column = container(column).center_x(Length::Fill);
         let session = id.to_string();
+        // The offsets where the window reacts to the scroll: back at the end, the pill that
+        // says there is more below, and paging in older turns.
+        let shown = chat.scroll;
+        let lines = [
+            AT_END,
+            panels::BACK_AT_END,
+            panels::AWAY_FROM_END,
+            shown.content - viewport - NEAR_TOP,
+        ];
         let list = scrollable(column)
             .id(list_id(id))
             .anchor_bottom()
@@ -3245,7 +3807,18 @@ impl App {
             })
             .height(Length::Fill)
             .width(Length::Fill);
-        crate::chat::smooth::Smooth::new(list).into()
+        crate::chat::smooth::Smooth::new(list)
+            .judge(move |message| match message {
+                Message::Chat(ChatMsg::Scrolled(_, now)) => {
+                    let still = |s: Scroll| (s.offset, s.viewport, s.content);
+                    match list::quiet(still(shown), still(*now), REPORT_EVERY, &lines) {
+                        true => Verdict::Wait,
+                        false => Verdict::Send,
+                    }
+                }
+                _ => Verdict::Pass,
+            })
+            .into()
     }
 
     /// A thin column beside the list, one mark per turn or group of turns, his messages in
@@ -3696,7 +4269,12 @@ impl App {
 
     /// A message he sent that the transcript does not show yet: his bubble, dimmed, with
     /// "enviando…" under it.
-    fn sending_view<'a>(&'a self, sent: &'a Sending, column: f32) -> Element<'a, Message> {
+    fn sending_view<'a>(
+        &'a self,
+        id: &str,
+        sent: &'a Sending,
+        column: f32,
+    ) -> Element<'a, Message> {
         let p = &self.palette;
         let names: Vec<String> = sent.files.clone();
         let widest = std::iter::once(&sent.said).chain(&names).cloned().collect::<Vec<_>>();
@@ -3719,15 +4297,34 @@ impl App {
                 border: Border { color: color(p.border.subtle), width: 1.0, radius: 14.0.into() },
                 ..container::Style::default()
             });
-        let mark = match sent.failed {
-            true => text(UNSENT).size(11).color(color(p.status.danger)),
-            false => text("enviando…").size(11).font(italic()).color(color(p.text.tertiary)),
+        let quiet =
+            |said: &'static str| text(said).size(11).font(italic()).color(color(p.text.tertiary));
+        let mut under = column![bubble].spacing(4).align_x(iced::Alignment::End);
+        under = match sent.phase {
+            Phase::Waiting => under.push(quiet("esperando a Claude Code…")),
+            Phase::Typed | Phase::Entered | Phase::Sent => under.push(quiet("enviando…")),
+            Phase::Failed(_) if sent.retry_ms.is_some() => {
+                under.push(quiet("no se pudo enviar todavía: reintentando…"))
+            }
+            Phase::Failed(why) => {
+                let action = |label: &'static str, message: ChatMsg| {
+                    button(text(label).size(11.5).color(color(p.text.secondary)))
+                        .padding([2, 6])
+                        .on_press(to_app(message))
+                        .style(move |_, status| ghost(p, status))
+                };
+                let session = || id.to_string();
+                under.push(text(why.note()).size(11).color(color(p.status.danger))).push(
+                    row![
+                        action("Reintentar", ChatMsg::Resend(session(), sent.at_ms)),
+                        action("Copiar", ChatMsg::CopySent(session(), sent.at_ms)),
+                        action("Descartar", ChatMsg::Discard(session(), sent.at_ms)),
+                    ]
+                    .spacing(2),
+                )
+            }
         };
-        container(column![bubble, mark].spacing(4).align_x(iced::Alignment::End))
-            .padding([8, 10])
-            .width(Length::Fill)
-            .align_right(Length::Fill)
-            .into()
+        container(under).padding([8, 10]).width(Length::Fill).align_right(Length::Fill).into()
     }
 
     /// The work of one agent turn, folded into one row: "Trabajó 1m 36s", or "Trabajando
@@ -5025,21 +5622,6 @@ impl App {
         if chat.pickers_open {
             inner = inner.push(self.pickers(id));
         }
-        // A selection can be quoted into the answer, the way T3 Code's toolbar does.
-        if chat.selection.is_some_and(|s| !s.is_empty()) && !chat.selecting {
-            let cite = controls::labelled(
-                controls::with_icon(
-                    Icon::Quote,
-                    color(p.text.secondary),
-                    text("Citar en la respuesta").size(12),
-                ),
-                controls::Kind::Secondary,
-                controls::SMALL,
-                Some(to_app(ChatMsg::Quote(session.clone()))),
-                p,
-            );
-            inner = inner.push(cite);
-        }
         // What he sent while the agent worked, until Claude Code takes it.
         // Claude Code queues its own notifications too; only his messages are chips.
         let queued: Vec<&String> = chat
@@ -5197,7 +5779,9 @@ impl App {
         asked: Option<&(prompt::Pending, prompt::Asked)>,
     ) -> BoxKeys {
         let picks = match asked {
-            Some((pending, asked)) if pending.kind == prompt::Kind::Question => {
+            Some((pending, asked))
+                if matches!(pending.kind, prompt::Kind::Question | prompt::Kind::Terminal) =>
+            {
                 asked.choices.iter().map(|c| (c.key, c.label.clone())).collect()
             }
             _ => Vec::new(),
@@ -5420,11 +6004,6 @@ fn agent_label(agent: &Agent) -> String {
         true => format!("{kind} · {}", subagents::agent_name(agent)),
         false => kind,
     }
-}
-
-/// The header's "Subagentes" button, for tests and focus.
-pub fn subagents_button_id(id: &str) -> iced::widget::Id {
-    iced::widget::Id::from(format!("subagents-toggle-{id}"))
 }
 
 fn first_line(text: &str) -> String {

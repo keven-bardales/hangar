@@ -220,9 +220,11 @@ fn with_the_voice_on_a_message_asks_its_agent_for_a_spoken_script() {
     );
     assert!(ui(&app).find("¿y el build?").is_ok(), "his bubble shows his words");
     assert!(ui(&app).find(note).is_err(), "not the note");
+    super::ui_tests_chat::all_went(&mut app);
     app.chats.get_mut("a").unwrap().draft = text_editor::Content::with_text("/clear");
     let _ = app.update(Message::Chat(ChatMsg::Send("a".into())));
     assert_eq!(fake.said().iter().filter(|s| s.contains(note)).count(), 1, "not on a command");
+    super::ui_tests_chat::all_went(&mut app);
     app.config = Some(hangar_core::config::Config::defaults());
     app.chats.get_mut("a").unwrap().draft = text_editor::Content::with_text("otra");
     let _ = app.update(Message::Chat(ChatMsg::Send("a".into())));

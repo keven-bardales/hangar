@@ -11,6 +11,7 @@
 //! - [`window`] is what a client drives from a worker thread: a bounded window of turns with
 //!   their markdown parsed, and updates that name exactly what to add or redraw.
 //! - [`subagents`] reads what each subagent is doing now from its own transcript.
+//! - [`crew`] follows a session's subagents: which ones work, and since when.
 //! - [`tasks`] finds a session's subagents and background commands.
 //! - [`harness`] reads the lines Claude Code writes under his role (task notifications,
 //!   command echoes, shell mode, compactions) into kinds the clients draw as compact rows.
@@ -25,6 +26,7 @@
 //! [`hangar_core::chat::transcript`]; it is re-exported here so a client needs one crate.
 
 pub mod components;
+pub mod crew;
 pub mod harness;
 pub mod links;
 pub mod md;

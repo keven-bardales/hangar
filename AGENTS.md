@@ -88,6 +88,16 @@ Never stop a Hangar process you did not start: the user's agents run inside it.
 - No co-author or AI attribution lines.
 - One behavior per commit, with its tests and docs.
 
+## Branches
+
+`main` is the newest Hangar, and the installed Hangar is built from it.
+
+- Start every change from an up-to-date `main` (`git fetch origin` and branch from
+  `origin/main`), never from another feature branch or an old worktree.
+- When the change passes the checks under "Done means", merge it into `main` and push
+  `main` to `origin` before installing it. Install only builds of `main`.
+- If `main` moved while you worked, rebase your branch on it and run the checks again.
+
 ## Documentation
 
 - Changing a shortcut, command, config field or file location: update `README.md`.

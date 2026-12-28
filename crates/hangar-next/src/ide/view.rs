@@ -113,7 +113,9 @@ fn page_sized<'a>(ide: &'a Ide, page: &Page, width: f32, p: &'a Palette) -> Elem
     let body: Element<'a, Msg> = match page {
         Page::Files => files_page(ide, width, p),
         // The window draws the list over this page: it holds what hangard collected.
-        Page::Artifacts => Space::new().width(Length::Fill).height(Length::Fill).into(),
+        Page::Artifacts | Page::PullRequests => {
+            Space::new().width(Length::Fill).height(Length::Fill).into()
+        }
         Page::Commits => container(commits_panel(ide, p))
             .width(Length::Fill)
             .height(Length::Fill)

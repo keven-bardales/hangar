@@ -34,7 +34,7 @@ pub enum Next {
 struct State {
     /// Encoded frames, each with the session its output belongs to (`None` for a message) and
     /// whether it counts toward the bound.
-    frames: VecDeque<(Option<String>, Vec<u8>, bool)>,
+    frames: VecDeque<(Option<String>, Vec<u8>, bool, Instant)>,
     /// Every byte queued.
     bytes: usize,
     /// The bytes that count toward the bound: everything but snapshots.
@@ -95,9 +95,9 @@ impl Outbox {
             }
             if state.counted + bytes.len() > self.limit {
                 state.frames.retain(|(tag, ..)| tag.as_ref() != Some(id));
-                state.bytes = state.frames.iter().map(|(_, f, _)| f.len()).sum();
+                state.bytes = state.frames.iter().map(|(_, f, ..)| f.len()).sum();
                 state.counted =
-                    state.frames.iter().filter(|(.., c)| *c).map(|(_, f, _)| f.len()).sum();
+                    state.frames.iter().filter(|(_, _, c, _)| *c).map(|(_, f, ..)| f.len()).sum();
                 state.behind.insert(id.clone());
                 return true;
             }
@@ -111,7 +111,7 @@ impl Outbox {
         if bounded {
             state.counted += bytes.len();
         }
-        state.frames.push_back((session, bytes, bounded));
+        state.frames.push_back((session, bytes, bounded, Instant::now()));
         self.ready.notify_all();
         true
     }
@@ -120,7 +120,11 @@ impl Outbox {
     pub fn next(&self) -> Next {
         let mut state = self.lock();
         loop {
-            if let Some((_, frame, counted)) = state.frames.pop_front() {
+            if let Some((session, frame, counted, queued)) = state.frames.pop_front() {
+                let waited = queued.elapsed();
+                if session.is_some() && waited > Duration::from_millis(1) {
+                    hangar_core::latency::log("hangard", "output waited for its client", waited);
+                }
                 state.bytes -= frame.len();
                 if counted {
                     state.counted -= frame.len();
@@ -155,7 +159,7 @@ impl Outbox {
         }
         if let Ok(bye) = bye {
             state.bytes += bye.len();
-            state.frames.push_back((None, bye, false));
+            state.frames.push_back((None, bye, false, Instant::now()));
         }
         state.closing = true;
         self.ready.notify_all();

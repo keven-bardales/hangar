@@ -48,9 +48,9 @@ pub enum Action {
     Copy,
     Paste,
     ToggleSidebar,
-    FontBigger,
-    FontSmaller,
-    FontReset,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     PreviousSession,
     NextSession,
     ScrollPageUp,
@@ -59,6 +59,10 @@ pub enum Action {
     ClearFilters,
     /// "◉ solo lo que te espera".
     AttentionMode,
+    /// "Filtrar por proyecto": the list of projects, to show one of them or several.
+    FilterProjects,
+    /// "Abrir panel de filtros": "Opciones", driven with the keyboard.
+    Filters,
     CloseSession,
     /// The session that was on screen before, like Alt+Tab.
     PreviousRecent,
@@ -93,6 +97,12 @@ pub enum Action {
     BrowserView,
     /// The session's artifacts and documents, as a tab of its pane.
     Artifacts,
+    /// Every session's pull requests, in the Pull requests tab of the session on screen.
+    AllPrs,
+    /// Another window of this profile, with its own filter and taskbar button.
+    NewWindow,
+    /// The letter on this window's icon and title.
+    WindowLetter,
     /// The "Subagentes" sidebar of the conversation on screen.
     Subagents,
     /// "Abrir al lado": the tab on screen, in the side pane.
@@ -120,6 +130,19 @@ pub enum KeyName {
     F(u8),
     Insert,
     Other,
+}
+
+impl KeyName {
+    /// The character the key types, when it is one this name can tell: a letter, with its
+    /// case, a digit or sign without Shift, or a space.
+    pub fn typed(self, shift: bool) -> Option<char> {
+        match self {
+            KeyName::Char(c) if c.is_alphabetic() && shift => c.to_uppercase().next(),
+            KeyName::Char(c) if !shift || c.is_alphabetic() => Some(c),
+            KeyName::Space => Some(' '),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,6 +250,7 @@ pub const LEADER: &[Entry] = &[
     act('z', "no molestar", Action::DoNotDisturb),
     act('v', "navegador", Action::BrowserView),
     act('a', "artifacts", Action::Artifacts),
+    act('y', "todos los pull requests", Action::AllPrs),
     act('j', "subagentes", Action::Subagents),
     Entry { key: 'w', label: "paneles", target: Target::Group(PANES) },
     Entry { key: 'g', label: "ir a", target: Target::Group(GO) },
@@ -240,15 +264,15 @@ const DIRECT: &[(Stroke, Action)] = &[
     (Stroke::new(CTRL, false, SHIFT, KeyName::Char('c')), Action::Copy),
     (Stroke::new(CTRL, false, SHIFT, KeyName::Char('v')), Action::Paste),
     (Stroke::new(CTRL, false, false, KeyName::Char('b')), Action::ToggleSidebar),
-    (Stroke::new(CTRL, false, false, KeyName::Char('=')), Action::FontBigger),
+    (Stroke::new(CTRL, false, false, KeyName::Char('=')), Action::ZoomIn),
     // Where `=` is Shift+0, as on Latin American keyboards.
-    (Stroke::new(CTRL, false, SHIFT, KeyName::Char('=')), Action::FontBigger),
+    (Stroke::new(CTRL, false, SHIFT, KeyName::Char('=')), Action::ZoomIn),
     (Stroke::new(CTRL, false, false, KeyName::Insert), Action::Copy),
     (Stroke::new(false, false, SHIFT, KeyName::Insert), Action::Paste),
-    (Stroke::new(CTRL, false, false, KeyName::Char('+')), Action::FontBigger),
-    (Stroke::new(CTRL, false, SHIFT, KeyName::Char('+')), Action::FontBigger),
-    (Stroke::new(CTRL, false, false, KeyName::Char('-')), Action::FontSmaller),
-    (Stroke::new(CTRL, false, false, KeyName::Char('0')), Action::FontReset),
+    (Stroke::new(CTRL, false, false, KeyName::Char('+')), Action::ZoomIn),
+    (Stroke::new(CTRL, false, SHIFT, KeyName::Char('+')), Action::ZoomIn),
+    (Stroke::new(CTRL, false, false, KeyName::Char('-')), Action::ZoomOut),
+    (Stroke::new(CTRL, false, false, KeyName::Char('0')), Action::ZoomReset),
     (Stroke::new(CTRL, false, SHIFT, KeyName::Up), Action::PreviousSession),
     (Stroke::new(CTRL, false, SHIFT, KeyName::Down), Action::NextSession),
     (Stroke::new(false, false, SHIFT, KeyName::PageUp), Action::ScrollPageUp),
@@ -508,7 +532,7 @@ mod tests {
         let shift_insert = Stroke::new(false, false, true, KeyName::Insert);
         assert_eq!(keymap.press(shift_insert), Outcome::Run(Action::Paste));
         let latin_equals = Stroke::new(true, false, true, KeyName::Char('='));
-        assert_eq!(keymap.press(latin_equals), Outcome::Run(Action::FontBigger));
+        assert_eq!(keymap.press(latin_equals), Outcome::Run(Action::ZoomIn));
         keymap.press(DEFAULT_LEADER);
         keymap.cancel();
         assert_eq!(

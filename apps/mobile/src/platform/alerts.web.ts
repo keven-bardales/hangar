@@ -1,5 +1,6 @@
 // Web alerts while the page runs: vibration where the browser has it, a short beep, a system
 // notification when the page is in the background, and the installed app's badge.
+import { pushOn } from './push';
 import { prefs } from './storage';
 
 const KEY = 'hangar.ring';
@@ -48,6 +49,8 @@ export function beep(): void {
 export function notify(title: string, body: string): void {
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
   if (typeof document !== 'undefined' && !document.hidden) return;
+  // The computer sends the same notice whether the app is open or not.
+  if (pushOn()) return;
   const options = { body, icon: '/icon-192.png', badge: '/icon-192.png', tag: title };
   const plain = () => {
     new Notification(title, options);

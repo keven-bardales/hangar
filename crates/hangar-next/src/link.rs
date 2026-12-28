@@ -31,9 +31,16 @@ pub trait DaemonLink: Send + Sync {
     fn config_loaded(&self, config: &Config);
     /// Saves the window's settings (views, filters, icons, projects); the daemon writes them.
     fn save_config(&self, config: &Config);
-    /// Opens another session in `folder`, asleep or running; the answer to the returned
+    /// Opens another session in `folder`, asleep or running, called `name` and on the
+    /// `~/.claude-accounts.json` profile `account` when given; the answer to the returned
     /// request names the new session.
-    fn new_session(&self, folder: PathBuf, asleep: bool) -> u64;
+    fn new_session(
+        &self,
+        folder: PathBuf,
+        name: Option<String>,
+        account: Option<&str>,
+        asleep: bool,
+    ) -> u64;
     /// A new tab in `folder` running the config's agent, another agent or an empty shell.
     fn new_tab(&self, folder: PathBuf, run: hangar_client::Run) -> u64;
     /// "☕": the daemon keeps the machine running with the lid closed, or lets it go.
@@ -43,8 +50,9 @@ pub trait DaemonLink: Send + Sync {
     fn fork_session(&self, _session: &str) -> u64 {
         0
     }
-    /// "Nuevo worktree": a worktree of `repo` on `branch` with a session in it.
-    fn new_worktree(&self, repo: PathBuf, branch: &str) -> u64;
+    /// "Nuevo worktree": a worktree of `repo` on `branch` with a session in it, on the
+    /// profile `account` when one was chosen.
+    fn new_worktree(&self, repo: PathBuf, branch: &str, account: Option<&str>) -> u64;
     /// "Nuevo chat libre": a chat folder called `name` with a session in it, of the
     /// `~/.claude-accounts.json` profile `account` when one was chosen.
     fn new_chat(&self, name: &str, account: Option<&str>) -> u64;
@@ -136,12 +144,18 @@ impl DaemonLink for Client {
         Client::save_config(self, config);
     }
 
-    fn new_session(&self, folder: PathBuf, asleep: bool) -> u64 {
-        Client::new_session(self, folder, None, asleep)
+    fn new_session(
+        &self,
+        folder: PathBuf,
+        name: Option<String>,
+        account: Option<&str>,
+        asleep: bool,
+    ) -> u64 {
+        Client::new_session(self, folder, name, account, asleep)
     }
 
-    fn new_worktree(&self, repo: PathBuf, branch: &str) -> u64 {
-        Client::new_worktree(self, repo, branch, None, false)
+    fn new_worktree(&self, repo: PathBuf, branch: &str, account: Option<&str>) -> u64 {
+        Client::new_worktree(self, repo, branch, None, account, false)
     }
 
     fn new_tab(&self, folder: PathBuf, run: hangar_client::Run) -> u64 {
@@ -280,15 +294,17 @@ pub enum Batch {
 pub const FRAME: Duration = Duration::from_millis(8);
 
 /// [`next_batch`], but never sooner than [`FRAME`] after the previous batch was handed over;
-/// what arrives meanwhile waits in the channels and travels in the next one.
+/// what arrives meanwhile waits in the channels and travels in the next one. `pause` waits
+/// out that time, and may end it early for output that answers a key.
 pub fn next_paced(
     events: &Receiver<Event>,
     woken: &Receiver<()>,
     idle: Duration,
     last: &mut Option<std::time::Instant>,
+    pause: impl Fn(Duration),
 ) -> Batch {
     if let Some(at) = *last {
-        std::thread::sleep(FRAME.saturating_sub(at.elapsed()));
+        pause(FRAME.saturating_sub(at.elapsed()));
     }
     let batch = next_batch(events, woken, idle);
     if matches!(batch, Batch::Events(_)) {
@@ -352,7 +368,9 @@ mod tests {
         let (mut last, mut batches) = (None, 0);
         let started = std::time::Instant::now();
         while started.elapsed() < Duration::from_millis(200) {
-            if let Batch::Events(_) = next_paced(&events, &woken, FRAME, &mut last) {
+            if let Batch::Events(_) =
+                next_paced(&events, &woken, FRAME, &mut last, std::thread::sleep)
+            {
                 batches += 1;
             }
         }

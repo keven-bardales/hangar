@@ -15,15 +15,6 @@ fn page(id: &str, title: &str, url: &str) -> cdp::Page {
     }
 }
 
-fn click_id(app: &mut App, id: &str) {
-    let messages: Vec<Message> = {
-        let mut ui = ui(app);
-        ui.click(iced::widget::Id::from(id.to_string())).expect("the button is on screen");
-        ui.into_messages().collect()
-    };
-    run(app, messages);
-}
-
 fn seen(app: &mut App, event: Seen) {
     let _ = app.update(Message::Browser(Msg::Event("a".into(), event)));
 }
@@ -32,7 +23,8 @@ fn seen(app: &mut App, event: Seen) {
 fn the_header_button_shows_the_sessions_browser_live_and_closing_it_stops_watching() {
     let (mut app, _) = two_tabs();
     assert!(app.browser_watches().is_empty(), "no worker while nobody looks");
-    click_id(&mut app, "browser-toggle-a");
+    let navegador = "Navegador que maneja la sesión";
+    super::ui_tests::menu_pick(&mut app, "a", super::header_menu::Group::View, navegador);
     assert!(app.browser_on("a"));
     let watches = app.browser_watches();
     assert_eq!(watches.iter().map(|w| w.session.as_str()).collect::<Vec<_>>(), ["a"]);
@@ -77,7 +69,7 @@ fn the_header_button_shows_the_sessions_browser_live_and_closing_it_stops_watchi
     run(&mut app, messages);
     assert_eq!(asked.try_recv(), Ok(Request::Front));
 
-    click_id(&mut app, "browser-toggle-a");
+    super::ui_tests::menu_pick(&mut app, "a", super::header_menu::Group::View, navegador);
     assert!(!app.browser_on("a"));
     assert!(app.browser_watches().is_empty(), "the worker goes with the view");
 }

@@ -6,6 +6,10 @@ export interface TurnGroup {
   quiet: boolean;
   turns: Turn[];
   signature: string;
+  /** What the agent said about background work that ended, folded: he did not ask for it. */
+  aside?: boolean;
+  /** The work that ended just before this group. */
+  notice?: { title: string; failed: boolean };
 }
 
 /**
@@ -22,19 +26,47 @@ export function turnSignature(turn: Turn): string {
   );
 }
 
+/** A longer last word about background work is the report he waits for, so it shows whole. */
+const ASIDE_MAX = 200;
+
 export function groupTurns(turns: Turn[]): TurnGroup[] {
   const groups: TurnGroup[] = [];
+  let aside = false;
   for (const turn of turns) {
     const quiet = !turn.text.trim();
     const last = groups[groups.length - 1];
-    if (quiet && last && last.quiet) {
+    if (turn.who === 'user') aside = false;
+    else if (turn.notice) aside = true;
+    if (quiet && last && last.quiet && !turn.notice) {
       last.turns.push(turn);
       last.signature += '|' + turnSignature(turn);
       continue;
     }
-    groups.push({ key: turn.who + turn.at, quiet, turns: [turn], signature: turnSignature(turn) });
+    groups.push({
+      key: turn.who + turn.at,
+      quiet,
+      turns: [turn],
+      signature: turnSignature(turn),
+      ...(aside ? { aside } : {}),
+      ...(turn.notice ? { notice: turn.notice } : {}),
+    });
+  }
+  const last = [...groups].reverse().find((group) => !group.quiet);
+  if (last?.aside && last.turns[0].text.length > ASIDE_MAX) {
+    delete last.aside;
+    last.signature += ':whole';
   }
   return groups;
+}
+
+/** The one line a folded message shows. */
+export function firstLine(text: string): string {
+  const line = text.split('\n').find((one) => /[\p{L}\p{N}]/u.test(one)) ?? text;
+  return line
+    .replace(/^\s*(?:[#>]+|[-*•]|\d+[.)])\s+/, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\*\*|~~|`/g, '')
+    .trim();
 }
 
 export function stepCounts(steps: Step[]): { tools: number; thoughts: number } {
@@ -152,8 +184,8 @@ export function patchKind(line: string): 'hunk' | 'meta' | 'add' | 'del' | '' {
 export function pollDelay(screen: 'list' | 'chat' | 'code' | 'other', sessions: Session[], open: string | null): number {
   if (screen === 'chat') {
     const here = sessions.find((s) => s.id === open);
-    return here && here.state === 'working' ? 1800 : 3000;
+    return here && here.state === 'working' ? 1500 : 2500;
   }
   if (screen === 'code') return 10_000;
-  return sessions.some((s) => s.state === 'working') ? 3000 : 8000;
+  return sessions.some((s) => s.state === 'working') ? 2000 : 4000;
 }

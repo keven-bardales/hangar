@@ -63,7 +63,9 @@ on a thread or a subscription and comes back as a message.
 
 - **The daemon** (`daemon_stream`): the shared `hangar-client` on a thread of its own, handing the
   window everything that arrived since the last batch in one message, so a session streaming
-  output costs one update and one redraw per batch.
+  output costs one update and one redraw per batch. Batches are paced to one per frame of the
+  screen; the first output after a key, its echo, ends that wait (`hangar_client::Echoes`), so
+  typing is drawn on the next frame however fast a session streams.
 - **Local files** (`local_stream`): the config and the transcripts, sent only when they changed.
 - **`gh` and `git`** (`slow_stream`): pull requests and branches, every `Prs::EVERY`.
 - **The clock** (`tick_stream`): once a second only while something on screen counts time, and
@@ -184,6 +186,12 @@ from outside the user's account.
   under its hint is not understood, so the session counts as not ready
   (`context::dialog_drawn`) and nothing is typed. Text queued for
   a running session (`Launching::queued`) waits and never presses a key.
+- Before Claude Code starts in a folder Hangar made, `Daemon::start` writes the folder's own
+  `projects["<folder>"].hasTrustDialogAccepted: true` into the account's Claude Code config
+  (`claude_trust::grant`), so the dialog does not appear; the answer from the screen below is
+  the fallback when that write did not land. The follows run on their own 100 ms loop
+  (`files::FOLLOW_TICK`), not on the daemon's 500 ms tick, and log how long each start took to
+  be ready for text.
 - The launch answers the dialog only in folders Hangar made itself
   (`control::made_by_hangar`, used by `Launching::in_folder`): a worktree right under
   `<workspaces_dir>/<repo name>` whose `.git` file points into that repository's
@@ -227,17 +235,36 @@ Threads, with no async runtime:
 
 - **One reader per running terminal** (`hangard/src/live.rs`). It waits on the PTY with `polling`,
   parses what the program wrote into an `alacritty_terminal::Term`, and passes the same bytes to
-  every client watching, all while holding the grid's lock. Attaching takes that lock too, renders
+  every client watching, all while holding the grid's lock. Keys waiting for the program are
+  written before any output is read, and a long run of output stops being read as soon as a
+  key arrives, so a key never waits behind output or behind the grid's lock. Attaching takes that lock too, renders
   the grid as escape sequences (`render.rs`) and subscribes, so a client gets each byte once.
-- **Two per client** (`server.rs`): one reads its frames, one writes what a channel hands it.
+- **Three per client** (`server.rs`): one reads its frames, one writes what a channel hands it,
+  and one notes the keys it typed (`typing.rs`). The reading thread writes a key to its
+  terminal before anything else, from the terminals that connection already typed into, so a
+  key never waits for the state lock below; who typed, the terminal's size and the turn being
+  typed are noted afterwards, in order, on the third thread.
 - **The tick** (`files.rs`), every 500 ms: the files hooks and commands write (renames, Claude
   session ids, close and control requests, `sessions.json`), with `Show`, `Open`, `Filter`,
   `Lid` and `hangar shot` handed to a client that said it is a window.
 - **The git scan**, every 4 s, for each session's project and branch.
+- **The speed thread** (`speed.rs`, Windows only): takes every process of the agents and dev
+  servers off power throttling, which would keep them on the slow cores.
+- **The saves thread** (`saves.rs`): writes `events.json`, `links.json` and `sessions.json`
+  from bytes handed to it under the state lock, newest bytes per file, so a disk that takes
+  seconds to flush never holds the lock or the tick. A stop waits for it before the process
+  ends. `config.json` is still written in place, because a request's answer promises it.
 
 State lives in one `Mutex` (`daemon.rs`). Nothing takes a grid lock while holding it, and the
 terminal threads never take it: their title, bell and exit notices go through a channel to a
 thread of their own. That keeps the two locks from ever being waited on in opposite orders.
+
+Every client request and the tick wait for that state lock, so work under it must stay in
+memory. `Daemon::lock` returns a guard (`held.rs`) that logs any wait for the lock, or any hold
+of it, past 500 ms, with the file and line that took it. The tick times each step, and the
+parts of `publish` as `publish/<part>`: a tick over 1 s is logged at once with its slow steps
+(`hangard: one tick took ...`), and once a minute a line lists the steps whose average passed
+15 ms or that once took 1 s, with their peak.
 
 ### Turns read aloud
 
@@ -262,6 +289,24 @@ reads the socket and one writes a queue, so the window never waits on the daemon
 session is a `hangar_core::terminal::session::Session` fed with the daemon's bytes on the reading
 thread, the grid the window draws; its input and size go back through `Session::link`.
 Everything else arrives as `Event`s on a channel, which `daemon_stream` turns into messages.
+A grid's output wakes the window only while a recent view drew it (`screen::Drawn`): the
+terminal kept attached behind the chat changes nothing on screen, so its output is handed over
+by the daemon thread at most every `HIDDEN_EVERY` (250 ms) instead of every frame.
+
+A message sent from chat mode is typed into Claude Code's prompt, and Enter goes only once the
+window reads the message in the input box on its own copy of the screen. Three rules keep that
+reading true. A session stays attached while a message to it is on its way, even after he opens
+another session in its pane, and is let go once the prompt took the message. The text kept for
+the previews (`Screen::last_lines`) is dropped while the view is scrolled up, so the prompt is
+read from the live grid, never from rows saved before the scroll. It is skipped too while the grid holds output
+the window has not taken yet. And the window's clock
+(`chat_overdue` on `Message::Tick`) settles any message older than its own waits allow, so a
+bubble never stays "esperando a Claude Code…" or "enviando…" for good.
+
+The moment Enter submits a message, the window shows its session as *trabajando*
+(`Local::prompted`), since the daemon only hears it from Claude Code's `UserPromptSubmit` hook
+seconds later. The daemon's word takes over as soon as it reports the session working or
+asking, and the window's alone lasts at most `cards::PROMPTED_MS`.
 
 The daemon is the only writer of `config.json`. A window sends its changes as `SaveConfig`,
 carrying its copy and the copy it started from, and the daemon takes only the top-level fields

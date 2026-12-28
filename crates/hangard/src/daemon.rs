@@ -15,6 +15,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::Term;
 use hangar_core::accounts::{self, Pin};
 use hangar_core::agent::{AgentProfile, CommandShell, Registry, ScreenDialect, TranscriptKind};
+use hangar_core::claude_trust::{self, Granted};
 use hangar_core::config::{
     BACKEND_ENV, Config, PROFILE_ENV, PaneRecord, QuietRecord, SnoozeRecord,
 };
@@ -38,7 +39,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// Why a session does not start once the daemon accepted a stop.
@@ -121,6 +122,42 @@ struct Footer {
 }
 
 impl Entry {
+    /// What it was doing at the last survey.
+    pub fn last_state(&self) -> Option<State> {
+        self.last_state
+    }
+
+    /// What the phone shows of the session beside its state.
+    pub fn about_for_phone(
+        &self,
+        titles: &hangar_core::artifacts::Store,
+    ) -> hangar_core::phone::About {
+        let footer = &self.footer;
+        let usage = footer.from_statusline.as_ref().or(footer.from_transcript.as_ref());
+        let links = &self.record.links;
+        let all: Vec<String> = links.attached.iter().chain(&links.found).cloned().collect();
+        let artifacts = titles
+            .shared(&self.record.id, &all)
+            .into_iter()
+            .filter(|info| {
+                hangar_core::session_links::parse(&info.url)
+                    .is_some_and(|l| l.kind == hangar_core::session_links::Kind::Artifact)
+            })
+            .map(|info| hangar_core::phone::Link {
+                label: info.title.unwrap_or_else(|| "Artifact".into()),
+                url: info.url,
+            })
+            .collect();
+        hangar_core::phone::About {
+            shell: !rules::runs_agent(self.record.run.as_deref()),
+            need: footer.need.clone(),
+            line: footer.estado.clone(),
+            model: usage.and_then(|u| u.model.clone()),
+            context: usage.and_then(|u| u.context_percent),
+            artifacts,
+        }
+    }
+
     /// [`Entry::wake_command_in`] with the built-in agents.
     #[cfg(test)]
     pub fn wake_command(&self, base: &str) -> String {
@@ -174,6 +211,17 @@ impl Entry {
 
 /// The sessions a config's `panes[]` holds, asleep, with the command each wakes with.
 /// A session whose folder is gone is dropped, as the window does.
+/// How a new session `id` starts: on the `~/.claude-accounts.json` profile the user chose,
+/// recorded so it wakes on that account later whatever the folder rules say, or asking as
+/// before when none was chosen. An unknown profile is refused with the known ones.
+pub fn chosen_pin(id: &str, account: Option<&str>) -> Result<Pin, String> {
+    let Some(profile) = account else { return Ok(Pin::Ask) };
+    let home = hangar_core::config::home();
+    let account = accounts::Rules::load(&home).named_account(profile, &home)?;
+    accounts::record(id, &account).map_err(|e| format!("no pude abrir la sesión: {e}"))?;
+    Ok(Pin::Account(account))
+}
+
 pub fn restore(config: &Config) -> Vec<Entry> {
     let registry = config.registry();
     let mut continued: HashSet<PathBuf> = HashSet::new();
@@ -200,6 +248,14 @@ struct Client {
     showing: Option<String>,
     /// Whether it asked to hear every change of the heavy commands' runs.
     runs: bool,
+    /// When the user last used this window, counted by `Inner::uses`.
+    used: u64,
+}
+
+/// The window `hangar show` and the other screen requests go to: the one the user used
+/// last, so a session opens where he is looking; the newest one when none was used yet.
+fn current_window(windows: impl Iterator<Item = (u64, u64)>) -> Option<u64> {
+    windows.max_by_key(|&(id, used)| (used, id)).map(|(id, _)| id)
 }
 
 /// A session Hangar started, followed until Claude Code in it takes its first prompt.
@@ -215,6 +271,8 @@ pub struct Inner {
     pub sessions: Vec<Entry>,
     clients: HashMap<u64, Client>,
     next_client: u64,
+    /// Counts the windows' `Showing` messages, to tell which window was used last.
+    uses: u64,
     follows: Vec<Follow>,
     /// Forwarded window requests waiting for an answer, by request id: the client and the
     /// deadline.
@@ -233,6 +291,8 @@ pub struct Inner {
     /// What a session asked or finished while the user looked elsewhere, as the window's bell
     /// lists it: kept from the event log for the phone's notices.
     pub inbox: Inbox,
+    /// The notices on their way to phones whose app is closed; see `crate::phone::Ring`.
+    pub rings: Vec<crate::phone::Ring>,
     /// The "☕" hold that keeps the machine running with the lid closed, while it is on.
     /// Off whenever the daemon starts; dropping it lets go.
     lid: Option<hangar_core::awake::Hold>,
@@ -241,6 +301,14 @@ pub struct Inner {
     /// Why `config.json` is not the config in use, while it is not; see
     /// [`hangar_proto::DaemonMessage::ConfigProblem`].
     config_problem: Option<String>,
+}
+
+/// A running session's conversation, and when its terminal started.
+pub struct Running {
+    pub session: String,
+    pub claude: String,
+    pub cwd: PathBuf,
+    pub started_ms: u64,
 }
 
 pub struct Daemon {
@@ -278,6 +346,7 @@ impl Daemon {
                 sessions,
                 clients: HashMap::new(),
                 next_client: 1,
+                uses: 0,
                 follows: Vec::new(),
                 pending_ui: HashMap::new(),
                 published: (String::new(), 0),
@@ -288,6 +357,7 @@ impl Daemon {
                 routes: Vec::new(),
                 remotes: HashMap::new(),
                 inbox: Inbox::default(),
+                rings: Vec::new(),
                 lid: None,
                 titles: crate::titles::Titles::load(hangar_core::config::state_dir()),
                 config_problem: hangar_core::config::load_problem(),
@@ -316,8 +386,10 @@ impl Daemon {
 
     /// The state, even after a thread panicked holding it: one broken request must not take
     /// every session down.
-    pub fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    /// A hold or a wait past [`crate::held::SLOW_LOCK`] is logged with the caller's place.
+    #[track_caller]
+    pub fn lock(&self) -> crate::held::Held<'_, Inner> {
+        crate::held::lock(&self.inner, "state")
     }
 
     /// Takes a new client, or `None` once a stop was accepted. A stop is accepted holding the
@@ -331,7 +403,7 @@ impl Daemon {
         inner.next_client += 1;
         inner.clients.insert(
             id,
-            Client { tx, window, attached: HashSet::new(), showing: None, runs: false },
+            Client { tx, window, attached: HashSet::new(), showing: None, runs: false, used: 0 },
         );
         Some(id)
     }
@@ -484,54 +556,103 @@ impl Daemon {
         }
     }
 
-    /// Types into a session for a client, which makes the terminal take that client's size.
-    pub fn input(&self, client: u64, session: &str, bytes: Vec<u8>) {
+    /// The conversations of the running sessions.
+    pub fn conversations(&self) -> Vec<Running> {
+        let inner = self.lock();
+        inner
+            .sessions
+            .iter()
+            .filter(|entry| entry.live.is_some())
+            .filter_map(|entry| {
+                Some(Running {
+                    session: entry.record.id.clone(),
+                    claude: entry.record.claude_session.clone()?,
+                    cwd: entry.record.cwd.clone(),
+                    started_ms: entry.started_ms,
+                })
+            })
+            .collect()
+    }
+
+    /// The terminal a key for `session` is written to, while its program runs.
+    pub fn terminal(&self, session: &str) -> Option<Arc<Live>> {
+        self.lock().entry(session).and_then(|e| e.live.clone())
+    }
+
+    /// Notes what a client typed into a session once it was written to its terminal
+    /// (`crate::typing`): that client becomes the typist, whose size the terminal takes.
+    pub fn typed(&self, client: u64, session: &str, bytes: &[u8]) {
+        let asked = std::time::Instant::now();
         let (live, size) = {
             let mut inner = self.lock();
+            hangar_core::latency::log(
+                "hangard",
+                "typing waited for the state lock",
+                asked.elapsed(),
+            );
             let Some(entry) = inner.entry_mut(session) else { return };
             entry.typist = Some(client);
             entry.typed_ms = now_ms();
             entry.bell_ms = 0;
-            entry.typed.feed(&bytes);
+            entry.typed.feed(bytes);
             (entry.live.clone(), entry.sizes.get(&client).copied())
         };
-        let Some(live) = live else { return };
-        if let Some(size) = size {
+        if let (Some(live), Some(size)) = (live, size) {
             self.apply_size(session, &live, size, None);
         }
-        live.write(bytes);
     }
 
+    /// A client resizes its own grid before the daemon hears the size, so a size the terminal
+    /// does not take (another client typed last, or it already had that size) leaves that
+    /// grid reshaped with nothing redrawing it: a pane shrunk and grown back draws black. That
+    /// client gets the screen again at the terminal's size.
     pub fn resize(&self, client: u64, session: &str, cols: u16, rows: u16) {
         let size = size_of(cols, rows);
-        let live = {
+        let (live, typist) = {
             let mut inner = self.lock();
             let Some(entry) = inner.entry_mut(session) else { return };
             entry.sizes.insert(client, size);
-            match entry.typist {
-                Some(typist) if typist != client => return,
-                _ => entry.live.clone(),
-            }
+            (entry.live.clone(), entry.typist.is_none_or(|typist| typist == client))
         };
-        if let Some(live) = live {
-            self.apply_size(session, &live, size, None);
+        let Some(live) = live else { return };
+        if !typist || !self.apply_size(session, &live, size, None) {
+            self.redraw(client, &[session.to_string()]);
         }
     }
 
     /// Gives a running session's terminal `size`, and tells every client watching it but
-    /// `except` when the size changed, so each client's grid keeps the daemon's shape.
-    fn apply_size(&self, session: &str, live: &Live, size: Size, except: Option<u64>) {
+    /// `except` when the size changed, so each client's grid keeps the daemon's shape. True
+    /// when the size changed.
+    fn apply_size(&self, session: &str, live: &Live, size: Size, except: Option<u64>) -> bool {
         let watchers = self.watchers(session, except);
         let notice = DaemonMessage::Resized {
             session: session.to_string(),
             cols: size.cols as u16,
             rows: size.rows as u16,
         };
+        let mut changed = false;
         live.resize(size, || {
+            changed = true;
             for tx in &watchers {
                 tx.send(Out::message(notice.clone()));
             }
         });
+        changed
+    }
+
+    /// Gives a terminal the phone's size, unless a window has it open: that one decides.
+    pub fn fit_for_phone(&self, session: &str, cols: u16, rows: u16) -> bool {
+        let live = {
+            let inner = self.lock();
+            if inner.clients.values().any(|c| c.attached.contains(session)) {
+                return false;
+            }
+            inner.entry(session).and_then(|e| e.live.clone())
+        };
+        live.is_some_and(|live| {
+            self.apply_size(session, &live, size_of(cols, rows), None);
+            true
+        })
     }
 
     /// The outboxes of every client attached to a session, but `except`.
@@ -637,6 +758,9 @@ impl Daemon {
         };
         // A state file left by an earlier session with this id would be read as this one's.
         status::clear(session);
+        if self.made_by_hangar(session) {
+            grant_trust(&cwd, pin);
+        }
         let mut launch = rules::launch(session, &cwd, &command, pin, &[])
             .map_err(|e| format!("no pude arrancar la sesión: {e}"))?;
         hangar_core::pane::with_browser_port(&mut launch.env, browser_view, || {
@@ -719,7 +843,7 @@ impl Daemon {
 
     /// Holds `text` for a session until Claude Code in it can take it, pressing no key on the
     /// way: the start's own follow, if any, is the one that answers a dialog.
-    fn queue(&self, session: &str, text: String, enter: bool) {
+    pub fn queue(&self, session: &str, text: String, enter: bool) {
         let progress = Launching::queued(now_ms());
         let pane = session.to_string();
         self.lock().follows.push(Follow { pane, prompt: Some(text), enter, progress });
@@ -802,9 +926,9 @@ impl Daemon {
         Ok(Opened { pane, typed, undelivered })
     }
 
-    /// "Bifurcar": a session in `session`'s folder resuming its conversation as a copy under a
+    /// "Bifurcar": the session `id` in `session`'s folder resuming its conversation as a copy under a
     /// new id, started at once; see [`hangar_proto::ClientMessage::Fork`].
-    pub fn fork(self: &Arc<Self>, session: &str) -> Result<String, String> {
+    pub fn fork(self: &Arc<Self>, session: &str, id: String) -> Result<String, String> {
         let (folder, name, run, from, configured, registry) = {
             let inner = self.lock();
             let entry =
@@ -829,7 +953,6 @@ impl Daemon {
             .fork(&from, &rules::conversation_id())
             .ok_or_else(|| format!("{} no permite bifurcar una conversación", profile.name))?;
         let name = name.map(|n| format!("{n} (bifurcada)"));
-        let id = hangar_core::ids::new_id();
         self.open_with(id, folder, name, Some(Pin::Ask), command, run, claude)
     }
 
@@ -883,6 +1006,7 @@ impl Daemon {
         repo: &Path,
         branch: &str,
         name: Option<String>,
+        account: Option<&str>,
         asleep: bool,
     ) -> Result<String, String> {
         let workspaces = {
@@ -892,10 +1016,13 @@ impl Daemon {
             }
             inner.config.workspaces_dir.clone()
         };
+        let id = hangar_core::ids::new_id();
+        // Checked before git makes anything, so an unknown account leaves no worktree behind.
+        let pin = chosen_pin(&id, account)?;
         let folder = hangar_core::git::add_worktree(repo, &workspaces, branch)
             .map_err(|e| format!("no pude crear el worktree: {e}"))?;
-        let id =
-            self.open(hangar_core::ids::new_id(), folder, name, (!asleep).then_some(Pin::Ask))?;
+        crate::files::refill_spare(repo.to_path_buf(), workspaces);
+        let id = self.open(id, folder, name, (!asleep).then_some(pin))?;
         // Hangar made the worktree, so it answers the trust dialog as it does for a chat.
         if !asleep {
             self.follow(&id, None, false);
@@ -1103,8 +1230,7 @@ impl Daemon {
     /// command hears so at once.
     pub fn forward(&self, request: Request) {
         let mut inner = self.lock();
-        let window = inner.clients.iter().filter(|(_, c)| c.window).map(|(id, _)| *id).max();
-        let Some(window) = window else {
+        let Some(window) = inner.current_window() else {
             drop(inner);
             return reply(&request.id, false, "no hay ninguna ventana abierta");
         };
@@ -1120,8 +1246,9 @@ impl Daemon {
         // The window must list the session before it is asked to show it.
         self.publish();
         let inner = self.lock();
-        let window = inner.clients.iter().filter(|(_, c)| c.window).map(|(id, _)| *id).max();
-        let Some(client) = window.and_then(|window| inner.clients.get(&window)) else { return };
+        let Some(client) = inner.current_window().and_then(|w| inner.clients.get(&w)) else {
+            return;
+        };
         let request = control::Request {
             id: format!("show-{session}"),
             caller,
@@ -1144,15 +1271,10 @@ impl Daemon {
         }
     }
 
-    /// The first window attached, for a `hangar shot`.
+    /// The window the user used last, for a `hangar shot`.
     pub fn window(&self) -> Option<Arc<Outbox>> {
         let inner = self.lock();
-        inner
-            .clients
-            .iter()
-            .filter(|(_, c)| c.window)
-            .max_by_key(|(id, _)| **id)
-            .map(|(_, c)| c.tx.clone())
+        inner.current_window().and_then(|w| inner.clients.get(&w)).map(|c| c.tx.clone())
     }
 
     /// Stops serving: refused while a session is awake unless `force`. Accepted, it ends
@@ -1201,6 +1323,11 @@ impl Daemon {
             self.lock().sessions.iter().map(|e| (e.record.id.clone(), e.live.clone())).collect();
         // The screens are read outside `Inner`; see the module comment.
         let mut screens: HashMap<String, (String, u64, bool)> = HashMap::new();
+        // So are the hooks' state files: a slow disk must not hold every client's request.
+        let reports: HashMap<String, (Option<State>, Option<u64>)> = readings
+            .iter()
+            .map(|(id, _)| (id.clone(), (status::reported(id), status::reported_age_ms(id))))
+            .collect();
         for (id, live) in &readings {
             if let Some(live) = live {
                 let term = live.term.lock();
@@ -1242,10 +1369,11 @@ impl Daemon {
         for entry in inner.sessions.iter_mut() {
             let id = entry.record.id.clone();
             let screen = screens.get(&id);
-            let reported = status::reported(&id);
+            // A session added since the files were read is read on the next survey.
+            let (reported, reported_age) = reports.get(&id).copied().unwrap_or((None, None));
             let says = screen.is_some_and(|(text, _, _)| rules::waits_for_background_agents(text));
-            let waiting = reported == Some(State::Done)
-                && rules::background_running(says, status::reported_age_ms(&id));
+            let waiting =
+                reported == Some(State::Done) && rules::background_running(says, reported_age);
             let last_output = screen.map(|(_, at, _)| *at).unwrap_or(0);
             let state = rules::decide(Reading {
                 paused: entry.record.paused,
@@ -1454,9 +1582,20 @@ impl Daemon {
     }
 
     /// A window says which session it has on screen.
+    /// It also says the user is using that window, since a window sends it when he opens a
+    /// session in it or brings it to the front.
     pub fn set_showing(&self, client: u64, session: Option<String>) {
-        if let Some(c) = self.lock().clients.get_mut(&client) {
-            c.showing = session;
+        let mut inner = self.lock();
+        inner.uses += 1;
+        let used = inner.uses;
+        if let Some(c) = inner.clients.get_mut(&client) {
+            c.showing = session.clone();
+            c.used = used;
+        }
+        // Opening it on the computer is reading it, so the phone neither rings nor lists it.
+        if let Some(session) = session {
+            inner.rings.retain(|ring| ring.session != session);
+            inner.inbox.mark_read(&session);
         }
     }
 
@@ -1504,7 +1643,7 @@ impl Daemon {
 
     /// Starts the phone client's server when `config.json` says so. A port somebody else
     /// holds only costs the phone: the daemon says so and serves everything else.
-    pub fn start_phone(&self) {
+    pub fn start_phone(self: &Arc<Self>) {
         if self.lock().config.phone.enabled
             && let Err(e) = self.phone_on()
         {
@@ -1729,16 +1868,25 @@ impl Daemon {
     /// Writes `sessions.json` when it changed or as a heartbeat, and tells every client
     /// when the list, a saved record, a session's details or "No molestar" changed.
     pub fn publish(&self) {
+        self.publish_timed(&mut crate::files::TickTimes::default());
+    }
+
+    /// [`Daemon::publish`], timing each of its parts into `times` as `publish/<part>`.
+    pub fn publish_timed(&self, times: &mut crate::files::TickTimes) {
+        let mut lap = crate::files::Lap::start();
         let (mut snapshot, candidates) = self.survey();
+        lap.end(times, "publish/survey");
         if let Some(phone) = self.phone() {
             phone.publish(self, &candidates);
         }
+        lap.end(times, "publish/phone");
         let records = self.records();
         let details = self.details();
         let quiet = self.quiet();
         let Ok(body) = serde_json::to_string(&(&snapshot, &records, &details, &quiet)) else {
             return;
         };
+        lap.end(times, "publish/gather");
         let now = now_ms();
         let changed = {
             let inner = self.lock();
@@ -1750,10 +1898,14 @@ impl Daemon {
             inner.published.0 != body
         };
         snapshot.written_ms = now;
-        if let Err(e) = control::write_snapshot(&snapshot) {
-            eprintln!("hangard: could not write the session list: {e}");
-            return;
+        // Written by the saves thread: the clients hear of a change whatever the disk does.
+        match serde_json::to_vec(&snapshot) {
+            Ok(bytes) => {
+                crate::saves::queue(control::snapshot_path(), bytes, crate::saves::Flush::Plain)
+            }
+            Err(e) => eprintln!("hangard: could not write the session list: {e}"),
         }
+        lap.end(times, "publish/sessions.json");
         let mut inner = self.lock();
         inner.published = (body, now);
         if changed {
@@ -1768,6 +1920,8 @@ impl Daemon {
                 client.tx.send(Out::message(message));
             }
         }
+        drop(inner);
+        lap.end(times, "publish/send");
     }
 
     /// Walks each starting session past Claude Code's folder trust dialog, when it may, and
@@ -1782,8 +1936,9 @@ impl Daemon {
         let mut keep = Vec::new();
         let mut seen = HashSet::new();
         for mut follow in follows {
-            let live = self.lock().entry(&follow.pane).and_then(|e| e.live.clone());
-            let Some(live) = live else { continue };
+            let found =
+                self.lock().entry(&follow.pane).and_then(|e| Some((e.live.clone()?, e.started_ms)));
+            let Some((live, started)) = found else { continue };
             if !seen.insert(follow.pane.clone()) {
                 keep.push(follow);
                 continue;
@@ -1801,6 +1956,11 @@ impl Daemon {
             match follow.progress.step(&sighting, now) {
                 Step::Wait => keep.push(follow),
                 Step::Press(keys) => {
+                    eprintln!(
+                        "hangard: session {} answered the trust dialog by keys after {} ms",
+                        follow.pane,
+                        now.saturating_sub(started)
+                    );
                     live.write(keys.to_vec());
                     keep.push(follow);
                 }
@@ -1823,6 +1983,14 @@ impl Daemon {
                     }
                 }
                 Step::Ready => {
+                    // Text queued for a session running for long says nothing about its start.
+                    let took = now.saturating_sub(started);
+                    if took < control::LAUNCH_GIVE_UP_MS {
+                        eprintln!(
+                            "hangard: session {} ready for text {took} ms after start",
+                            follow.pane
+                        );
+                    }
                     if let Some(text) = follow.prompt.take() {
                         type_into(&live, text, follow.enter);
                     }
@@ -1866,10 +2034,13 @@ impl Inner {
         self.sessions.iter_mut().find(|e| e.record.id == id)
     }
 
-    /// The session on screen: what the newest window, the one CLI requests go to, shows.
+    /// The session on screen: what the window CLI requests go to shows.
     fn active(&self) -> Option<String> {
-        let window = self.clients.iter().filter(|(_, c)| c.window).max_by_key(|(id, _)| **id);
-        window.and_then(|(_, c)| c.showing.clone())
+        self.current_window().and_then(|w| self.clients.get(&w)).and_then(|c| c.showing.clone())
+    }
+
+    fn current_window(&self) -> Option<u64> {
+        current_window(self.clients.iter().filter(|(_, c)| c.window).map(|(id, c)| (*id, c.used)))
     }
 
     /// Records events in the log and sends them to every client as they happen.
@@ -1884,6 +2055,22 @@ impl Inner {
                 What::Finished { .. } => State::Done,
                 _ => continue,
             };
+            if event.notify {
+                let said = match &event.what {
+                    What::Asked { need } => need.clone(),
+                    What::Finished { estado } => estado.clone(),
+                    _ => None,
+                };
+                let ring = crate::phone::Ring {
+                    session: event.session.clone(),
+                    title: event.title.clone(),
+                    project: event.project.clone(),
+                    state,
+                    said,
+                    at_ms: event.at_ms,
+                };
+                crate::phone::add_ring(&mut self.rings, ring);
+            }
             self.inbox.push(Notification {
                 pane: event.session.clone(),
                 title: event.title.clone(),
@@ -2096,6 +2283,37 @@ pub fn reply(id: &str, ok: bool, message: &str) {
     }
 }
 
+/// Records Claude Code's trust of `cwd`, a folder Hangar made, before Claude Code starts there,
+/// so its trust dialog never shows. A pinned account's config is the one Claude Code reads; with
+/// the wrapper still to choose, every account's is written. When a write does not land, the
+/// start's follow still answers the dialog from the screen.
+/// Set, the daemon leaves Claude Code's config files alone, for tests that run it.
+pub const NO_TRUST_ENV: &str = "HANGAR_NO_CLAUDE_TRUST";
+
+fn grant_trust(cwd: &Path, pin: &Pin) {
+    // Tests run the daemon against a scratch profile but the real home folder.
+    if std::env::var_os(NO_TRUST_ENV).is_some() {
+        return;
+    }
+    // Claude Code keys the folder by its real path, not a junction or another spelling.
+    let cwd = &std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let home = hangar_core::config::home();
+    let dirs: Vec<PathBuf> = match pin {
+        Pin::Account(account) => vec![account.dir().to_path_buf()],
+        Pin::Ask | Pin::Folder => accounts::config_dirs().to_vec(),
+    };
+    for dir in dirs {
+        let file = claude_trust::config_file(&dir, &home);
+        match claude_trust::grant(&file, cwd) {
+            Ok(Granted::Written) => {
+                eprintln!("hangard: trusted {} in {}", cwd.display(), file.display())
+            }
+            Ok(Granted::Already | Granted::NoConfig) => {}
+            Err(e) => eprintln!("hangard: could not trust {}: {e:#}", cwd.display()),
+        }
+    }
+}
+
 fn size_of(cols: u16, rows: u16) -> Size {
     Size { cols: cols.max(2) as usize, rows: rows.max(1) as usize, cell_w: 8, cell_h: 16 }
 }
@@ -2296,6 +2514,14 @@ mod tests {
         let reply = opened.answer().unwrap_err();
         assert!(reply.contains("p1") && reply.contains("opción"), "{reply}");
         assert!(!reply.contains("  "), "{reply}");
+    }
+
+    #[test]
+    fn screen_requests_go_to_the_window_used_last_and_the_newest_before_any_use() {
+        assert_eq!(current_window([(1, 0), (2, 0)].into_iter()), Some(2));
+        assert_eq!(current_window([(1, 5), (2, 3)].into_iter()), Some(1));
+        assert_eq!(current_window([(1, 5), (2, 6)].into_iter()), Some(2));
+        assert_eq!(current_window(std::iter::empty()), None);
     }
 
     #[test]

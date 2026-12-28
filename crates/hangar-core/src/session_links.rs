@@ -58,6 +58,17 @@ pub struct LinkInfo {
     /// When its newest version was published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated: Option<String>,
+    /// Made by the session itself: a pull request it opened (Claude Code records a `gh pr
+    /// create`) or an artifact it published. Never copied from another session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created: bool,
+    /// What `gh` says of a pull request beyond its title, state and checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<PrFacts>,
+    /// A pull request the agent named in its own words, not one a tool printed (a `gh pr list`,
+    /// a file it read), which is how a session's task is told from what it looked at.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub said: bool,
 }
 
 /// One file of a multi-file artifact: where the page asks for it and where it was on disk.
@@ -480,6 +491,7 @@ fn join_publish(path: &Path, at: u64, text: &str, scanned: &mut Scanned) {
         };
         let Some(input) = call_input(&call_json, &id) else { continue };
         info.published = timestamp(&json);
+        info.created = true;
         info.updated = info.published.clone();
         if let Some(inline) = join_input(&mut info, input) {
             scanned.inline.retain(|i| i.url != inline.url);
@@ -528,6 +540,7 @@ pub fn read_line(text: &str) -> (Vec<String>, Vec<LinkInfo>) {
             let at =
                 published.filter(|r| r.get("version").is_some()).and_then(|_| timestamp(&json));
             if let Some(mut found_info) = published.or(read).and_then(artifact_info) {
+                found_info.created = at.is_some();
                 found_info.published = at.clone();
                 found_info.updated = at;
                 if !found.contains(&found_info.url) {
@@ -550,6 +563,12 @@ pub fn read_line(text: &str) -> (Vec<String>, Vec<LinkInfo>) {
             }
             info.push(found_info);
         }
+    }
+    if text.contains("\"assistant\"") && text.contains("/pull/") {
+        info.extend(said_prs(text));
+    }
+    if text.contains("\"gitOperation\"") && text.contains("\"created\"") {
+        info.extend(created_prs(text, &mut found));
     }
     let ticket_result = text.contains("\"tool_result\"")
         && (text.contains("\\\"summary\\\"") || text.contains("\\\"identifier\\\""));
@@ -817,6 +836,51 @@ pub struct Inline {
     pub html: String,
 }
 
+/// The pull requests the agent wrote in the text of an assistant line.
+fn said_prs(text: &str) -> Vec<LinkInfo> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else { return Vec::new() };
+    if json.get("type").and_then(|t| t.as_str()) != Some("assistant") {
+        return Vec::new();
+    }
+    let Some(items) = json.pointer("/message/content").and_then(|c| c.as_array()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<LinkInfo> = Vec::new();
+    for words in items
+        .iter()
+        .filter(|i| i.get("type").and_then(|t| t.as_str()) == Some("text"))
+        .filter_map(|i| i.get("text").and_then(|t| t.as_str()))
+    {
+        for url in extract(words) {
+            let pr = parse(&url).is_some_and(|l| l.kind == Kind::PullRequest);
+            if pr && !out.iter().any(|i| i.url == url) {
+                out.push(LinkInfo { url, said: true, ..LinkInfo::default() });
+            }
+        }
+    }
+    out
+}
+
+/// The pull requests a tool result says the session opened: Claude Code writes
+/// `toolUseResult.gitOperation.pr` with `"action": "created"` after a `gh pr create`.
+fn created_prs(text: &str, found: &mut Vec<String>) -> Vec<LinkInfo> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else { return Vec::new() };
+    let Some(pr) = json.pointer("/toolUseResult/gitOperation/pr") else { return Vec::new() };
+    if pr.get("action").and_then(|a| a.as_str()) != Some("created") {
+        return Vec::new();
+    }
+    let Some(link) = pr.get("url").and_then(|u| u.as_str()).and_then(parse) else {
+        return Vec::new();
+    };
+    if link.kind != Kind::PullRequest {
+        return Vec::new();
+    }
+    if !found.contains(&link.canonical) {
+        found.push(link.canonical.clone());
+    }
+    vec![LinkInfo { url: link.canonical, created: true, ..LinkInfo::default() }]
+}
+
 /// The publish calls of an assistant line: `(tool_use id)`.
 fn publish_calls(json: &serde_json::Value) -> Vec<String> {
     let Some(items) = json.pointer("/message/content").and_then(|c| c.as_array()) else {
@@ -971,6 +1035,8 @@ pub fn merge(list: &mut Vec<LinkInfo>, new: LinkInfo) -> bool {
         return true;
     };
     let before = old.clone();
+    old.created |= new.created;
+    old.said |= new.said;
     let artifact = new.source == SOURCE_ARTIFACT;
     // The page's own `<title>` names it only while nothing else does, and link text never
     // renames what the Artifact tool, `gh` or a ticket's own tool result named.
@@ -1013,6 +1079,9 @@ pub fn merge(list: &mut Vec<LinkInfo>, new: LinkInfo) -> bool {
     }
     if new.updated.is_some() {
         old.updated = new.updated.clone();
+    }
+    if new.pr.is_some() {
+        old.pr = new.pr.clone();
     }
     if artifact && new.path.is_some() && (new.version != old.version || old.path.is_none()) {
         // A republish lists only the files it changed; the others are still served.
@@ -1173,6 +1242,30 @@ fn file_stem(path: Option<&str>) -> Option<String> {
     (!stem.is_empty()).then(|| stem.to_string())
 }
 
+/// Who opened a pull request, between which branches, how big it is and where its review is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrFacts {
+    /// The author's GitHub login.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub head: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+    #[serde(default)]
+    pub files: u64,
+    /// GitHub's review decision: `APPROVED`, `CHANGES_REQUESTED` or `REVIEW_REQUIRED`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub review: String,
+    /// When it last changed, ISO 8601.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub updated_at: String,
+}
+
 /// One entry of a session's Artifacts view: an artifact or a Markdown or HTML document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Document {
@@ -1194,6 +1287,8 @@ pub struct Document {
     /// When an artifact was first published and its newest version, ISO 8601.
     pub published: Option<String>,
     pub updated: Option<String>,
+    /// An artifact this session published, as opposed to one it only named.
+    pub created: bool,
 }
 
 /// A session's artifacts, then the documents it wrote or linked, newest first, once each.
@@ -1211,7 +1306,9 @@ pub fn documents(links: &[String], info: &[LinkInfo]) -> Vec<Document> {
                 .filter(|a| *a != l.name);
             let published = of(info, &l.url).find_map(|i| i.published.clone());
             let updated = of(info, &l.url).find_map(|i| i.updated.clone());
+            let created = of(info, &l.url).any(|i| i.created);
             Document {
+                created,
                 about,
                 kind: crate::link_details::artifact_kind(&first).to_string(),
                 published,
@@ -1248,6 +1345,7 @@ pub fn documents(links: &[String], info: &[LinkInfo]) -> Vec<Document> {
             file_name: Some(name.to_string()),
             published: None,
             updated: None,
+            created: false,
         });
     }
     out
@@ -1546,9 +1644,11 @@ mod tests {
             found,
             ["https://x.atlassian.net/browse/FS-107", "https://github.com/o/r/pull/7"]
         );
-        assert_eq!(info.len(), 1, "a text equal to the URL is no title");
-        assert_eq!(info[0].title.as_deref(), Some("FS-107 Frontend - Migrar permisos"));
-        assert_eq!(info[0].source, SOURCE_MARKDOWN);
+        let titled: Vec<&LinkInfo> = info.iter().filter(|i| i.title.is_some()).collect();
+        assert_eq!(titled.len(), 1, "a text equal to the URL is no title");
+        assert_eq!(titled[0].title.as_deref(), Some("FS-107 Frontend - Migrar permisos"));
+        assert_eq!(titled[0].source, SOURCE_MARKDOWN);
+        assert!(info.iter().any(|i| i.said && i.url == "https://github.com/o/r/pull/7"));
         // In a user's message (instructions, a file read) only a ticket's text that starts
         // with its key is trusted as its title.
         let (_, info) = read_line(&line.replace("assistant", "user"));
@@ -1647,6 +1747,40 @@ mod tests {
         assert!(merge(&mut list, republished));
         assert_eq!(list.len(), 1);
         assert_eq!((list[0].title.as_deref(), list[0].copy.as_deref()), (Some("v2"), None));
+    }
+
+    #[test]
+    fn only_a_pull_request_the_agent_wrote_is_said() {
+        let wrote = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Abrí [#12](https://github.com/acme/api/pull/12)."},{"type":"tool_use","id":"t","name":"Bash","input":{"command":"gh pr view https://github.com/acme/api/pull/99"}}]}}"#;
+        let (_, info) = read_line(wrote);
+        let said: Vec<&str> = info.iter().filter(|i| i.said).map(|i| i.url.as_str()).collect();
+        assert_eq!(
+            said,
+            ["https://github.com/acme/api/pull/12"],
+            "a command is not the agent's words"
+        );
+        let printed = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"https://github.com/acme/api/pull/7"}]}}"#;
+        assert!(read_line(printed).1.iter().all(|i| !i.said), "a tool's output is not said");
+    }
+
+    #[test]
+    fn a_pull_request_the_session_opened_is_marked_created() {
+        let created = r#"{"type":"user","toolUseResult":{"stdout":"https://github.com/acme/api/pull/12\n","gitOperation":{"pr":{"number":12,"url":"https://github.com/acme/api/pull/12","action":"created"}}}}"#;
+        let (found, info) = read_line(created);
+        assert_eq!(found, ["https://github.com/acme/api/pull/12"]);
+        assert_eq!(info.len(), 1);
+        assert!(info[0].created && info[0].url == "https://github.com/acme/api/pull/12");
+        let ready = created.replace("\"created\"", "\"ready\"");
+        assert!(
+            read_line(&ready).1.iter().all(|i| !i.created),
+            "marking it ready is not opening it"
+        );
+        let mut list = info.clone();
+        merge(
+            &mut list,
+            LinkInfo { url: info[0].url.clone(), title: Some("x".into()), ..LinkInfo::default() },
+        );
+        assert!(list[0].created, "a later title keeps the mark");
     }
 
     #[test]

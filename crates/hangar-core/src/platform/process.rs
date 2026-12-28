@@ -215,6 +215,14 @@ pub fn hang_up(pid: i32) {
     });
 }
 
+/// Takes a process off Windows' power throttling, which keeps programs without a window on the
+/// slow cores. One that chose its own throttling, as browsers do for hidden tabs, keeps it.
+/// Returns whether it runs unthrottled because of this call.
+#[cfg(windows)]
+pub fn run_unthrottled(pid: u32) -> bool {
+    windows::run_unthrottled(pid)
+}
+
 /// macOS has no `/proc`: libproc lists processes and `sysctl` gives what each started with.
 #[cfg(target_os = "macos")]
 mod macos {
@@ -312,7 +320,11 @@ mod windows {
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+        GetProcessInformation, OpenProcess, PROCESS_BASIC_INFORMATION,
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_VM_READ,
+        ProcessPowerThrottling, SetProcessInformation,
     };
 
     /// Offsets of 64-bit Windows, the only kind Hangar is built for: the process block points at
@@ -387,6 +399,57 @@ mod windows {
             more = unsafe { Process32NextW(handle.0, &mut entry) } != 0;
         }
         found
+    }
+
+    /// The mechanisms a process controls itself, and which of those are throttled.
+    fn throttling(process: &Handle) -> Option<(u32, u32)> {
+        let mut state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        };
+        let size = std::mem::size_of_val(&state) as u32;
+        // SAFETY: the buffer is one live struct of the size passed.
+        let ok = unsafe {
+            GetProcessInformation(process.0, ProcessPowerThrottling, (&raw mut state).cast(), size)
+        };
+        (ok != 0).then_some((state.ControlMask, state.StateMask))
+    }
+
+    pub fn run_unthrottled(pid: u32) -> bool {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION;
+        // SAFETY: plain call; the handle is checked and closed by `Handle`.
+        let handle = unsafe { OpenProcess(access, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let process = Handle(handle);
+        if throttling(&process).is_none_or(|(controlled, _)| controlled != 0) {
+            return false;
+        }
+        // Controlled and not throttled: Windows stops deciding by whether it has a window.
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        let size = std::mem::size_of_val(&state) as u32;
+        // SAFETY: the struct is live and of the size passed.
+        unsafe {
+            SetProcessInformation(
+                process.0,
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size,
+            ) != 0
+        }
+    }
+
+    #[cfg(test)]
+    pub fn throttling_of(pid: u32) -> Option<(u32, u32)> {
+        // SAFETY: plain call; the handle is checked and closed by `Handle`.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        (!handle.is_null()).then(|| Handle(handle)).as_ref().and_then(throttling)
     }
 
     fn read(process: &Handle, at: usize, into: &mut [u8]) -> Option<()> {
@@ -502,6 +565,27 @@ mod tests {
     fn this_process_reads_its_own_command_line() {
         let args = system().cmdline(std::process::id()).expect("own command line");
         assert!(args[0].contains("hangar_core"), "{args:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_running_program_is_taken_off_throttling_once() {
+        let mut child = super::super::command("ping.exe")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("ping starts");
+        let pid = child.id();
+        let before = windows::throttling_of(pid);
+        let first = run_unthrottled(pid);
+        let after = windows::throttling_of(pid);
+        let second = run_unthrottled(pid);
+        child.kill().expect("ping stops");
+        child.wait().expect("ping ends");
+        assert_eq!(before, Some((0, 0)));
+        assert!(first);
+        assert_eq!(after, Some((1, 0)));
+        assert!(!second, "a choice already made is kept");
     }
 
     #[test]

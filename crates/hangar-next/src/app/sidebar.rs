@@ -12,11 +12,13 @@ use iced::widget::{
 use iced::{Border, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, mouse};
 use std::path::PathBuf;
 
+use super::options_keys::{OPTIONS_SCROLL, PROJECT_LIST, PROJECT_SEARCH, Stop};
 use super::shell::{
     elevated, empty, fill, flat_button, hover_tip, icon_flat, tip_box, tip_box_owned,
 };
 use super::{
-    App, Ask, FilterChange, Link, MenuItem, Message, UI_MEDIUM, UI_STRONG, color, state_color,
+    App, Ask, CardMenu, FilterChange, Link, MenuItem, Message, UI_MEDIUM, UI_STRONG, color,
+    state_color,
 };
 use crate::cards::{self, Card};
 use crate::controls;
@@ -31,6 +33,18 @@ use iced::Task;
 const OPTIONS_WIDTH: f32 = 420.0;
 /// The room the options popover leaves at the window's bottom: the status bar and a gap.
 const OPTIONS_BOTTOM: f32 = 33.0;
+/// The tallest the options popover gets, in a window with room for it.
+const OPTIONS_MAX: f32 = 960.0;
+/// The most room the project list takes in the options popover before it scrolls: a dozen
+/// rows of one line.
+pub(super) const PROJECTS_MAX: f32 = 288.0;
+/// The height of one project row of that list with the gap under it.
+pub(super) const PROJECT_LINE: f32 = 24.0;
+/// The keys that drive "Opciones", said under it while the keyboard does.
+pub(super) const OPTIONS_KEYS: &str = "↑ ↓ cambian de fila · Tab pasa al siguiente · Enter lo cambia · escribí para buscar un proyecto · Esc cierra";
+/// The states "Opciones" filters by, in the order of their chips.
+pub(super) const OPTION_STATES: [State; 4] =
+    [State::NeedsYou, State::Working, State::Done, State::Paused];
 /// The most room the saved views take in the options popover before they scroll.
 const VIEWS_MAX: f32 = 140.0;
 /// The hover card's width and the height of its live terminal.
@@ -85,11 +99,28 @@ fn toggle_with<'a>(
     message: Message,
     p: &'a Palette,
 ) -> Element<'a, Message> {
+    toggle_lit(label, on, false, message, p)
+}
+
+/// [`toggle_with`], ringed while the keyboard is on it.
+fn toggle_lit<'a>(
+    label: Element<'a, Message>,
+    on: bool,
+    lit: bool,
+    message: Message,
+    p: &'a Palette,
+) -> Element<'a, Message> {
     button(container(label).center_y(Length::Fill))
         .padding([0, 8])
         .height(controls::SMALL)
         .on_press(message)
-        .style(move |_, status| controls::chip(p, on, status))
+        .style(move |_, status| {
+            let mut s = controls::chip(p, on, status);
+            if lit {
+                s.border = controls::ring(p, s.border);
+            }
+            s
+        })
         .into()
 }
 
@@ -103,11 +134,12 @@ fn project_row<'a>(
     name: String,
     tip: String,
     on: bool,
+    lit: bool,
     message: Message,
     p: &'a Palette,
 ) -> Element<'a, Message> {
     let row_ = button(text(name).size(ty::SMALL).wrapping(text::Wrapping::WordOrGlyph))
-        .padding([6, 8])
+        .padding([3, 8])
         .width(Length::Fill)
         .on_press(message)
         .style(move |_, status| {
@@ -115,18 +147,23 @@ fn project_row<'a>(
             if on {
                 s.background = fill(color(p.accent.soft));
             }
+            if lit {
+                s.border = controls::ring(p, s.border);
+            }
             s
         });
     hover_tip(row_, tip_box_owned(tip, p), tooltip::Position::Left).into()
 }
 
-/// A project of "Opciones": a click shows only it, and its "ocultar" leaves it out of the
-/// list, so "todo menos estos" is a few clicks.
+/// A project of "Opciones": a click adds it to the ones shown or takes it out, and its
+/// "ocultar" leaves it out of the list, so "todo menos estos" is a few clicks. `lit` says
+/// which of the two the keyboard is on.
 fn project_line<'a>(
     name: String,
     tip: String,
     on: bool,
     hidden: bool,
+    lit: (bool, bool),
     project: PathBuf,
     p: &'a Palette,
 ) -> Element<'a, Message> {
@@ -134,14 +171,19 @@ fn project_line<'a>(
         true => format!("{name} · oculto"),
         false => name.clone(),
     };
+    let does = match on {
+        true => format!("Dejar de mostrar {name}"),
+        false => format!("Mostrar {name}, junto a los otros que elijas"),
+    };
     let pick = project_row(
         shown_name,
         format!(
-            "Mostrar solo {name}
+            "{does}
 {tip}"
         ),
         on,
-        Message::Filter(FilterChange::Project(Some(project.clone()))),
+        lit.0,
+        Message::Filter(FilterChange::ToggleProject(project.clone())),
         p,
     );
     let (label, hint) = match hidden {
@@ -152,9 +194,15 @@ fn project_line<'a>(
         true => p.accent.default,
         false => p.text.tertiary,
     })))
-    .padding([6, 8])
+    .padding([3, 8])
     .on_press(Message::Filter(FilterChange::HideProject(project)))
-    .style(move |_, status| controls::ghost(p, status));
+    .style(move |_, status| {
+        let mut s = controls::ghost(p, status);
+        if lit.1 {
+            s.border = controls::ring(p, s.border);
+        }
+        s
+    });
     let hide = hover_tip(hide, tip_box_owned(hint, p), tooltip::Position::Left);
     row![pick, hide].spacing(2).align_y(iced::Alignment::Center).into()
 }
@@ -173,6 +221,28 @@ pub(super) fn dot_alpha(state: State, low: bool) -> f32 {
 pub(super) enum MenuEntry {
     Heading(&'static str),
     Row(String, Option<Box<Message>>),
+}
+
+/// The width of a session's right-click menu, and the room around its entries.
+const MENU_WIDTH: f32 = 260.0;
+const MENU_PADDING: f32 = 8.0;
+
+/// How tall [`App::menu_view`] draws `entries`, so the menu opens whole inside the window.
+fn entries_height(entries: &[MenuEntry]) -> f32 {
+    const SPACING: f32 = 2.0;
+    // A heading's line, and the separator with its padding above every heading but the first.
+    const HEADING: f32 = ty::MICRO * 1.4;
+    const SEPARATOR: f32 = 9.0;
+    let drawn: f32 = entries
+        .iter()
+        .enumerate()
+        .map(|(n, entry)| match entry {
+            MenuEntry::Row(..) => controls::SMALL + SPACING,
+            MenuEntry::Heading(_) if n > 0 => HEADING + SEPARATOR + 2.0 * SPACING,
+            MenuEntry::Heading(_) => HEADING + SPACING,
+        })
+        .sum();
+    drawn - SPACING + 2.0 * MENU_PADDING
 }
 
 /// A plain row button for menus and lists; without a message it is drawn disabled.
@@ -580,8 +650,42 @@ impl App {
         use super::browser_view::{Msg, SETTING, SETTING_TIP};
         let p = &self.palette;
         let on = self.browser_setting();
-        let chip = toggle(SETTING.into(), on, Message::Browser(Msg::Setting(!on)), p);
+        let lit = self.options_at == Some(Stop::Browser);
+        let label = text(SETTING).size(ty::SMALL).into();
+        let chip = toggle_lit(label, on, lit, Message::Browser(Msg::Setting(!on)), p);
         hover_tip(chip, tip_box(SETTING_TIP, p), tooltip::Position::Bottom).into()
+    }
+
+    /// The projects "Opciones" lists for what its search box holds, the chosen ones first.
+    pub(super) fn project_choices(&self) -> Vec<cards::ProjectChoice> {
+        let settings = &self.local.settings;
+        cards::project_list(
+            &settings.repos,
+            &settings.chats_dir,
+            &self.project_search,
+            &self.filters.projects,
+        )
+    }
+
+    /// Whether the keyboard is on the control of "Opciones" that makes this change.
+    fn option_lit(&self, change: &FilterChange) -> bool {
+        matches!(&self.options_at, Some(Stop::Change(at)) if at == change)
+    }
+
+    /// A chip of "Opciones" that makes `change`, ringed while the keyboard is on it.
+    fn option_chip<'a>(
+        &'a self,
+        label: Element<'a, Message>,
+        on: bool,
+        change: FilterChange,
+    ) -> Element<'a, Message> {
+        let lit = self.option_lit(&change);
+        toggle_lit(label, on, lit, Message::Filter(change), &self.palette)
+    }
+
+    /// [`Self::option_chip`] with plain words.
+    fn option_word(&self, label: &str, on: bool, change: FilterChange) -> Element<'_, Message> {
+        self.option_chip(text(label.to_string()).size(ty::SMALL).into(), on, change)
     }
 
     /// "Opciones": grouping, sort, state filters, attention mode, filters, project and views.
@@ -590,13 +694,9 @@ impl App {
         let f = &self.filters;
         let mut groups = row![].spacing(4);
         for g in Grouping::ALL {
-            groups = groups.push(toggle(
-                g.label().into(),
-                f.group == g,
-                Message::Filter(FilterChange::Group(g)),
-                p,
-            ));
+            groups = groups.push(self.option_word(g.label(), f.group == g, FilterChange::Group(g)));
         }
+        let sort_lit = self.options_at == Some(Stop::Sort);
         let labels: Vec<&'static str> = Sort::ALL.iter().map(|s| s.label()).collect();
         let sort = pick_list(labels, Some(f.sort.label()), |label: &'static str| {
             let sort = Sort::ALL.into_iter().find(|s| s.label() == label).unwrap_or_default();
@@ -604,10 +704,16 @@ impl App {
         })
         .text_size(12)
         .padding([6, 10])
-        .style(move |_, status| controls::picker(p, status))
+        .style(move |_, status| {
+            let mut s = controls::picker(p, status);
+            if sort_lit {
+                s.border = controls::ring(p, s.border);
+            }
+            s
+        })
         .menu_style(move |_| controls::picker_menu(p));
         let mut states = row![].spacing(4);
-        for state in [State::NeedsYou, State::Working, State::Done, State::Paused] {
+        for state in OPTION_STATES {
             let on = f.states.contains(&state);
             // A drawn dot in the state's color, as the cards wear it.
             let label = row![
@@ -616,59 +722,46 @@ impl App {
             ]
             .spacing(6)
             .align_y(iced::Alignment::Center);
-            let chip =
-                toggle_with(label.into(), on, Message::Filter(FilterChange::State(state)), p);
+            let chip = self.option_chip(label.into(), on, FilterChange::State(state));
             let tip = format!("Mostrar las sesiones en {}", state.label());
             states = states.push(hover_tip(chip, tip_box_owned(tip, p), tooltip::Position::Bottom));
         }
-        let unread = toggle_with(
+        let unread = self.option_chip(
             controls::with_icon(
                 Icon::Bell,
                 color(p.text.secondary),
                 text("sin leer").size(ty::SMALL),
             ),
             f.unread,
-            Message::Filter(FilterChange::Unread),
-            p,
+            FilterChange::Unread,
         );
         let unread = hover_tip(
             unread,
             tip_box("Mostrar además las sesiones con algo sin leer, en el estado que sea", p),
             tooltip::Position::Bottom,
         );
-        let all = toggle(
-            "Todos".into(),
-            f.states.is_empty() && !f.unread,
-            Message::Filter(FilterChange::AllStates),
-            p,
-        );
-        let attention = toggle_with(
+        let all =
+            self.option_word("Todos", f.states.is_empty() && !f.unread, FilterChange::AllStates);
+        let attention = self.option_chip(
             controls::with_icon(
                 Icon::Attention,
                 color(p.state.needs),
                 text("solo lo que te espera").size(ty::SMALL),
             ),
             f.only_waiting,
-            Message::Filter(FilterChange::Attention),
-            p,
+            FilterChange::Attention,
         );
-        let filters = column![
-            toggle(
-                "Ocultar la rama principal".into(),
+        let filters = row![
+            self.option_word(
+                "Ocultar la rama principal",
                 f.hide_default_branch,
-                Message::Filter(FilterChange::HideMain),
-                p
+                FilterChange::HideMain
             ),
-            toggle(
-                "Ocultar detached HEAD".into(),
-                f.hide_detached,
-                Message::Filter(FilterChange::HideDetached),
-                p
-            ),
+            self.option_word("Ocultar detached HEAD", f.hide_detached, FilterChange::HideDetached),
         ]
         .spacing(4);
         let hidden_count = f.hide_projects.len();
-        let everything = f.project.is_none() && hidden_count == 0;
+        let everything = f.projects.is_empty() && hidden_count == 0;
         let all_label = match hidden_count {
             0 => "Todos los proyectos".to_string(),
             1 => "Todos menos 1 oculto".to_string(),
@@ -678,34 +771,33 @@ impl App {
             all_label,
             "Mostrar todos los proyectos, también los ocultos".into(),
             everything,
+            self.option_lit(&FilterChange::AllProjects),
             Message::Filter(FilterChange::AllProjects),
             p
         )]
         .spacing(2)
         .width(Length::Fill);
-        let chats = self.local.settings.chats_dir.clone();
-        let mut choices: Vec<(String, String, PathBuf)> = Vec::new();
-        let needle = self.project_search.trim().to_lowercase();
-        if !chats.as_os_str().is_empty() && "chats libres".contains(&needle) {
-            choices.push(("Chats libres".into(), "Las conversaciones sin carpeta".into(), chats));
-        }
-        let repos = &self.local.settings.repos;
-        for repo in cards::project_choices(repos, &self.project_search, f.project.as_deref()) {
-            choices.push((hangar_core::git::repo_name(&repo), repo.display().to_string(), repo));
-        }
-        for (name, tip, project) in choices {
-            let on = f.project.as_ref() == Some(&project);
-            let hidden = f.hide_projects.contains(&project);
-            projects = projects.push(project_line(name, tip, on, hidden, project, p));
+        for choice in self.project_choices() {
+            let on = f.projects.contains(&choice.path);
+            let hidden = f.hide_projects.contains(&choice.path);
+            let lit = (
+                self.option_lit(&FilterChange::ToggleProject(choice.path.clone())),
+                self.option_lit(&FilterChange::HideProject(choice.path.clone())),
+            );
+            projects = projects.push(project_line(
+                choice.name,
+                choice.tip,
+                on,
+                hidden,
+                lit,
+                choice.path,
+                p,
+            ));
         }
         let mut pr = row![].spacing(4);
         for (slug, label) in cards::PR_FILTERS {
-            let chip = toggle(
-                label.into(),
-                self.pr_filter == slug,
-                Message::Filter(FilterChange::Pr(slug.into())),
-                p,
-            );
+            let chip =
+                self.option_word(label, self.pr_filter == slug, FilterChange::Pr(slug.into()));
             let tip = match slug {
                 "none" => "Mostrar solo las sesiones sin pull request".to_string(),
                 _ => format!("Mostrar solo las sesiones con el pull request {label}"),
@@ -722,11 +814,9 @@ impl App {
             );
         }
         for (at, view) in self.local.settings.views.iter().enumerate() {
-            let apply = menu_row(
-                view.name.clone(),
-                Some(Message::Filter(FilterChange::View(view.name.clone()))),
-                p,
-            );
+            let change = FilterChange::View(view.name.clone());
+            let lit = self.option_lit(&change);
+            let apply = menu_row_lit(view.name.clone(), Some(Message::Filter(change)), lit, p);
             let cross = hover_tip(
                 icon_flat(Icon::Close, Some(Message::DeleteView(view.name.clone())), p),
                 tip_box("Borrar esta vista", p),
@@ -746,10 +836,16 @@ impl App {
             );
             views = views.push(row![apply, up, down, cross].align_y(iced::Alignment::Center));
         }
-        let save = menu_row("Guardar la vista actual".into(), Some(Message::Ask(Ask::SaveView)), p);
-        let clear = menu_row(
+        let save = menu_row_lit(
+            "Guardar la vista actual".into(),
+            Some(Message::Ask(Ask::SaveView)),
+            self.options_at == Some(Stop::SaveView),
+            p,
+        );
+        let clear = menu_row_lit(
             "Quitar la vista y limpiar los filtros (Ctrl+Shift+X)".into(),
             Some(Message::Filter(FilterChange::Clear)),
+            self.option_lit(&FilterChange::Clear),
             p,
         );
         let content = column![
@@ -767,23 +863,29 @@ impl App {
             filters,
             heading("Proyecto", p),
             text_input("Buscar proyecto", &self.project_search)
-                .id(iced::widget::Id::new("project-search"))
+                .id(iced::widget::Id::new(PROJECT_SEARCH))
                 .on_input(Message::ProjectSearch)
+                .on_submit(Message::OptionsSubmit)
                 .size(ty::SMALL)
                 .padding([7, 10])
                 .style(move |_, status| controls::input(p, status)),
-            scrollable(projects)
-                .width(OPTIONS_WIDTH - 60.0)
-                .id(iced::widget::Id::new("projects"))
-                .height(180),
+            container(
+                scrollable(projects)
+                    .width(OPTIONS_WIDTH - 60.0)
+                    .id(iced::widget::Id::new(PROJECT_LIST))
+            )
+            .max_height(PROJECTS_MAX),
             heading("Agentes", p),
             self.browser_option(),
         ]
         .spacing(8);
         // The views and their actions stay under the scrolled sections, so they never need a
         // scroll of the whole popover; a long list of views scrolls on its own.
-        let body = column![
-            scrollable(content.width(Length::Fill)).width(Length::Fill).height(Length::Fill),
+        let mut body = column![
+            scrollable(content.width(Length::Fill))
+                .id(iced::widget::Id::new(OPTIONS_SCROLL))
+                .width(Length::Fill)
+                .height(Length::Fill),
             heading("Vistas", p),
             container(scrollable(views.width(Length::Fill)).width(Length::Fill))
                 .max_height(VIEWS_MAX),
@@ -792,11 +894,14 @@ impl App {
         ]
         .spacing(8)
         .height(Length::Fill);
+        if self.options_at.is_some() {
+            body = body.push(super::overlays::hint(OPTIONS_KEYS, p));
+        }
         let panel = container(body)
             .padding(12)
             .width(OPTIONS_WIDTH)
             .height(Length::Fill)
-            .max_height(760.0)
+            .max_height(OPTIONS_MAX)
             .style(move |_| elevated(p));
         // As tall as the window allows, stopping above the status bar.
         let placed = container(opaque(panel))
@@ -806,8 +911,7 @@ impl App {
         super::shell::with_backdrop(placed.into(), Message::Options(false))
     }
 
-    /// The right-click menu of a card, where the pointer was.
-    /// What a card's right-click menu offers, in order.
+    /// What a session's right-click menu offers on its card, in order.
     pub(super) fn menu_entries(&self, card: &Card) -> Vec<MenuEntry> {
         let programs = hangar_core::platform::outside_programs(hangar_core::platform::Os::CURRENT);
         let row = |label: &str, message: Option<Message>| {
@@ -840,6 +944,7 @@ impl App {
                 card.repo.clone().map(|repo| Box::new(Message::RemoveProject(repo))),
             ),
             row("Renombrar (Ctrl+Shift+R)", Some(Message::RenameStart(card.id.clone()))),
+            row("Abrir con otra cuenta…", Some(Message::Ask(Ask::OtherAccount(card.id.clone())))),
             row(
                 if card.pinned { "Desfijar" } else { "Fijar arriba" },
                 Some(Message::Pin(card.id.clone())),
@@ -859,12 +964,31 @@ impl App {
         entries
     }
 
+    /// What the open menu offers: the card's entries and, on a tab, closing it and the ones
+    /// around it. Those go last, so Enter on a menu just opened never closes a session.
+    fn open_menu_entries(&self, menu: &CardMenu, card: &Card) -> Vec<MenuEntry> {
+        let mut entries = self.menu_entries(card);
+        if menu.on_tab {
+            let order = self.tabs(Some(&card.id));
+            let close = Message::TabClose(card.id.clone());
+            entries.push(MenuEntry::Heading("Pestaña"));
+            entries.push(MenuEntry::Row("Cerrar".into(), Some(Box::new(close))));
+            if let Some(index) = order.iter().position(|tab| *tab == card.id) {
+                for (label, victims) in crate::dialogs::tab_menu(&order, index) {
+                    let close = Box::new(Message::TabCloseMany(victims));
+                    entries.push(MenuEntry::Row(label, Some(close)));
+                }
+            }
+        }
+        entries
+    }
+
     /// Up, Down, Tab and Enter in a card's menu; `None` leaves the key to the rest.
     pub(super) fn menu_key(&mut self, stroke: Stroke) -> Option<Task<Message>> {
-        let (id, _) = self.menu.as_ref()?;
-        let card = self.card(id)?;
+        let menu = self.menu.as_ref()?;
+        let card = self.card(&menu.id)?;
         let enabled: Vec<Message> = self
-            .menu_entries(&card)
+            .open_menu_entries(menu, &card)
             .into_iter()
             .filter_map(|e| match e {
                 MenuEntry::Row(_, message) => message.map(|m| *m),
@@ -892,13 +1016,16 @@ impl App {
         }
     }
 
+    /// The right-click menu of a card or a tab, where the pointer was.
     pub(super) fn menu_view(&self) -> Option<Element<'_, Message>> {
         let p = &self.palette;
-        let (id, at) = self.menu.as_ref()?;
-        let card = self.card(id)?;
+        let open = self.menu.as_ref()?;
+        let card = self.card(&open.id)?;
+        let entries = self.open_menu_entries(open, &card);
+        let height = entries_height(&entries);
         let mut items = column![].spacing(2);
         let mut row_at = 0;
-        for (n, entry) in self.menu_entries(&card).into_iter().enumerate() {
+        for (n, entry) in entries.into_iter().enumerate() {
             items = match entry {
                 // A line between groups, as T3's menus separate theirs.
                 MenuEntry::Heading(label) if n > 0 => items
@@ -912,12 +1039,18 @@ impl App {
                 }
             };
         }
-        let panel = container(items).padding(8).width(260).style(move |_| elevated(p));
+        // A window shorter than the menu scrolls it, so every entry can be reached.
+        let bar = scrollable::Scrollbar::new().width(2).scroller_width(2);
+        let items = scrollable(items).direction(scrollable::Direction::Vertical(bar));
+        let panel = container(items)
+            .padding(MENU_PADDING)
+            .width(MENU_WIDTH)
+            .max_height(super::window_size().height - 16.0)
+            .style(move |_| elevated(p));
         let backdrop = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill))
             .on_press(Message::Menu(None))
             .on_right_press(Message::Menu(None));
-        // About twenty rows and headings; pushed in so the last one is never cut.
-        let at = super::fit_in_window(*at, 260.0, 640.0);
+        let at = super::fit_in_window(open.at, MENU_WIDTH, height);
         let menu = pin(opaque(panel)).x(at.x).y(at.y);
         Some(iced::widget::stack![backdrop, menu].into())
     }

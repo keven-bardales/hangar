@@ -14,6 +14,22 @@ const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often the wait below looks at the process it is waiting for.
 const POLL: Duration = Duration::from_millis(50);
 
+/// The folder, inside the workspaces folder, holding one checkout per repository made ahead
+/// of time.
+///
+/// Writing a repository's files is most of the wait for a new worktree: 8.3 s for a web app on
+/// Windows. A checkout made before anyone asks turns that wait into a folder rename and the few
+/// files the default branch changed since, 0.8 s for the same repository.
+pub const SPARES_DIR: &str = ".hangar-spares";
+
+/// Held while a spare is put in place, refreshed or taken, so a take never moves a half-made
+/// or half-updated one.
+static SPARE_LOCK: Mutex<()> = Mutex::new(());
+
+/// The repositories whose spare is being made now, so two callers do not build the same one.
+static PREPARING: LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
+    LazyLock::new(Default::default);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Worktree {
     pub path: PathBuf,
@@ -184,6 +200,7 @@ fn parse_porcelain(text: &str) -> Vec<Worktree> {
         if let Some(path) = path
             && !bare
             && path.exists()
+            && !is_spare(&path)
         {
             result.push(Worktree { path, branch, is_main: index == 0 });
         }
@@ -221,6 +238,13 @@ pub fn add_worktree(repo: &Path, workspaces_dir: &Path, branch: &str) -> Result<
     if dest.exists() {
         bail!("ya existe {}", dest.display());
     }
+    let branch_exists =
+        git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
+    // The daemon fetches before it refreshes a spare, every few minutes, so this path skips
+    // the fetch a person would wait for.
+    if !branch_exists && take_spare(repo, workspaces_dir, &branch, &dest) {
+        return Ok(dest);
+    }
     // Best effort: a remote that is slow or asks for a password must not hold the dialog.
     if let Err(e) = fetch_origin(repo) {
         eprintln!("hangar: {e}, sigo con lo que hay local");
@@ -229,14 +253,130 @@ pub fn add_worktree(repo: &Path, workspaces_dir: &Path, branch: &str) -> Result<
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "HEAD".into());
     let dest_str = dest.to_string_lossy().into_owned();
-    let branch_exists =
-        git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
     if branch_exists {
         git(repo, &["worktree", "add", &dest_str, &branch])?;
     } else {
         git(repo, &["worktree", "add", "-b", &branch, &dest_str, &base])?;
     }
     Ok(dest)
+}
+
+/// Where `repo`'s spare checkout lives.
+fn spare_path(repo: &Path, workspaces_dir: &Path) -> PathBuf {
+    workspaces_dir.join(SPARES_DIR).join(repo_name(repo))
+}
+
+/// Whether `path` is a spare or one being built, which no list of worktrees shows.
+fn is_spare(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == SPARES_DIR)
+}
+
+/// Whether `repo` has a spare checkout ready.
+pub fn has_spare(repo: &Path, workspaces_dir: &Path) -> bool {
+    spare_path(repo, workspaces_dir).join(".git").is_file()
+}
+
+/// What a new branch starts from: the remote default branch by name, so the branch tracks it
+/// as `git worktree add -b` would, or else the main checkout's commit.
+fn start_point(repo: &Path) -> Result<String> {
+    if let Ok(name) = git(repo, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+        return Ok(name.trim().to_string());
+    }
+    Ok(git(repo, &["rev-parse", "HEAD"])?.trim().to_string())
+}
+
+fn spare_lock() -> std::sync::MutexGuard<'static, ()> {
+    SPARE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Moves `repo`'s spare to `dest` and puts it on a new `branch`. False, with nothing left at
+/// `dest`, when there is no spare or git refuses, so the caller makes the worktree as before.
+fn take_spare(repo: &Path, workspaces_dir: &Path, branch: &str, dest: &Path) -> bool {
+    let spare = spare_path(repo, workspaces_dir);
+    let (from, to) = (spare.to_string_lossy().into_owned(), dest.to_string_lossy().into_owned());
+    {
+        let _held = spare_lock();
+        if !has_spare(repo, workspaces_dir) {
+            return false;
+        }
+        if let Some(parent) = dest.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            eprintln!("hangar: no pude crear {}: {e}", parent.display());
+            return false;
+        }
+        if let Err(e) = git(repo, &["worktree", "move", &from, &to]) {
+            eprintln!("hangar: no pude usar el worktree de repuesto: {e}");
+            return false;
+        }
+    }
+    let started = start_point(repo)
+        .and_then(|start| git(dest, &["checkout", "--quiet", "-B", branch, &start]));
+    match started {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("hangar: el worktree de repuesto no tomó la rama {branch}: {e}");
+            if let Err(e) = git(repo, &["worktree", "remove", "--force", &to]) {
+                eprintln!("hangar: no pude quitar {to}: {e}");
+            }
+            false
+        }
+    }
+}
+
+/// Fetches `repo` and makes its spare checkout, or moves the one it has to the default
+/// branch. Takes seconds, so it runs where nobody waits for it.
+pub fn prepare_spare(repo: &Path, workspaces_dir: &Path) -> Result<()> {
+    let key = repo.to_path_buf();
+    {
+        let mut preparing = PREPARING.lock().unwrap_or_else(|p| p.into_inner());
+        if !preparing.insert(key.clone()) {
+            return Ok(());
+        }
+    }
+    let result = build_spare(repo, workspaces_dir);
+    PREPARING.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+    result
+}
+
+fn build_spare(repo: &Path, workspaces_dir: &Path) -> Result<()> {
+    if let Err(e) = fetch_origin(repo) {
+        eprintln!("hangar: {e}, el repuesto sale de lo que hay local");
+    }
+    let start = start_point(repo)?;
+    let spare = spare_path(repo, workspaces_dir);
+    let spare_str = spare.to_string_lossy().into_owned();
+    {
+        let _held = spare_lock();
+        if has_spare(repo, workspaces_dir) {
+            // Only the files the default branch changed are written.
+            match git(&spare, &["checkout", "--quiet", "--force", "--detach", &start]) {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    eprintln!("hangar: el repuesto de {} no se actualizó: {e}", repo_name(repo));
+                    git(repo, &["worktree", "remove", "--force", &spare_str])?;
+                }
+            }
+        }
+    }
+    let building = workspaces_dir.join(SPARES_DIR).join(format!("{}.building", repo_name(repo)));
+    let building_str = building.to_string_lossy().into_owned();
+    // One left by a daemon stopped halfway.
+    if building.exists() {
+        let _ = git(repo, &["worktree", "remove", "--force", &building_str]);
+        let _ = std::fs::remove_dir_all(&building);
+    }
+    let _ = git(repo, &["worktree", "prune"]);
+    std::fs::create_dir_all(workspaces_dir.join(SPARES_DIR))
+        .context("no pude crear la carpeta de repuestos")?;
+    git(repo, &["worktree", "add", "--quiet", "--detach", &building_str, &start])?;
+    let _held = spare_lock();
+    if has_spare(repo, workspaces_dir) {
+        git(repo, &["worktree", "remove", "--force", &building_str])?;
+        return Ok(());
+    }
+    git(repo, &["worktree", "move", &building_str, &spare_str])?;
+    Ok(())
 }
 
 /// Brings a worktree up to date with the remote default branch, without inventing a merge.
@@ -644,6 +784,71 @@ mod tests {
         assert_eq!(branches().len(), 1);
         git(&clone, &["switch", "--quiet", "-c", "main2"]).expect("the switch failed");
         assert_eq!(branches()[0].as_deref(), Some("main2"));
+        std::fs::remove_dir_all(&root).expect("the test folder could not be removed");
+    }
+
+    /// A commit on the origin's default branch, fetched into `clone` the way the daemon's
+    /// refresh does it.
+    fn advance_origin(clone: &Path, file: &str) -> String {
+        let pushed = clone.parent().unwrap().join(format!("pusher-{file}"));
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let origin = git(clone, &["remote", "get-url", "origin"]).unwrap().trim().to_string();
+        git(clone, &["clone", "--quiet", &origin, &s(&pushed)])
+            .expect("the clone could not be made");
+        std::fs::write(pushed.join(file), "new").expect("the file could not be written");
+        git(&pushed, &["add", file]).expect("the file could not be added");
+        git(&pushed, &["commit", "--quiet", "-m", file]).expect("the commit could not be made");
+        git(&pushed, &["push", "--quiet", "origin", "HEAD"]).expect("the push failed");
+        fetch_origin(clone).expect("the fetch failed");
+        git(clone, &["rev-parse", "origin/HEAD"]).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn a_spare_checkout_becomes_the_new_worktree_on_its_own_branch() {
+        let (root, clone, _feature) = clone_with_worktree("spare-take");
+        let workspaces = root.join("workspaces");
+        prepare_spare(&clone, &workspaces).expect("the spare could not be made");
+        assert!(has_spare(&clone, &workspaces));
+        assert_eq!(list_worktrees(&clone).len(), 2, "the spare is not listed as a worktree");
+
+        let tip = advance_origin(&clone, "later.txt");
+        let made = add_worktree(&clone, &workspaces, "feat-new").expect("no worktree was made");
+
+        assert_eq!(made, workspaces.join("clone").join("feat-new"));
+        assert!(made.join("later.txt").exists(), "the worktree starts from the newest base");
+        assert_eq!(git(&made, &["rev-parse", "HEAD"]).unwrap().trim(), tip);
+        let branch = git(&made, &["branch", "--show-current"]).unwrap();
+        assert_eq!(branch.trim(), "feat-new");
+        let upstream = git(&made, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap();
+        assert!(upstream.trim().starts_with("origin/"), "it tracks the default branch");
+        assert!(!has_spare(&clone, &workspaces), "the spare was used up");
+        let listed: Vec<Option<String>> =
+            list_worktrees(&clone).into_iter().map(|w| w.branch).collect();
+        assert!(listed.contains(&Some("feat-new".into())), "{listed:?}");
+        std::fs::remove_dir_all(&root).expect("the test folder could not be removed");
+    }
+
+    #[test]
+    fn preparing_again_moves_the_spare_to_the_newest_base() {
+        let (root, clone, _feature) = clone_with_worktree("spare-refresh");
+        let workspaces = root.join("workspaces");
+        prepare_spare(&clone, &workspaces).expect("the spare could not be made");
+        let tip = advance_origin(&clone, "later.txt");
+        prepare_spare(&clone, &workspaces).expect("the spare could not be refreshed");
+        let spare = spare_path(&clone, &workspaces);
+        assert_eq!(git(&spare, &["rev-parse", "HEAD"]).unwrap().trim(), tip);
+        assert!(spare.join("later.txt").exists());
+        std::fs::remove_dir_all(&root).expect("the test folder could not be removed");
+    }
+
+    #[test]
+    fn without_a_spare_a_worktree_is_made_as_before() {
+        let (root, clone, _feature) = clone_with_worktree("spare-none");
+        let workspaces = root.join("workspaces");
+        let made = add_worktree(&clone, &workspaces, "feat-plain").expect("no worktree was made");
+        assert!(made.join("README").exists());
+        assert_eq!(git(&made, &["branch", "--show-current"]).unwrap().trim(), "feat-plain");
+        assert!(!has_spare(&clone, &workspaces), "making a worktree does not make a spare");
         std::fs::remove_dir_all(&root).expect("the test folder could not be removed");
     }
 

@@ -2,7 +2,7 @@
 //! simulator: the Artifacts tab (activity bar, header, Ctrl+. a, Ctrl+K), its empty state, the
 //! conversation's right rail, a Markdown link in the chat, and the code view's "Vista previa".
 
-use super::artifacts::{EMPTY, EMPTY_HOW, Mode, Msg, Placement};
+use super::artifacts::{EMPTY, EMPTY_HOW, MADE, Mode, Msg, NAMED, Placement};
 use super::panes::View;
 use super::ui_tests::{press, run, two_tabs, ui};
 use super::*;
@@ -90,6 +90,16 @@ fn the_artifacts_tab_lists_artifacts_and_documents_and_a_row_opens_the_viewer() 
         assert!(ui.find("2 en esta sesión").is_ok());
         assert!(ui.find("LaPotra palettes").is_ok() && ui.find("Delivery plan").is_ok());
         assert!(ui.find("Documentos").is_ok(), "documents apart from artifacts");
+        assert!(ui.find(NAMED).is_ok() && ui.find(MADE).is_err(), "only named here");
+    }
+    // Published by this session: its own section.
+    if let Some(detail) = app.details.get_mut("b") {
+        detail.links[0].created = true;
+    }
+    app.models.clear();
+    {
+        let mut ui = ui(&app);
+        assert!(ui.find(MADE).is_ok() && ui.find(NAMED).is_err(), "published here");
     }
     click(&mut app, "Delivery plan");
     let viewer = app.artifacts.viewer.as_ref().expect("the row opens the viewer");
@@ -378,6 +388,18 @@ fn the_claude_ai_page_shows_inside_the_viewer_and_its_own_window_only_on_request
     drop(ui(&app));
     assert_eq!(app.artifacts.web.frame(), (true, true), "Ctrl+K over it hides the page");
     app.overlay = Overlay::None;
+    let slide = hangar_core::present::Slide {
+        title: Some("Resumen".into()),
+        note: None,
+        body: hangar_core::present::Body::Markdown("Todo pasa".into()),
+    };
+    let deck = hangar_core::present::Deck { title: "Demo".into(), slides: vec![slide] };
+    let _ = app.present(None, deck, false, None);
+    drop(ui(&app));
+    assert!(app.artifacts.web.frame().1, "a presentation over it hides the page");
+    let _ = app.update(Message::Present(super::present::PresentMsg::Close));
+    drop(ui(&app));
+    assert_eq!(app.artifacts.web.frame(), (true, false), "closing it brings the page back");
     let _ = app.update(Message::Artifact(Msg::Leave("b".into())));
     drop(ui(&app));
     assert!(!app.artifacts.web.frame().0, "another tab on screen hides the page");
@@ -548,4 +570,12 @@ fn the_page_in_a_tab_is_never_hidden_between_two_frames() {
         decisions[first_shown..].iter().all(|d| *d),
         "once on screen it stays, or it flickers: {decisions:?}"
     );
+}
+
+#[test]
+fn ctrl_b_from_the_artifact_page_toggles_the_session_list() {
+    let (mut app, _) = super::ui_tests::two_tabs();
+    let shown = app.sidebar;
+    let _ = app.update(Message::PageKey(crate::keymap::Action::ToggleSidebar));
+    assert_eq!(app.sidebar, !shown, "the page handed Ctrl+B back to the window");
 }

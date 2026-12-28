@@ -1,6 +1,8 @@
 // Response shapes of Hangar's phone API, transcribed from `crates/hangar-core/src/phone.rs`
 // (the `json!` bodies of each route). Field names are exactly what the server sends.
 
+import type { Line } from './terminal';
+
 /** A `status::State` slug. */
 export type SessionState = 'working' | 'needs-you' | 'done' | 'paused';
 
@@ -19,6 +21,16 @@ export interface Pr {
   /** The state's name in Spanish, as the window shows it. */
   label: string;
   url: string;
+  /** From here on, missing on an older Hangar. */
+  title?: string;
+  review?: 'approved' | 'changes-requested' | 'review-required' | null;
+  checks?: { passing: number; failing: number; running: number; failed: string[] };
+}
+
+/** The numbered question an agent has on its terminal. */
+export interface Question {
+  text: string;
+  options: { digit: number; label: string }[];
 }
 
 export interface Session {
@@ -31,6 +43,8 @@ export interface Session {
   asleep: boolean;
   idleMs: number;
   hasChat: boolean;
+  /** An empty terminal, with no agent. Missing on an older Hangar. */
+  shell?: boolean;
   cwd: string;
   screen: string;
   account: boolean;
@@ -41,6 +55,51 @@ export interface Session {
   quietMs: number | null;
   pr: Pr | null;
   links: Link[];
+  /** From here on, missing on an older Hangar. */
+  question?: Question | null;
+  /** What the agent's last message asks him for. */
+  need?: string | null;
+  /** The agent's own line on how far it got. */
+  line?: string | null;
+  model?: string | null;
+  /** How full the context window is, 0 to 100. */
+  context?: number | null;
+  /** Its subagents at work, null when none is. */
+  agents?: AgentsAtWork | null;
+}
+
+export interface AgentsAtWork {
+  running: number;
+  /** When the one that works the longest started, by the computer's clock. */
+  sinceMs: number;
+  /** How many wrote nothing for a while. */
+  quiet: number;
+}
+
+/** A subagent of a session. */
+export interface Subagent {
+  session: string;
+  id: string;
+  name: string;
+  kind: string | null;
+  state: 'running' | 'finished' | 'failed' | 'stopped';
+  doing: string | null;
+  tools: number;
+  startedMs: number;
+  lastMs: number;
+  /** The subagent that started it. */
+  parent: string | null;
+  /** It waits for a subagent of its own. */
+  waiting: boolean;
+  /** It wrote nothing for a while: a long command, or stuck. */
+  quiet: boolean;
+}
+
+/** `GET /api/agents` */
+export interface AgentsReply {
+  /** The computer's clock, which the ages are counted from. */
+  nowMs: number;
+  agents: Subagent[];
 }
 
 /** One saved view of the desktop sidebar, as a chip. */
@@ -51,6 +110,14 @@ export interface SavedView {
   project: string | null;
   hideMain: boolean;
   hideDetached: boolean;
+  /** The view as the desktop draws it. A Hangar from before it was sent leaves it out. */
+  groups?: ViewGroup[];
+}
+
+/** A run of sessions under one heading, already filtered and in order. */
+export interface ViewGroup {
+  title: string | null;
+  ids: string[];
 }
 
 /** `GET /api/sessions` */
@@ -58,6 +125,11 @@ export interface SessionsReply {
   sessions: Session[];
   notices: number;
   views: SavedView[];
+  /** The desktop's sidebar as it is now. Missing on an older Hangar, like `version`. */
+  desktop?: ViewGroup[];
+  /** The session of "Mi computadora"; null while there is none, missing on an older Hangar. */
+  computer?: string | null;
+  version?: string;
 }
 
 export interface ThinkingStep {
@@ -82,6 +154,8 @@ export interface Turn {
   at: string;
   text: string;
   steps: Step[];
+  /** The background task whose end this answers. Only on the first turn after it. */
+  notice?: { title: string; failed: boolean };
 }
 
 /** `GET /api/sessions/:id/chat` when the conversation changed. */
@@ -96,6 +170,7 @@ export interface Chat {
   account: boolean;
   links: Link[];
   pr: Pr | null;
+  question?: Question | null;
   turns: Turn[];
   note: string;
   version: string;
@@ -152,12 +227,25 @@ export interface SaveReply {
   stamp: string;
 }
 
-export interface ScreenReply {
-  session: string;
-  rows: number;
+/** `GET /api/sessions/:id/live`: the terminal as it is drawn. */
+export interface LiveReply {
+  version: string;
   asleep: boolean;
-  ready: boolean;
-  text: string;
+  /** An empty terminal, with no agent. */
+  shell: boolean;
+  cols?: number;
+  lines: Line[];
+  /** The cursor's row in `lines` and its column; null while a program hides it. */
+  cursor?: [number, number] | null;
+  fg?: string;
+  bg?: string;
+}
+
+/** `GET /api/lock` */
+export interface LockReply {
+  on: boolean;
+  unlocked: boolean;
+  credential: string | null;
 }
 
 export interface Definition {
@@ -193,6 +281,9 @@ export interface FileChange {
   path: string;
   status: string;
   untracked: boolean;
+  /** Lines, missing for a binary file and on an older Hangar. */
+  added?: number;
+  removed?: number;
 }
 
 export interface ChangesReply {
@@ -264,6 +355,8 @@ export interface InfoReply {
   version: string;
   api: number;
   host: string;
+  /** The computer can turn a recording into text. Missing on an older Hangar. */
+  dictation?: boolean;
 }
 
 export interface Device {
@@ -273,6 +366,11 @@ export interface Device {
   last_seen: number | string;
   current: boolean;
 }
+
+/** `POST /api/push`: a browser's subscription on, off, or one notice to try it. */
+export type PushBody =
+  | { do: 'on'; endpoint: string; p256dh: string; auth: string; origin: string; all: boolean }
+  | { do: 'off' | 'test'; endpoint: string };
 
 export interface PairReply {
   token: string;
@@ -291,3 +389,48 @@ export type KeyName =
   | 'shift-tab'
   | 'ctrl-c'
   | 'space';
+
+/** A screenshot, video or PDF the session produced. */
+export interface EvidenceFile {
+  path: string;
+  name: string;
+  kind: 'image' | 'video' | 'pdf';
+  atMs: number;
+}
+
+/** Claude Code's permission modes, by their names in its settings. */
+export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'auto' | 'dontAsk' | 'bypassPermissions';
+
+/** `GET /api/sessions/:id/agent` */
+export interface AgentReply {
+  asleep: boolean;
+  model: string | null;
+  /** Null while a question or a menu covers the line that says it. */
+  mode: PermissionMode | null;
+  /** The ones to offer. Which of them this agent has is known by trying. */
+  modes: PermissionMode[];
+  /** The other accounts of `~/.claude-accounts.json`, empty with only one. */
+  accounts: string[];
+  /** It has a conversation to copy. */
+  fork: boolean;
+}
+
+/** A file the agent's messages name by its whole path, for him to take. */
+export interface DownloadFile {
+  path: string;
+  name: string;
+  bytes: number;
+  atMs: number;
+}
+
+export interface EvidenceReply {
+  files: EvidenceFile[];
+  /** Missing on an older Hangar. */
+  downloads?: DownloadFile[];
+  artifacts: Link[];
+}
+
+/** What starting a session answers. `asked` says Hangar will send the first message itself. */
+export interface StartReply {
+  asked?: boolean;
+}

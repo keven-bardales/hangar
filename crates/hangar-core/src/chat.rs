@@ -11,7 +11,6 @@
 //!
 //! GTK-free, so the filtering below is unit tested against the shapes the file really holds.
 
-use crate::config::home;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
@@ -61,6 +60,14 @@ pub struct Turn {
     pub steps: Vec<Step>,
 }
 
+/// A background command or subagent that ended, as its `<task-notification>` line says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ended {
+    /// What the notification's summary quotes, else the whole summary.
+    pub title: String,
+    pub failed: bool,
+}
+
 /// One thing the agent did inside a turn.
 ///
 /// Neither of these is said to anybody, which is why they stay closed: the thinking is the
@@ -89,10 +96,13 @@ pub struct Tool {
     pub id: String,
 }
 
-/// The profile folders a transcript can live in: the personal one and the work one.
+/// The folders a transcript can live in: `projects` of every Claude account's config folder.
 fn roots() -> Vec<PathBuf> {
-    vec![home().join(".claude/projects"), home().join(".claude-work/projects")]
+    crate::accounts::config_dirs().iter().map(|dir| dir.join("projects")).collect()
 }
+
+/// Characters of a finished background task's name.
+const ENDED_CHARS: usize = 160;
 
 /// The file holding this session's conversation, or `None` when no profile has it.
 pub fn transcript(session_id: &str, cwd: &Path) -> Option<PathBuf> {
@@ -159,21 +169,35 @@ fn find_transcript(
 /// last few turns, so that is all that is read; a window that does not hold `keep` turns is
 /// widened rather than guessed at.
 pub fn read(path: &Path, keep: usize) -> io::Result<Vec<Turn>> {
-    read_within(path, keep, TAIL_BYTES)
+    read_within(path, keep, TAIL_BYTES).map(|(turns, _)| turns)
 }
 
+/// The same turns, each with the background work whose end it is the first to answer.
+pub fn read_with_ends(path: &Path, keep: usize) -> io::Result<Vec<(Turn, Option<Ended>)>> {
+    let (turns, mut ends) = read_within(path, keep, TAIL_BYTES)?;
+    Ok(turns.into_iter().enumerate().map(|(at, turn)| (turn, ends.remove(&at))).collect())
+}
+
+/// Turns, and by a turn's place, the background work that ended right before it.
+type Parsed = (Vec<Turn>, HashMap<usize, Ended>);
+
 /// The same read with the window given, so the widening can be tested on a small file.
-fn read_within(path: &Path, keep: usize, window: u64) -> io::Result<Vec<Turn>> {
+fn read_within(path: &Path, keep: usize, window: u64) -> io::Result<Parsed> {
     let length = fs::metadata(path)?.len();
     let mut window = window.max(1);
     loop {
         let (text, whole) = tail(path, length, window)?;
-        let mut turns = parse(&text);
+        let (mut turns, mut ends) = parse_with_ends(&text);
         if turns.len() >= keep || whole || window >= MAX_TAIL_BYTES {
-            if turns.len() > keep {
-                turns.drain(..turns.len() - keep);
+            let extra = turns.len().saturating_sub(keep);
+            if extra > 0 {
+                turns.drain(..extra);
+                ends = ends
+                    .into_iter()
+                    .filter_map(|(at, end)| Some((at.checked_sub(extra)?, end)))
+                    .collect();
             }
-            return Ok(turns);
+            return Ok((turns, ends));
         }
         window = (window * 4).min(MAX_TAIL_BYTES);
     }
@@ -206,12 +230,25 @@ pub(crate) fn tail(path: &Path, length: u64, window: u64) -> io::Result<(String,
 /// transcript of this project reaches tens of megabytes, and holding them all parsed would
 /// cost more memory than the window has to spare.
 pub fn parse(jsonl: &str) -> Vec<Turn> {
+    parse_with_ends(jsonl).0
+}
+
+fn parse_with_ends(jsonl: &str) -> Parsed {
     let mut turns: Vec<Turn> = Vec::new();
+    let mut ends = HashMap::new();
+    let mut ended = None;
     let mut asked: HashMap<String, (usize, usize)> = HashMap::new();
     for line in jsonl.lines() {
         let Ok(entry) = serde_json::from_str::<Value>(line) else { continue };
         file_answers(&entry, &mut turns, &asked);
-        let Some(parsed) = turn(&entry) else { continue };
+        let Some(parsed) = turn(&entry) else {
+            ended = ended_task(&entry).or(ended);
+            continue;
+        };
+        // His own message in between makes the answer about that.
+        if let Some(end) = ended.take().filter(|_| parsed.speaker == Speaker::Agent) {
+            ends.insert(turns.len(), end);
+        }
         for (at, step) in parsed.steps.iter().enumerate() {
             if let Step::Tool(tool) = step
                 && !tool.id.is_empty()
@@ -221,7 +258,28 @@ pub fn parse(jsonl: &str) -> Vec<Turn> {
         }
         turns.push(parsed);
     }
-    turns
+    (turns, ends)
+}
+
+/// The end of a background task, when `entry` is the notification of one.
+fn ended_task(entry: &Value) -> Option<Ended> {
+    if entry["type"].as_str() != Some("user") || entry["isSidechain"].as_bool() == Some(true) {
+        return None;
+    }
+    let content = &entry["message"]["content"];
+    let text = content.as_str().or_else(|| content[0]["text"].as_str())?.trim();
+    if !text.starts_with("<task-notification>") {
+        return None;
+    }
+    let inner = |tag: &str| {
+        let (_, rest) = text.split_once(&format!("<{tag}>"))?;
+        Some(rest.split_once(&format!("</{tag}>"))?.0.trim())
+    };
+    let summary = inner("summary").unwrap_or_default();
+    let quoted = summary.split_once('"').and_then(|(_, rest)| rest.rsplit_once('"'));
+    let title = quoted.map_or(summary, |(inside, _)| inside.trim());
+    let failed = matches!(inner("status"), Some("failed" | "killed"));
+    Some(Ended { title: clip(title, ENDED_CHARS), failed })
 }
 
 /// Files each tool answer on this line onto the call that asked for it.
@@ -561,6 +619,47 @@ pub fn last_estado(turns: &[Turn]) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_answer_to_finished_background_work_says_what_finished() {
+        use serde_json::json;
+        let user = |text: &str| {
+            json!({"type": "user", "timestamp": "t", "message": {"content": text}}).to_string()
+        };
+        let agent = |text: &str| {
+            let content = json!([{"type": "text", "text": text}]);
+            json!({"type": "assistant", "timestamp": "t", "message": {"content": content}})
+                .to_string()
+        };
+        let note = |status: &str| {
+            user(&format!(
+                "<task-notification>\n<task-id>b1</task-id>\n<status>{status}</status>\n\
+                 <summary>Background command \"cargo test\" ended</summary>\n</task-notification>"
+            ))
+        };
+        let lines = [
+            user("corré las pruebas"),
+            agent("Van"),
+            note("completed"),
+            agent("Pasaron"),
+            agent("Sigo"),
+            note("failed"),
+            user("¿y?"),
+            agent("Falló una"),
+            note("killed"),
+            agent("La cortaron"),
+        ];
+        let (turns, ends) = parse_with_ends(&lines.join("\n"));
+        assert_eq!(turns.len(), 7);
+        let ended = |failed| Ended { title: "cargo test".into(), failed };
+        assert_eq!(ends, HashMap::from([(2, ended(false)), (6, ended(true))]));
+
+        let path = std::env::temp_dir().join(format!("hangar-ends-{}.jsonl", std::process::id()));
+        fs::write(&path, lines.join("\n")).unwrap();
+        let last = read_with_ends(&path, 2).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(last.iter().map(|(_, end)| end.is_some()).collect::<Vec<_>>(), [false, true]);
+    }
+
     fn turn(speaker: Speaker, text: &str) -> Turn {
         Turn { speaker, at: String::new(), text: text.to_string(), steps: Vec::new() }
     }
@@ -838,7 +937,7 @@ no es json
         fs::write(&file, &body).unwrap();
 
         // A window of a few hundred bytes holds the last lines and cuts one in half.
-        let turns = read_within(&file, 3, 900).unwrap();
+        let (turns, _) = read_within(&file, 3, 900).unwrap();
         assert_eq!(turns.len(), 3, "{turns:#?}");
         assert_eq!(
             turns[2].text,
@@ -850,11 +949,11 @@ no es json
         );
 
         // More turns than the window holds: it widens instead of answering short.
-        let widened = read_within(&file, 40, 900).unwrap();
+        let (widened, _) = read_within(&file, 40, 900).unwrap();
         assert_eq!(widened.len(), 40);
 
         // The whole file is the ceiling, and asking for more than it holds is not an error.
-        let everything = read_within(&file, 10_000, 900).unwrap();
+        let (everything, _) = read_within(&file, 10_000, 900).unwrap();
         assert_eq!(everything.len(), 400);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -879,7 +978,7 @@ no es json
         let length = fs::metadata(&file).unwrap().len();
 
         for window in 1..length {
-            let turns = read_within(&file, 1, window).unwrap();
+            let (turns, _) = read_within(&file, 1, window).unwrap();
             assert_eq!(turns.len(), 1, "window {window} of {length}: {turns:#?}");
             assert_eq!(turns[0].text, "y ahora el orden", "window {window} of {length}");
         }

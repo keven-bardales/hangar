@@ -32,6 +32,14 @@ pub const USAGE: &str = "usage:
                          there, then print the path. With no path it writes one under the
                          state folder. With --view it first puts that view of the session on
                          screen. An agent uses it to show its work in the conversation
+  hangar present <file|folder|url|deck.json>... [--title t] [--add] [--at n] [--wait secs]
+                         show a presentation over the whole window: one slide per picture,
+                         video, PDF, HTML page, Markdown or text file, folder of them or web
+                         address (claude.ai pages show inside; others get a button to the
+                         browser). A deck .json gives each slide a title, a note and one of
+                         image, images, video, pdf, html, url, markdown, file, hangar (a
+                         component), code (with lines 40-80) or diff (git diff arguments). --add appends to the presentation on screen, --at moves
+                         it to slide n (from 1). It waits its turn on the screen like show
   hangar sessions [query] [--detail]
                          list the sessions, or the ones a search matches: id, name, project,
                          state and folder; --detail adds each one's Estado line, what it
@@ -131,6 +139,9 @@ pub const USAGE: &str = "usage:
 /// Commands only the user runs, left out of the usage an agent sees.
 pub const USER_USAGE: &str =
     "  hangar accounts        list the GitHub accounts used for pull request badges
+  hangar new ... --account <profile>
+                         run the new session on that profile of ~/.claude-accounts.json
+                         whatever the folder's rules say; it wakes on it later too
   hangar phone           print the link and the token the phone client needs, and the
                          Tailscale command that publishes it (see docs/phone.md)
   hangar phone on|off    start or stop the phone server now, without restarting hangard
@@ -205,6 +216,7 @@ pub fn run(args: &[String]) -> Option<u8> {
         Some("close-session") => control::cli::close_session(&args[1..]),
         Some("update") => control::cli::update(&args[1..]),
         Some("open") => control::cli::open(&args[1..]),
+        Some("present") => control::cli::present(&args[1..]),
         Some("diff") => control::cli::diff(&args[1..]),
         Some("filter") => control::cli::filter(&args[1..]),
         Some("view") => control::cli::view(&args[1..]),
@@ -817,6 +829,7 @@ mod tests {
             assert!(!lower.contains(word), "usage mentions {word}");
         }
         assert!(USER_USAGE.contains("hangar accounts") && USER_USAGE.contains("hangar phone"));
+        assert!(USER_USAGE.contains("--account <profile>"), "the user learns of --account");
     }
 
     #[test]

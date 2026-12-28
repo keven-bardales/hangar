@@ -1,5 +1,5 @@
 //! The `hangar` CLI's requests for the window, as hangard forwards them: `show`, `next`, `open`,
-//! `diff`, `filter`, `view` and `shot --view`, and a second `hangar-next`'s raise. The ones that change the screen wait their turn
+//! `diff`, `filter`, `view`, `present` and `shot --view`, and a second `hangar-next`'s raise. The ones that change the screen wait their turn
 //! (`hangar_core::turn`), and the user's own clicks push every agent back.
 
 use iced::Task;
@@ -89,6 +89,14 @@ impl App {
                     None => c.views.push(record),
                 });
                 answer(self, true, "vista guardada");
+            }
+            UiAction::Present { deck, add, at } => {
+                let (task, said) = self.present(request.caller.clone(), deck, add, at);
+                match said {
+                    Ok(said) => answer(self, true, &said),
+                    Err(why) => answer(self, false, &why),
+                }
+                return task;
             }
             UiAction::Show { .. } | UiAction::Open { .. } => answer(self, false, NOT_FOUND_SESSION),
             _ => answer(self, false, "hangar-next todavía no hace esto"),

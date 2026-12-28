@@ -7,7 +7,6 @@ use super::ui_tests::run;
 use super::ui_tests_chat::{chatting, said, sized};
 use super::*;
 use crate::chat::worker::{Agent, Command};
-use crate::icons::Icon;
 use hangar_chat::{Activity, Subagent, TaskNote, TaskStatus};
 
 fn agent(id: &str, name: Option<&str>, running: bool, doing: &str) -> Agent {
@@ -61,11 +60,17 @@ fn click(app: &mut App, what: &str) {
     run(app, messages);
 }
 
+/// The "Subagentes" row of the header's "Conversación" menu.
+fn toggle_from_menu(app: &mut App) {
+    let group = super::header_menu::Group::Chat { wide: true };
+    super::ui_tests::menu_pick(app, "a", group, "Subagentes: qué hace cada uno ahora");
+}
+
 #[test]
 fn the_header_button_opens_one_card_per_subagent_with_its_name_type_and_action() {
     let (mut app, _scratch) = with_agents();
     assert!(sized(&app, 1440.0, 900.0).find("Subagentes").is_err(), "closed at first");
-    click(&mut app, Icon::Sparkles.glyph());
+    toggle_from_menu(&mut app);
     let mut ui = sized(&app, 1440.0, 900.0);
     assert!(ui.find("Subagentes").is_ok());
     assert!(ui.find("mapper").is_ok(), "the name its call gave it");
@@ -117,9 +122,9 @@ fn a_session_without_subagents_says_so() {
 #[test]
 fn the_button_and_the_shortcut_close_it_again() {
     let (mut app, _scratch) = with_agents();
-    click(&mut app, Icon::Sparkles.glyph());
+    toggle_from_menu(&mut app);
     assert!(app.chats["a"].subagents_open);
-    click(&mut app, Icon::Sparkles.glyph());
+    toggle_from_menu(&mut app);
     assert!(!app.chats["a"].subagents_open, "the header button closes it");
     assert!(sized(&app, 1440.0, 900.0).find("Subagentes").is_err());
     let _ = app.update(Message::Run(crate::keymap::Action::Subagents));
@@ -150,12 +155,13 @@ fn background_commands_are_listed_under_the_subagents_and_open_their_output() {
 fn en_esta_conversacion_still_lists_the_subagents_beside_the_sidebar() {
     let (mut app, _scratch) = with_agents();
     let _ = app.update(Message::Chat(ChatMsg::ToggleSubagents("a".into())));
-    let messages: Vec<Message> = {
-        let mut ui = sized(&app, 1100.0, 800.0);
-        ui.click(Icon::PanelRight.glyph()).expect("the header's button for the panel");
-        ui.into_messages().collect()
-    };
-    run(&mut app, messages);
+    super::ui_tests::menu_pick_at(
+        &mut app,
+        (1100.0, 800.0),
+        "a",
+        super::header_menu::Group::Chat { wide: false },
+        "En esta conversación: archivos, tareas y enlaces",
+    );
     let mut ui = sized(&app, 1100.0, 800.0);
     assert!(ui.find("En esta conversación").is_ok(), "the panel opens as before");
     assert!(ui.find("Subagentes").is_ok(), "next to the sidebar");

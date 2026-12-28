@@ -15,7 +15,7 @@ pub(super) mod web;
 
 pub(super) use list::document_row;
 #[cfg(test)]
-pub(super) use list::{EMPTY, EMPTY_HOW};
+pub(super) use list::{EMPTY, EMPTY_HOW, MADE, NAMED};
 #[cfg(test)]
 pub(super) use preview::Placement;
 #[cfg(test)]
@@ -441,7 +441,10 @@ impl App {
                 self.context_open = true;
                 return self.update(Message::Select(session));
             }
-            Msg::WindowMoved => self.artifacts.web.follow_window(),
+            Msg::WindowMoved => {
+                self.artifacts.web.follow_window();
+                self.present_web.follow_window();
+            }
             Msg::ViewEnded(file, failed) => {
                 if failed {
                     return self.formatted_in_browser(&file);
@@ -619,7 +622,7 @@ impl App {
 
     /// The Claude account a session runs as: the config folder its conversation is written
     /// in, else the one Hangar recorded when it started the session.
-    fn session_account(&self, session: &str) -> Option<PathBuf> {
+    pub(super) fn session_account(&self, session: &str) -> Option<PathBuf> {
         let transcript = self.local.sessions.get(session).and_then(|e| e.transcript.as_deref());
         transcript.and_then(account_of).or_else(|| {
             let home = hangar_core::config::home();

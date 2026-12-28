@@ -157,7 +157,8 @@ fn an_edit_shows_its_file_and_counts_folded_and_opens_into_its_diff() {
 #[test]
 fn a_long_message_folds_to_its_opening_and_stays_open_across_a_poll() {
     let long: String = (1..=100).map(|n| format!("línea número {n}\n\n")).collect();
-    let (mut app, _scratch) = chatting(&[said("contame"), answered(&long)]);
+    // A message after it, since the last one opens whole on its own.
+    let (mut app, _scratch) = chatting(&[said("contame"), answered(&long), said("gracias")]);
     let messages: Vec<Message> = {
         let mut ui = ui(&app);
         assert!(ui.find("Mostrar menos").is_err(), "it starts folded");
@@ -175,6 +176,14 @@ fn a_long_message_folds_to_its_opening_and_stays_open_across_a_poll() {
     thread.apply(hangar_chat::Update { updated: vec![again], ..Default::default() });
     let mut ui = ui(&app);
     assert!(ui.find("Mostrar menos").is_ok(), "a poll keeps it open");
+}
+
+#[test]
+fn the_last_message_starts_whole() {
+    let long: String = (1..=100).map(|n| format!("línea número {n}\n\n")).collect();
+    let (app, _scratch) = chatting(&[said("contame"), answered(&long)]);
+    let mut ui = ui(&app);
+    assert!(ui.find("Mostrar menos").is_ok(), "the answer he reads now shows whole");
 }
 
 #[test]
@@ -774,7 +783,7 @@ pub(super) fn chat_space_at(app: &App, width: f32, height: f32) -> (f32, f32, f3
     let mut ui = sized(app, width, height);
     let column = ui.find(super::chat::column_id("a")).expect("the reading column is drawn");
     let column = iced_test::selector::Bounded::visible_bounds(&column).expect("on screen").width;
-    let search = ui.find(crate::icons::Icon::ToEnd.glyph()).expect("the chat header is drawn");
+    let search = ui.find(crate::icons::Icon::Message.glyph()).expect("the chat header is drawn");
     let search = iced_test::selector::Bounded::visible_bounds(&search).expect("on screen");
     let top = search.y + search.height / 2.0 - 16.0;
     let middle = Point::new(width / 2.0 + 200.0, top + 200.0);
@@ -914,36 +923,13 @@ fn a_turn_says_how_long_the_agent_worked_and_queued_messages_wait_as_chips() {
 }
 
 #[test]
-fn a_selection_is_quoted_into_the_box() {
+fn a_selection_offers_no_quote_button_over_the_box() {
     let (mut app, _scratch) = chatting(&[answered("una respuesta larga")]);
     let turn = app.chats["a"].main.turns[0].id;
     let selection = super::chat::Selection { anchor: ((turn, 0), 4), focus: ((turn, 0), 13) };
     app.chats.get_mut("a").unwrap().selection = Some(selection);
-    let messages: Vec<Message> = {
-        let mut ui = ui(&app);
-        ui.click("Citar en la respuesta").expect("the selection offers a quote");
-        ui.into_messages().collect()
-    };
-    run(&mut app, messages);
-    assert_eq!(app.chats["a"].draft.text().trim_end(), "> respuesta");
-    assert!(app.chats["a"].selection.is_none());
-}
-
-#[test]
-fn a_selection_over_a_code_chip_quotes_the_text_as_written() {
-    let (mut app, _scratch) = chatting(&[answered("corré `cargo test` ya")]);
-    let turn = app.chats["a"].main.turns[0].id;
-    // The whole line as drawn: the chip's two joiners are three bytes each.
-    let end = "corré  ya".len() + "cargo test".len() + 6;
-    let selection = super::chat::Selection { anchor: ((turn, 0), 0), focus: ((turn, 0), end) };
-    app.chats.get_mut("a").unwrap().selection = Some(selection);
-    let messages: Vec<Message> = {
-        let mut ui = ui(&app);
-        ui.click("Citar en la respuesta").expect("the selection offers a quote");
-        ui.into_messages().collect()
-    };
-    run(&mut app, messages);
-    assert_eq!(app.chats["a"].draft.text().trim_end(), "> corré cargo test ya");
+    let mut ui = ui(&app);
+    assert!(ui.find("Citar en la respuesta").is_err(), "selecting text only selects it");
 }
 
 #[test]
@@ -993,13 +979,21 @@ fn the_media_panel_lists_screenshots_documents_and_videos_and_opens_them() {
         pasted("2026-11-28T14:00:20.000Z"),
         said("revisá `docs/plan.md` y el video `demo.mp4`"),
     ]);
+    let wide = super::header_menu::Group::Chat { wide: false };
+    let medios = "Medios: imágenes, capturas, documentos y rutas";
     let messages: Vec<Message> = {
         let mut ui = ui(&app);
-        ui.click(crate::icons::Icon::Image.glyph()).expect("the media button in the chat header");
+        ui.click(super::header_menu::button_id("a", wide)).expect("the conversation's menu");
+        ui.into_messages().collect()
+    };
+    run(&mut app, messages);
+    let messages: Vec<Message> = {
+        let mut ui = ui(&app);
+        ui.click(medios).expect("the media row of the conversation's menu");
         ui.into_messages().collect()
     };
     assert!(
-        messages.iter().any(|m| matches!(m, Message::Chat(ChatMsg::ToggleMedia(_)))),
+        messages.iter().any(|m| matches!(m, Message::HeaderPick(b) if matches!(**b, Message::Chat(ChatMsg::ToggleMedia(_))))),
         "{messages:?}"
     );
     let _ = app.update(Message::Chat(ChatMsg::ToggleMedia("a".into())));
@@ -1286,14 +1280,18 @@ fn the_rails_show_at_1920_and_fold_at_1100_where_the_header_opens_a_panel() {
     );
     assert!(sized(&app, 1280.0, 800.0).find("Tus mensajes").is_err(), "no rails at 1280");
 
-    let messages: Vec<Message> = {
+    {
         let mut ui = sized(&app, 1100.0, 800.0);
         assert!(ui.find("Tus mensajes").is_err(), "no room at 1100");
         assert!(ui.find("En esta conversación").is_err());
-        ui.click(crate::icons::Icon::PanelRight.glyph()).expect("the header's button for it");
-        ui.into_messages().collect()
-    };
-    run(&mut app, messages);
+    }
+    super::ui_tests::menu_pick_at(
+        &mut app,
+        (1100.0, 800.0),
+        "a",
+        super::header_menu::Group::Chat { wide: false },
+        "En esta conversación: archivos, tareas y enlaces",
+    );
     let mut ui = sized(&app, 1100.0, 800.0);
     assert!(ui.find("En esta conversación").is_ok(), "opened as a panel");
 }
@@ -1301,12 +1299,13 @@ fn the_rails_show_at_1920_and_fold_at_1100_where_the_header_opens_a_panel() {
 #[test]
 fn the_rails_hide_from_the_header_and_the_choice_is_a_chat_setting() {
     let (mut app, _scratch) = chatting(&edited("src/a.rs"));
-    let messages: Vec<Message> = {
-        let mut ui = sized(&app, 1920.0, 1080.0);
-        ui.click(crate::icons::Icon::PanelRight.glyph()).expect("the header's button");
-        ui.into_messages().collect()
-    };
-    run(&mut app, messages);
+    super::ui_tests::menu_pick_at(
+        &mut app,
+        (1920.0, 1080.0),
+        "a",
+        super::header_menu::Group::Chat { wide: true },
+        "Ocultar los costados: tus mensajes y lo que cambió",
+    );
     assert!(app.local.settings.chat.hide_rails, "kept with the chat settings");
     let mut ui = sized(&app, 1920.0, 1080.0);
     assert!(ui.find("Tus mensajes").is_err() && ui.find("En esta conversación").is_err());
@@ -1373,7 +1372,7 @@ fn shows_starting(app: &App, prefix: &'static str) -> bool {
 }
 
 /// The transcript written again with `lines`, as the follower's next poll hands it over.
-fn reread(app: &mut App, lines: &[String]) {
+pub(super) fn reread(app: &mut App, lines: &[String]) {
     let path = app.local.sessions["a"].transcript.clone().expect("a transcript");
     std::fs::write(&path, lines.join("\n") + "\n").expect("the transcript is written");
     let folder = path.parent().expect("in its folder").to_path_buf();
@@ -1746,16 +1745,23 @@ fn a_conversation_has_two_rows_above_its_first_message() {
         .expect("the pane has its header")
         .bounds();
     use crate::icons::Icon;
-    for glyph in [Icon::ToEnd, Icon::ArrowUp, Icon::Image, Icon::PanelRight, Icon::Search] {
-        let found =
+    let in_header =
+        |ui: &mut iced_test::Simulator<'_, Message>, glyph: Icon| {
             ui.find(move |c: iced_test::selector::Candidate<'_>| match c {
                 iced_test::selector::Candidate::Text {
                     content, visible_bounds: Some(b), ..
                 } if content == glyph.glyph() && header.contains(b.center()) => Some(b),
                 _ => None,
-            });
-        assert!(found.is_ok(), "{glyph:?} is in the header");
+            })
+            .is_ok()
+        };
+    assert!(in_header(&mut ui, Icon::Message), "the conversation's menu is in the header");
+    // Ctrl+F searches and End goes to the end, so neither has a button.
+    for glyph in [Icon::Search, Icon::ArrowUp, Icon::Image] {
+        assert!(!in_header(&mut ui, glyph), "{glyph:?} waits in a menu or has a key");
     }
+    // Lucide's arrow-down-to-line, the old "Ir al final" button, is not drawn anywhere.
+    assert!(ui.find("\u{e455}").is_err());
     // The title is said once, in its tab.
     let in_header = ui.find(move |c: iced_test::selector::Candidate<'_>| match c {
         iced_test::selector::Candidate::Text { content, visible_bounds: Some(b), .. }
@@ -1807,6 +1813,7 @@ pub(super) fn chatting_bracketed() -> (App, std::sync::Arc<super::ui_tests::Fake
     chat.main.apply(update);
     super::ui_tests::shown(&mut app, "a");
     app.attached["a"].screen.feed(b"\x1b[?2004h");
+    prompt_box(&app, "❯ ");
     (app, fake, scratch)
 }
 
@@ -1830,19 +1837,26 @@ fn a_message_with_line_breaks_goes_as_one_bracketed_paste_then_enter() {
 }
 
 /// Claude Code's prompt as the rows of `inside` between its two rules, at the bottom.
-fn prompt_box(app: &App, inside: &str) {
+pub(super) fn prompt_box(app: &App, inside: &str) {
     let rule = "─".repeat(40);
     let screen = format!("⏺ listo\r\n{rule}\r\n{inside}\r\n{rule}\r\n  ? for shortcuts");
     app.attached["a"].screen.feed(screen.as_bytes());
 }
 
-const SAID: &str = "podrias porfavor rapidamente subir a webapp un cambio";
+/// Claude Code took every message sent so far, so the next one is typed at once.
+pub(super) fn all_went(app: &mut App) {
+    for sent in &mut app.chats.get_mut("a").expect("chatting").sending {
+        sent.phase = super::chat::Phase::Sent;
+    }
+}
 
-fn typed(said: &str) -> crate::chat::prompt::Typed {
+pub(super) const SAID: &str = "podrias porfavor rapidamente subir a webapp un cambio";
+
+pub(super) fn typed(said: &str) -> crate::chat::prompt::Typed {
     crate::chat::prompt::Typed::new(said, vec![], vec![])
 }
 
-fn enters(fake: &super::ui_tests::Fake) -> usize {
+pub(super) fn enters(fake: &super::ui_tests::Fake) -> usize {
     fake.said().iter().filter(|s| *s == "input a \r").count()
 }
 
@@ -1852,6 +1866,18 @@ fn enter_is_pressed_again_while_the_box_holds_a_short_message_typed_inline() {
     prompt_box(&app, &format!("❯ {SAID}"));
     let _ = app.update(Message::Chat(ChatMsg::EnterCheck("a".into(), typed(SAID), 0)));
     assert_eq!(enters(&fake), 1, "Enter again: {:?}", fake.said());
+}
+
+#[test]
+fn enter_keeps_being_pressed_for_as_long_as_a_stop_hook_may_run() {
+    let (mut app, fake, _scratch) = chatting_bracketed();
+    prompt_box(&app, &format!("❯ {SAID}"));
+    let _ = app.update(Message::Chat(ChatMsg::EnterCheck("a".into(), typed(SAID), 3)));
+    assert_eq!(enters(&fake), 1, "still pressed after 15 seconds: {:?}", fake.said());
+    let waits = (0..super::chat::ENTER_RETRIES).map(super::chat::enter_wait);
+    let total: std::time::Duration = waits.clone().sum();
+    assert!(total >= std::time::Duration::from_secs(75), "covers a one-minute hook: {total:?}");
+    assert!(waits.max().unwrap() <= std::time::Duration::from_secs(8), "an Enter soon after it");
 }
 
 #[test]
@@ -1880,17 +1906,32 @@ fn a_message_the_box_keeps_after_every_enter_says_it_was_not_sent() {
     chat.draft = iced::widget::text_editor::Content::with_text(SAID);
     let _ = app.update(Message::Chat(ChatMsg::Send("a".into())));
     assert!(ui(&app).find("enviando…").is_ok(), "shown at once");
+    out_of_retries(&mut app);
     prompt_box(&app, &format!("❯ {SAID}"));
-    let _ = app.update(Message::Chat(ChatMsg::EnterCheck("a".into(), sent(&app, 0), 3)));
+    let last = super::chat::ENTER_RETRIES;
+    let _ = app.update(Message::Chat(ChatMsg::EnterCheck("a".into(), sent(&app, 0), last)));
     assert_eq!(enters(&fake), 0, "no more Enter after the last retry: {:?}", fake.said());
     assert_unsent_note(&app);
 }
 
-const UNSENT: &str =
+/// Spends every retry the chat makes on its own, so the next failure asks him at once.
+pub(super) fn out_of_retries(app: &mut App) {
+    for sent in &mut app.chats.get_mut("a").expect("chatting").sending {
+        sent.auto_retries = super::chat::AUTO_RETRIES;
+        sent.retry_ms = None;
+    }
+}
+
+pub(super) const UNSENT: &str =
     "No se pudo enviar: el mensaje quedó escrito en la terminal. Presiona Enter ahí o reintenta.";
 
+/// The wait after which a message the prompt never showed is given up on, in milliseconds.
+pub(super) fn echo_wait_max() -> u64 {
+    super::chat::ECHO_WAIT_MAX.as_millis() as u64
+}
+
 /// What the chat typed for the `at`th bubble waiting as "enviando…".
-fn sent(app: &App, at: usize) -> crate::chat::prompt::Typed {
+pub(super) fn sent(app: &App, at: usize) -> crate::chat::prompt::Typed {
     let bubble = &app.chats["a"].sending[at];
     let mut typed = typed(&bubble.said);
     typed.sent_at = bubble.at_ms;
@@ -1909,11 +1950,15 @@ fn a_message_the_box_never_shows_gets_the_note_and_no_blind_enter() {
     let chat = app.chats.get_mut("a").unwrap();
     chat.draft = iced::widget::text_editor::Content::with_text(SAID);
     let _ = app.update(Message::Chat(ChatMsg::Send("a".into())));
+    out_of_retries(&mut app);
     let rule = "─".repeat(40);
     let dialog = format!("{rule}\r\n Bash command\r\n   rm -rf build\r\n ❯ 1. Yes\r\n   2. No\r\n");
     app.attached["a"].screen.feed(dialog.as_bytes());
     let typed = sent(&app, 0);
-    let _ = app.update(Message::Chat(ChatMsg::EnterWhenShown("a".into(), typed, 5_000)));
+    let _ = app.update(Message::Chat(ChatMsg::EnterWhenShown("a".into(), typed.clone(), 5_000)));
+    assert!(ui(&app).find("enviando…").is_ok(), "five seconds are not the end of the wait");
+    let waited = echo_wait_max();
+    let _ = app.update(Message::Chat(ChatMsg::EnterWhenShown("a".into(), typed, waited)));
     assert_eq!(enters(&fake), 0, "Enter would answer the dialog: {:?}", fake.said());
     assert_unsent_note(&app);
 }
@@ -1922,21 +1967,19 @@ fn a_message_the_box_never_shows_gets_the_note_and_no_blind_enter() {
 fn the_note_goes_under_this_send_only() {
     let (mut app, _fake, _scratch) = chatting_bracketed();
     for at_ms in [1, 2] {
-        app.chats.get_mut("a").unwrap().sending.push(super::chat::Sending {
-            said: SAID.into(),
-            after: None,
-            at_ms: hangar_core::ids::now_ms() + at_ms,
-            files: vec![],
-            failed: false,
-        });
+        let at_ms = hangar_core::ids::now_ms() + at_ms;
+        let phase = super::chat::Phase::Typed;
+        let bubble = super::chat::Sending { phase, ..super::chat::Sending::new(SAID, None, at_ms) };
+        app.chats.get_mut("a").unwrap().sending.push(bubble);
     }
     prompt_box(&app, "❯ ");
-    let _ = app.update(Message::Chat(ChatMsg::EnterWhenShown("a".into(), sent(&app, 1), 5_000)));
-    let failed: Vec<bool> = app.chats["a"].sending.iter().map(|s| s.failed).collect();
+    let waited = echo_wait_max();
+    let _ = app.update(Message::Chat(ChatMsg::EnterWhenShown("a".into(), sent(&app, 1), waited)));
+    let failed: Vec<bool> = app.chats["a"].sending.iter().map(|s| s.failed()).collect();
     assert_eq!(failed, [false, true], "the earlier message with the same words keeps waiting");
 }
 
-const CLIP: &str = r"C:\Users\K B\Hangar\state\clips\1796250335744.png";
+pub(super) const CLIP: &str = r"C:\Users\K B\Hangar\state\clips\1796250335744.png";
 
 #[test]
 fn a_picture_goes_into_the_same_prompt_and_enter_waits_for_its_image_mark() {

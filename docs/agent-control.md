@@ -175,6 +175,10 @@ the same way as a session that does not exist.
   reads, types into or opens anything: each request carries the caller's account, and a
   request for another account's session gets the same answer as one for a session that does
   not exist.
+- A saved view that shows several projects is an agent's only when every one of them is of its
+  account. `hangar views` leaves the others out, an agent cannot apply or save one, and
+  `hangar view <nombre> --delete` names every project of the view, so a view that also shows
+  the other account's projects is not deleted by naming its first project.
 - The user, at his own terminal or a shell with no `claude` above it, sees everything.
   `hangar accounts` and `hangar phone` only exist for him: from an agent they answer like an
   unknown command.

@@ -6,6 +6,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod attention;
+mod badge;
 mod browser;
 mod cards;
 mod chat;
@@ -18,6 +20,7 @@ mod icons;
 mod ide;
 mod inbox;
 mod input;
+mod instance;
 mod keymap;
 mod link;
 mod local;
@@ -44,7 +47,7 @@ use std::process::ExitCode;
 const USAGE: &str = "usage: hangar-next [--profile <dir>] [--open <n>] [--open-session <id>]
                    [--type <text>] [--split]
                    [--leader] [--view <what>] [--theme dark|light]
-                   [--screenshot <png> <seconds>]
+                   [--screenshot <png> <seconds>] [--window <name>]
 
 Connects to the hangard serving the real Hangar folders, or the one started with
 `hangard --profile <dir>` when a profile is given, by --profile or by HANGAR_PROFILE.
@@ -68,10 +71,11 @@ card marked through hangard); several go in turn separated by commas, as mark:ne
 
 One window per profile: started while one is open for the same profile, hangar-next brings
 that window to the front, hands it --open, --type, --view and --leader, and exits. A run
-with --screenshot always opens its own window.";
+with --screenshot always opens its own window. --window <name> opens an extra window with its
+own layout, session filter and taskbar button (\"Nueva ventana\" picks the name).";
 
 fn main() -> ExitCode {
-    low_power_gpu();
+    fast_window();
     #[cfg(all(windows, not(debug_assertions)))]
     console_of_the_parent();
     let all: Vec<String> = std::env::args().skip(1).collect();
@@ -87,6 +91,18 @@ fn main() -> ExitCode {
     let mut profile: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--window" => match args.next() {
+                Some(name) => {
+                    if let Err(e) = instance::set(&name) {
+                        eprintln!("hangar-next: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                None => {
+                    eprintln!("{USAGE}");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--profile" => match args.next() {
                 Some(dir) => {
                     let dir = std::path::absolute(&dir).unwrap_or(dir.into());
@@ -129,12 +145,12 @@ fn main() -> ExitCode {
     // SAFETY: still before any thread exists.
     unsafe { std::env::remove_var(supervise::CHILD_ENV) };
     let shooting = script.screenshot.is_some();
-    let guard = crash_guard::Guard::new(
-        hangar_core::config::roots(profile.as_deref()).state.join("hangar-next"),
-    );
+    let guard = crash_guard::Guard::new(instance::dir(profile.as_deref()));
+    instance::own_taskbar_button();
     if supervised.is_none() {
-        // One window per profile: the one already open comes to the front instead.
-        if single::hand_over(&single::forwarded(&all)) {
+        // One window per profile: the one already open comes to the front instead. An extra
+        // window asked for by name is the exception.
+        if instance::is_main() && single::hand_over(&single::forwarded(&all)) {
             return ExitCode::SUCCESS;
         }
         // A photograph run ends on its own and is never reopened.
@@ -144,10 +160,15 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             };
             single::let_the_window_come_forward();
-            let again = match &profile {
+            let mut again = match &profile {
                 Some(dir) => vec!["--profile".to_string(), dir.display().to_string()],
                 None => Vec::new(),
             };
+            again.extend(instance::args());
+            // The windows that carry a letter open with the first one.
+            if instance::is_main() {
+                instance::reopen_lettered(profile.as_deref());
+            }
             return supervise::run(&guard, all, again);
         }
     }
@@ -177,6 +198,8 @@ fn main() -> ExitCode {
             lived.survived();
         });
     }
+    #[cfg(windows)]
+    above_normal_priority();
     let result = app::run(tokens, profile, script);
     if !shooting {
         guard.survived();
@@ -190,20 +213,37 @@ fn main() -> ExitCode {
     }
 }
 
-/// Asks wgpu for the integrated GPU, where there are two, unless `WGPU_POWER_PREF` already
-/// says otherwise: iced asks for the discrete one, which wakes a laptop's second GPU and its
-/// fan for a window of text and rectangles the integrated one draws at the screen's rate.
-fn low_power_gpu() {
-    if std::env::var_os(POWER_PREF).is_none() {
-        // SAFETY: the first thing `main` does, before any thread exists to read the environment.
-        unsafe { std::env::set_var(POWER_PREF, "low") };
-    }
-    // Direct3D 12 is the backend Windows drivers are built for, so wgpu does not wander to
-    // Vulkan. `WGPU_BACKEND` still wins when set.
+/// Sets what wgpu and iced read from the environment so the window draws as fast as the
+/// machine allows. Each variable still wins when the user sets it, and `docs/performance.md`
+/// says why each default is what it is.
+///
+/// The adapter is left to iced, which asks for the high-performance one: the discrete GPU of a
+/// laptop that has two. On Windows the window draws with Direct3D 12, the backend its drivers
+/// are built for, and presents in `mailbox` mode: the screen shows the newest finished frame
+/// and a frame that is late is replaced instead of waiting a whole refresh behind the queue.
+fn fast_window() {
     if cfg!(windows) && std::env::var_os(BACKEND).is_none() {
-        // SAFETY: as above, before any thread exists.
+        // SAFETY: the first thing `main` does, before any thread exists to read the environment.
         unsafe { std::env::set_var(BACKEND, "dx12") };
     }
+    let dx12 = std::env::var(BACKEND).is_ok_and(|b| b.eq_ignore_ascii_case("dx12"));
+    if dx12 && std::env::var_os(PRESENT_MODE).is_none() {
+        // SAFETY: as above, before any thread exists.
+        unsafe { std::env::set_var(PRESENT_MODE, "mailbox") };
+    }
+}
+
+/// Puts the window above ordinary programs in line for the CPU, so a build that loads every
+/// core (an Angular build, a test run) does not delay the frames. Only above normal: high
+/// would let the window starve the system's own work when it spins.
+#[cfg(windows)]
+fn above_normal_priority() {
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+    };
+    // SAFETY: neither call takes a pointer; `GetCurrentProcess` returns a pseudo handle that
+    // is valid in this process and is never closed. A failure leaves the priority unchanged.
+    unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) };
 }
 
 /// How long a launch waits for another supervisor's window to come back before giving up.
@@ -216,6 +256,10 @@ fn claim_or_hand_over(guard: &crash_guard::Guard, forwarded: &[String]) -> Optio
     loop {
         if let Some(held) = supervise::claim(guard) {
             return Some(held);
+        }
+        if !instance::is_main() {
+            eprintln!("hangar-next: the window {:?} is already open", instance::name());
+            return None;
         }
         if single::hand_over(forwarded) {
             return None;
@@ -231,8 +275,8 @@ fn claim_or_hand_over(guard: &crash_guard::Guard, forwarded: &[String]) -> Optio
 /// wgpu's variable for the graphics API it uses (`dx12`, `vulkan`, `gl`, `metal`).
 const BACKEND: &str = "WGPU_BACKEND";
 
-/// wgpu's variable for the adapter it asks for (`low`, `high` or `none`).
-const POWER_PREF: &str = "WGPU_POWER_PREF";
+/// iced's variable for how frames reach the screen (`vsync`, `mailbox`, `fifo`, `immediate`...).
+const PRESENT_MODE: &str = "ICED_PRESENT_MODE";
 
 /// The profile `HANGAR_PROFILE` names; unset or empty names none.
 fn profile_from_env(value: Option<std::ffi::OsString>) -> Option<PathBuf> {

@@ -149,12 +149,18 @@ Every route below needs a token, except `POST /api/pair`.
 | Route                          | Answer                                                          |
 | ------------------------------ | --------------------------------------------------------------- |
 | `POST /api/pair`               | `{"code", "name"}` in, `{"token", "device"}` out; 401 wrong code, 410 used or expired, 429 too many tries |
-| `GET /api/info`                | `{"version", "api": 1, "host"}`: what the app is talking to     |
+| `GET /api/info`                | `{"version", "api": 1, "host", "dictation"}`: what the app is talking to, and whether the dictation engine is installed |
+| `POST /api/dictate`            | A 16 kHz mono WAV in base64 (`{"data"}`) as `{"text"}`, by the engine of `voice`; 503 when it is not installed |
 | `GET /api/devices`             | The paired phones: `id`, `name`, `created`, `last_seen`, and `current` for the one asking |
 | `DELETE /api/devices/:id`      | Disconnects that phone                                          |
-| `GET /api/sessions`            | Every session: state, project, branch, unread, asleep, idle time, its pull request and its links, plus his saved views and the unread notice count |
-| `GET /api/sessions/:id/chat`   | The conversation, `?n=` turns of it, from the transcript, or only `{"same": true}` when `?known=` is its current `version`. Each turn carries its steps: what the agent thought, and each tool with its arguments and its answer, all clipped by `chat.rs` and drawn closed |
+| `GET /api/sessions`            | Every session: state, project, branch, unread, asleep, idle time, its pull request and its links, plus his saved views, the unread notice count and `desktop`, the list as the window's sidebar shows it. `?known=` and `?wait=` hold it until something changes (see "News arrives by itself") |
+| `GET /api/agents`              | The subagents at work and the last twenty of each session to end in twelve hours, or only those of `?session=`: `name`, `kind`, `state` (`running`, `finished`, `failed`, `stopped`), what it does now, `startedMs`, `lastMs`, and `quiet` when it wrote nothing for 15 minutes |
+| `GET /api/sessions/:id/chat`   | The conversation, `?n=` turns of it, from the transcript, or only `{"same": true}` when `?known=` is its current `version`, held up to `?wait=` seconds. Each turn carries its steps: what the agent thought, and each tool with its arguments and its answer, all clipped by `chat.rs` and drawn closed. The first turn that answers a finished background task carries `notice`, its title and whether it failed |
 | `POST /api/sessions/:id/say`   | Types a message into that session's terminal                    |
+| `POST /api/sessions/:id/choose`| Answers the numbered question on the terminal, from `{"digit", "label"}`; 409 when that question is no longer there or a key is still on its way |
+| `GET /api/sessions/:id/evidence`| The images, videos and PDFs the session produced, newest first, the files its messages name by their whole path (`downloads`), and its artifacts |
+| `GET /api/sessions/:id/download`| One of the files under `downloads` in that answer, `?path=`, up to 100 MB; any other path is 404 |
+| `GET /api/sessions/:id/media`  | One of those files, `?path=`, whole or by `Range`; any other path is 404 |
 | `POST /api/sessions/:id/wake`  | Starts a sleeping session's shell without typing anything       |
 | `POST /api/sessions/:id/unread`| Sets or clears his unread mark, the one `U` sets on the desktop |
 | `POST /api/sessions/:id/image` | Saves a photo and tells the agent where it is                   |
@@ -163,6 +169,10 @@ Every route below needs a token, except `POST /api/pair`.
 | `GET /api/sessions/:id/find`   | A file by name, fuzzy, the way `F1` finds one on the desktop   |
 | `POST /api/sessions/:id/rename`| Renames the session, or clears the name                        |
 | `POST /api/sessions/:id/close` | Closes it, asked twice on the phone first                      |
+| `GET /api/sessions/:id/agent`  | The agent's model and permission mode, the accounts, and whether it can be forked |
+| `POST /api/sessions/:id/mode`  | `{mode}`: Shift+Tab until the terminal says that mode; 409 while a question is on screen |
+| `POST /api/sessions/:id/fork`  | Opens a copy of the conversation as another session, and answers its id |
+| `POST /api/sessions/:id/account`| `{account}`: a new conversation in the same folder on that account, and answers its id |
 | `POST /api/sessions/:id/key`   | One key into the terminal, from a fixed list                   |
 | `GET /api/sessions/:id/screen` | The terminal, `?n=` lines of it, scrollback included            |
 | `POST /api/sessions/:id/pause` | Puts the session on hold, or takes it off hold                  |
@@ -176,20 +186,116 @@ Every route below needs a token, except `POST /api/pair`.
 | `GET /api/sessions/:id/patch`  | One file's diff, of the branch or of a commit                   |
 | `GET /api/notices`             | The notifications panel, the same fifty the desktop keeps        |
 | `POST /api/notices`            | `read` marks them all read, `clear` empties the panel            |
+| `GET /api/sessions/:id/live`   | The terminal with its colours and cursor, `?n=` rows of it; held with `?known=` and `?wait=` |
+| `POST /api/sessions/:id/type`  | `{text}` into the terminal as it is; only an unlocked phone     |
+| `POST /api/sessions/:id/fit`   | `{cols, rows}` for an empty terminal; only an unlocked phone    |
+| `POST /api/terminals`          | `{session?}`: an empty terminal in its folder, or the home one; only an unlocked phone |
+| `GET /api/lock`                | Whether this phone asks for Face ID, whether it is open, and its key's id |
+| `POST /api/lock`               | `{"do": "challenge"}`, then `on` or `open` with the phone's answer; `close`, `off` |
+| `GET /api/push`                | The key a browser subscribes with, and whether `?endpoint=` gets notices |
+| `POST /api/push`               | `{"do": "on"}` with a browser's subscription, `off`, or `test` for one notice to this phone |
+| `POST /api/computer`           | "Mi computadora": answers its session's id, opening it when there is none, and sends it `prompt` |
 | `GET /api/worktrees`           | Every worktree of every repository Hangar knows                 |
-| `POST /api/sessions`           | Opens a session on one of those worktrees                       |
+| `POST /api/sessions`           | Opens a session on one of those worktrees. Here, in `POST /api/worktrees` and in `POST /api/chats`, `prompt` is the new session's first message, and `asked` in the answer says Hangar will send it |
 | `POST /api/worktrees`          | Creates a worktree on a new branch and opens a session on it    |
 | `GET /api/chats`               | Every free chat folder, and whether a session is open on it     |
 | `POST /api/chats`              | Creates a free chat from `{"name"}` and opens its session       |
 | `POST /api/chats/open`         | Opens a session on one of those chats, from `{"path"}`          |
 
+## News arrives by itself
+
+The app keeps one request open for the list and one for the conversation on screen. It sends the
+`version` it has as `?known=` and how long it can wait as `?wait=` (at most 20 seconds, under the
+limit of the proxies in between). While nothing changes the server holds the request; each time
+the daemon publishes, or a transcript grows, it looks again and answers. So a change shows
+within about half a second, which is how often the daemon publishes, instead of at the next poll.
+
+The list's `version` leaves out the idle times and the terminal tails, which move on their own;
+the app asks for the whole list once a minute so the ages on the cards move too. At most 16
+requests are held at once, and the ones past that are answered straight away. A phone
+disconnected while its request was held gets 401.
+
+The app gives a request that is not held 8 seconds, and drops whatever was in flight when it
+comes back to the front, because iOS freezes a web app in the background with its request half
+done. After two failures in a row it says what to look at: the phone has no internet, the
+computer does not answer, or the computer answers and Hangar does not. With a Hangar from before
+`?wait=`, it asks every 1.5 to 5 seconds instead.
+
+## What keeps it quick
+
+- **Compressed answers.** Text of 1 KB or more goes as gzip to whoever sends `Accept-Encoding`.
+  Pictures, videos and parts of a file go as they are.
+- **The list opens from the phone.** The last list is stored without the terminals' text, drawn at
+  once, and corrected when Hangar answers. Disconnecting the server erases it.
+- **The app opens from the phone.** The service worker (`apps/mobile/public/sw.js`) keeps the page
+  and every bundle listed in `shell.json`, which `npm run export:web` writes. Opening the app does
+  not wait for the VPN or the computer. It then looks for a new version, keeps it only once all of
+  it arrived, and reloads if that took under 4 seconds; otherwise the next opening shows it.
+- **Pictures come at the size they are drawn.** `&w=` on a picture's address asks for a copy at
+  most 480 or 1600 pixels wide (`crates/hangar-core/src/thumbs.rs`), made once and kept in up to
+  48 MB of memory. "Abrir original" still gets the file itself.
+- **A picture, video or PDF is downloaded once.** Each goes with an `ETag`, so the phone asks if its
+  copy is still good and gets a 304. With `&v=`, the file's time from the evidence list, it does
+  not even ask for 30 days. A file already listed is served without reading the transcript again.
+- **Conversations stay in memory.** The last 12 open with nothing to wait for, and the ones that
+  need him are read before he opens them. Only the end is drawn first; what is above comes after.
+- **Only what changed is drawn.** `src/lib/keep.ts` keeps the object of every session that looks
+  the same, and the text being typed lives outside the screens (`src/state/draft.ts`).
+
+## The app's screens
+
+**Upright**, one thing at a time. The list has the view's name on top, four lights that count and
+filter (needs you, working, unread, done), and a floating bar to ask for something new. A session
+that asks a numbered question shows it on its card with the answers as buttons. Inside a session
+the title takes one 22 px line and the four tabs (Chat, Cambios, Evidencia, Detalles) one 42 px
+row, and the message box is one line that grows; quick requests, photos, files and commands are
+all behind its `+`. With the keyboard open the tabs row goes too.
+
+**Turned sideways**, from 640 px wide, two things at a time. The list sits beside the last
+conversation he opened. A session full screen has its tabs as a 52 px strip of icons on the left,
+and Cambios, Evidencia or Detalles open beside the conversation, so a line of code can be
+commented while reading. iOS reports the camera's margin on both sides;
+`src/platform/notch.web.ts` reads which side it is on and gives the other one back.
+`src/state/layout.ts` is the only place that decides all this.
+
+- **Cambios:** the pull request with its checks and review, then each file with its lines. A tap
+  on a line writes a comment, and the comments go to the agent as one message naming each file,
+  line and its code. The circle marks a file as seen until its line counts change. "Integrar"
+  asks the agent to merge; the phone never merges by itself.
+- **Evidencia:** `evidence.rs` lists the files the agent named in its messages that exist and were
+  written after the conversation started. The server serves only those, checked by their first
+  bytes. The documents are the Markdown files the branch changed.
+- **Chat:** a `hangar` block (options, figures, charts, steps, a flow) is drawn, as on the desktop
+  (`src/lib/blocks.ts`). What the agent says about a background task that ended folds to one line,
+  unless it is a long last word, which is the report he waits for. The captures and the pull
+  request are cards at the end.
+- **Session cards:** tall by default, with all the session says, its pull request and the context
+  used. "Tarjetas altas" in the view's menu makes them short.
+- **Subagentes:** a line on the list, on a session's card and over its conversation says how many
+  subagents work, since when, and how many wrote nothing for 15 minutes. A tap lists them with
+  what each one does now, and the ones that ended in the last twelve hours. A quiet one may be on
+  a long command, so the app says how long it has been and does not call it stuck.
+  `hangar_chat::crew` decides who works: one whose session started again after its last line does
+  not, although Claude Code never wrote that it ended.
+- **Detalles:** context used, project, branch, model, terminal, files and commits.
+
+`choices.rs` reads the question off the end of the terminal, a numbered menu with its pointer.
+Answering sends the digit only while the same question is still on screen.
+
+An older `hangard` does not send some of this. The app then leaves out the answers, counts and
+checks, shows the pictures the messages name as evidence, and leaves the first message of a new
+session in its box to be sent with one tap.
+
 ## How it stays out of the main thread
 
-The server runs on its own thread and shares exactly two things with the window, both behind a
-mutex: a snapshot of the sessions, which the window publishes on every refresh, and a queue of
-actions the phone asked for, which the 500 ms tick drains. An action is a message to type or an
-unread mark to set; the server thread owns no pane and never touches a widget. So a request never waits for the window,
-and the thread answering it never touches a widget.
+The server runs on its own thread and shares two things with `hangard`, both behind a mutex: a
+snapshot of the sessions, published on every refresh, and a queue of actions the phone asked
+for, which the 500 ms tick drains. An action is a message to type or an unread mark to set. So a
+request never waits for the tick.
+
+What cannot wait for the tick goes through the `Terminals` trait of
+`crates/hangar-core/src/phone.rs`: reading a running terminal's screen and writing into it.
+`hangard` implements it over its own terminals (`Running` in `crates/hangard/src/phone.rs`).
 
 A conversation is read straight off disk by that thread, from the transcript Claude Code writes
 (see `src/chat.rs`). The snapshot deliberately does not say where that file is: finding it can
@@ -201,6 +307,12 @@ until the agent takes the terminal, what is there is a bash prompt, and a messag
 bash prompt would be run as a command.
 
 ## The list
+
+The app in `apps/mobile` opens on `Mi escritorio`: the window's sidebar as it is now, with its
+filters, headings, order and pinned sessions. The daemon builds it, and each saved view, with the
+same functions the window uses (`view::arranged`), so the phone holds no copy of the rules. The
+one difference is that the window waits to reorder while the pointer is on its list. The title
+lists every view with its count. The rest of this section is the embedded page.
 
 The page opens on `atención`, the first chip: the work he has in hand, in the same three tiers
 the sidebar uses, with the reason on each card instead of the state. The window decides what is
@@ -239,7 +351,8 @@ picture an agent took all arrive the same way, as a path in what was said.
 
 **A message is read from where it begins.** Opening a conversation stops the scroll at the first
 line of the last message, not at its end, and a message that arrives while he is at the bottom
-does the same. After a message of his own the end is the place, because his are short.
+does the same. The app also remembers where he was reading in each conversation: when he left
+before the end, it opens there. After a message of his own the end is the place, because his are short.
 
 **What he sends shows at once.** The bubble appears the moment he taps send, marked `enviando…`,
 then `enviado`, and the transcript's copy replaces it when it arrives, matched by its first
@@ -271,15 +384,27 @@ above the path in the same message.
 base64, keeps a cleaned version of its own name under
 `~/.local/state/hangar/phone-uploads/`, and the agent is told where it is. The command list is
 read from disk on every tap: Claude Code's own commands, the skills in `~/.claude/skills` and
-`~/.claude-work/skills`, the commands in their `commands/` folders, and whatever the worktree's
-own `.claude` holds. Tapping one writes it into the box, so it is sent like anything else.
+in every other account's folder (`~/.claude-work/skills`), the commands in their
+`commands/` folders, and whatever the worktree's own `.claude` holds. Tapping one writes it
+into the box, so it is sent like anything else.
 
-`🎤` dictates into the box where the phone's browser supports it, which on Android it does.
+`🎤` dictates into the box, with a bar that shows it listens and buttons to finish or cancel. The
+browser's own recognition writes the words as he says them. An app on an iPhone's home screen
+records instead, up to 3 minutes, and the computer's dictation engine (`docs/voice.md`) turns
+the recording into text; so does any browser whose recognition is missing or refuses.
 Audio is not sent to the agent: Claude Code reads text and images, so what the microphone hears
 becomes text in the box, and a recording can still be sent as a file.
 
 A run of turns where the agent only ran tools is folded into one line, because on a phone
 twenty of them bury what was actually said.
+
+## The iPhone's screen
+
+Installed on the home screen, an iPhone reports a page height that stops short of the bottom
+edge, so `public/index.html` sizes the app with `100vh` there and `100dvh` in the browser. The
+keyboard covers a web page without resizing it; `src/platform/viewport.web.ts` gives the app the
+height that is left, so the message box stays above it. Icons are the window's own font,
+`assets/fonts/Lucide.ttf`, drawn in one colour by `src/components/Icon.tsx`.
 
 ## Space on a phone
 
@@ -369,6 +494,46 @@ window makes the folder under its own chats folder, so the phone never names a p
 name is refused at once with 409. Chats are published apart from the worktrees, so
 `POST /api/sessions` and `POST /api/worktrees` refuse a chat folder as they refuse any other path.
 
+## "Mi computadora"
+
+The first row of the list, above every group. It is one agent in his home folder, for what has no
+project: finding a file, seeing what fills the disk, changing a setting. The first tap asks what
+he needs, with examples; from then on the row is that session, and its messages, questions and
+permissions work as in any other. Its id is `phone.computer` in `config.json`; closing the session
+makes the next tap open a new one.
+
+His first message carries a line asking the agent to write the whole path of a file he asks for,
+because that is what makes a file downloadable. In any session, a file that exists and that an
+agent's message names by its whole path shows at the end of the conversation while that is the
+last answer, and in `Evidencia` afterwards. A tap brings it and opens the phone's share sheet, to
+save it or send it on. When bringing it takes longer than iOS lets a tap last, the row says so
+and a second tap opens the sheet.
+
+What never goes out, whoever names it: `.env` files, keys and certificates, the credential files
+of common tools and browsers, anything inside `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube` or
+`.docker`, and Hangar's own settings (`holds_secrets` in `crates/hangar-core/src/phone.rs`). The
+same list guards the file viewer. Searching by name and by text is off in this session: it would
+read the whole home folder, and the agent does it better.
+
+## Controlling the agent
+
+`Controlar al agente`, in a session's `⋯` and in the composer's `＋`, opens a sheet with what the
+agent runs with. While it works, the composer's send button is a stop button until he writes.
+
+- **Stop** sends Escape, the same as in the terminal.
+- **Model and effort** send `/model opus` or `/effort high` as a message. Claude Code answers in
+  the conversation.
+- **Permissions** shows the mode its status line names and lights it. Claude Code has no command
+  for it, only Shift+Tab, which goes to the next one. `hangard` presses it and reads the screen
+  until the line says the chosen mode, so the agent passes through the ones in between for about
+  a tenth of a second each. It presses nothing while that line is covered: on a question,
+  Shift+Tab is an answer (`crates/hangar-core/src/permission_mode.rs`). A mode the agent never
+  shows, such as `Sin permisos` in one started without it, is refused with the mode it had.
+- **Fork** opens a session with a copy of the conversation, as the desktop does.
+- **Another account** starts a new conversation in the same folder, because Claude Code does not
+  resume a conversation of one account on another. The accounts are those of
+  `~/.claude-accounts.json`.
+
 ## Which Claude account
 
 Nothing changes from the desktop: Hangar unsets every inherited `CLAUDE_*` marker before starting
@@ -406,22 +571,57 @@ Code came up in that worktree.
 ## The terminal
 
 `Terminal`, from a conversation or from a card's `⋯`, shows the session's terminal as it is
-drawn: nothing filtered, the frames and the blank lines included, 120 lines at first and up to
-400 with `más líneas`. The same ten keys sit under it, so a prompt is answered from there. The
-view follows the bottom while it is already at the bottom, and stays put when it is not, so
-reading something further up is not fought over by the poll.
+drawn, with its colours and its cursor: nothing filtered, 200 rows at first and up to 600 with
+`más líneas`. The same ten keys sit under it, so a prompt is answered from there. The view
+follows the bottom while it is already there, and stays put when he scrolled up to read.
 
-Only the window can read a terminal, so this cannot be answered by the server alone. Asking for
-one writes down which session the phone is reading; the window reads exactly that one on its
-500 ms tick and publishes the text; the next poll picks it up. So the first call after opening
-comes back `ready: false` with nothing in it, which is what the "esperando a la ventana" line
-says. The interest expires fifteen seconds after the last request, so a phone left on another
-screen stops costing a screenful of text twice a second, and a terminal nobody is looking at
-costs nothing at all.
+It is live. The phone keeps one request open (`?wait=`), and the server's thread looks every
+50 ms at when the program last wrote. It reads the grid only after it wrote, so a terminal that
+is still costs next to nothing, and one nobody looks at costs nothing. The rows travel as runs
+of text with a colour (`crates/hangar-core/src/terminal/drawn.rs`), not as the program's bytes,
+so the phone needs no terminal of its own.
+
+**Typing.** With Face ID on (next section), a box sends a line with Enter or without it, and the
+keys a phone lacks join the row: `^D`, `^Z`, `^L`, `^R` and the pages. `Abrir una terminal
+en esta carpeta`, in a session's `⋯`, and `Solo una terminal`, in a new request, open an empty
+terminal, which takes the width of the phone while no window has it open. An agent's terminal
+keeps the computer's size, because its program would redraw for both.
+
+Messages, files and keys sent to an empty terminal need the open lock as well, since its shell runs
+whatever it gets.
+
+`GET /api/sessions/:id/screen` is the older way, plain text published by the 500 ms tick, and the
+embedded page still uses it.
 
 This is separate from the few lines a conversation shows under `la terminal, ahora mismo`: those
 are filtered down to what is worth reading and only appear when there is no transcript or the
 session is asking for him.
+
+## Face ID
+
+`Pedir Face ID para abrir Hangar`, in Settings, closes the app to whoever holds the phone. It
+asks when the app opens and when it comes back after 5 minutes away. A fingerprint or the phone's
+own code serves too: the phone decides how it recognises him.
+
+- **How it is checked.** The browser (WebAuthn) makes a key pair that stays in the phone, and
+  Hangar keeps the public half in the device's record, `lock` in `config.json`. To open, the
+  phone signs a random challenge of the server's, which it only does after recognising him. The
+  server checks the signature, the address and that the person was recognised
+  (`crates/hangar-core/src/unlock.rs`), and answers with a word that goes with every request
+  after that, in `X-Hangar-Unlock` or `?u=` for a picture. Until then that phone's token gets
+  423 on every route but the lock's own, so taking the token out of the phone is not enough.
+- **How long it lasts.** At most 12 hours, only in the server's memory: restarting `hangard` asks
+  again.
+- **What it needs.** A phone paired with a code, not the old `?t=` link, and an https address,
+  which Tailscale gives. The key works only for the address it was made at.
+- **Why typing needs it.** A free line in a terminal is as much as sitting at the computer. The
+  ten fixed keys and the messages to an agent do not need it.
+- **If it is lost.** Disconnect the phone from the computer, or from its own lock screen, and
+  pair it again.
+
+It does not protect against somebody who already took the token of a phone that has no lock: they
+could turn one on with a key of their own. Disconnecting the phone ends that. Notices still show
+on the phone's lock screen; iOS has its own setting to hide them.
 
 ## Notices
 
@@ -431,10 +631,30 @@ one opens that conversation, and the two buttons mark them all read or empty the
 window applies on its next tick. The unread count rides on the session list, so the bell is live
 without polling a second route.
 
-Inside that panel, `avisos del teléfono` asks the phone for permission once. From then on, a
-session turning to `te necesita` while the page is running buzzes the phone, and the installed
-app carries a badge with how many need him or are unread. A tap on the notice opens that
-conversation. This is the phone noticing, not the laptop pushing: real push is the task below.
+While the app is open, a session turning to `te necesita` buzzes and beeps, and the installed
+app's icon carries how many need him or are unread. Settings turns that off.
+
+### With the app closed
+
+`Avisame cuando un agente me necesita, aunque la app esté cerrada`, in Settings, sends the same
+notice to a phone whose app is not running. A second switch adds the agents that finish, and a
+button sends one to try it. On an iPhone it needs iOS 16.4 or later and the app added to the home
+screen, because Safari gives web pages no notices otherwise; Settings says so when it is missing.
+
+- **How it travels.** The phone's browser hands Hangar an address at its maker's push service
+  (Apple, Google, Mozilla or Microsoft) with two keys. `hangard` encrypts each notice for that
+  phone (RFC 8291) and signs it with a key of its own (VAPID), then hands it to the service with
+  the system's `curl`. The service sees that a notice went by, never what it says
+  (`crates/hangar-core/src/push.rs`).
+- **Where it may go.** Only to those four services, over https. A phone cannot make the computer
+  call any other address.
+- **When it is not sent.** A notice waits 8 seconds. It is dropped when the session no longer
+  needs him by then, or when he opened it on the computer. With "No molestar" on, none is sent.
+  It is sent even with the app open: iOS freezes the app without telling anybody.
+- **What a tap does.** It opens that session. The payload is the declarative one iOS 18.4 draws
+  without running the app's code; `public/sw.js` draws it on every other browser.
+- **Where it is kept.** `phone.push_key` and `phone.push` in `config.json`. Disconnecting a phone
+  removes its subscription, and so does a push service that says the address is dead.
 
 ## What the desktop still has and this does not
 
@@ -449,10 +669,3 @@ changes and commits.
 
 The desktop has no branch switcher either, so there is nothing to carry over: both sides create
 a worktree on a new branch instead.
-
-## What is not there yet
-
-Push while the app is closed. The page buzzes the phone when it is running, foreground or
-background, but a page the phone has frozen cannot notice anything. That needs a web push
-subscription, a VAPID key pair and the encryption that goes with it, and it is the next task in
-`odd/tasks/phone-client.md`.

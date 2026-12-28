@@ -6,10 +6,11 @@ use hangar_core::status::State;
 use hangar_proto::SessionInfo;
 use iced::widget::pane_grid::{self, PaneGrid};
 use iced::widget::{
-    Space, button, canvas, column, container, mouse_area, opaque, row, rule, stack, text, tooltip,
+    Space, button, column, container, mouse_area, opaque, row, rule, stack, text, tooltip,
 };
 use iced::{Background, Border, Color, Element, Length};
 
+use super::header_menu::Group;
 use super::{App, FilterChange, Link, Message, Overlay, UI_STRONG, available, color, state_color};
 use crate::cards::{self, Card};
 use crate::controls;
@@ -40,6 +41,7 @@ pub fn fill(c: Color) -> Option<Background> {
 impl App {
     pub(super) fn view(&self) -> Element<'_, Message> {
         let started = super::frame_log().then(std::time::Instant::now);
+        self.views.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let view = self.view_built();
         if let Some(line) =
             started.and_then(|s| super::slow_frame("view", "the window", s.elapsed()))
@@ -52,7 +54,9 @@ impl App {
     fn view_built(&self) -> Element<'_, Message> {
         let p = &self.palette;
         // The viewer's body marks it again when it draws the page's place.
-        self.artifacts.web.begin_frame();
+        let zoom = self.scale_factor();
+        self.artifacts.web.begin_frame(zoom);
+        self.present_web.begin_frame(zoom);
         // Panel mode: the session list alone, at its own width.
         let middle = if self.panel.is_some() {
             row![self.sidebar_view()]
@@ -108,13 +112,13 @@ impl App {
         if let Some(menu) = self.menu_view() {
             layers.push(menu);
         }
-        if let Some(menu) = self.tab_menu_view() {
-            layers.push(menu);
-        }
         if let Some(menu) = self.views_menu_view() {
             layers.push(menu);
         }
         if let Some(menu) = self.plus_menu_view() {
+            layers.push(menu);
+        }
+        if let Some(menu) = self.header_menu_view() {
             layers.push(menu);
         }
         if let Some(menu) = self.term_menu_view() {
@@ -145,8 +149,17 @@ impl App {
         if let Some(bell) = self.bell_view() {
             layers.push(bell);
         }
+        // Over the window and the viewer, under the boxes: Ctrl+K still opens over it.
+        let presenting = match self.present_view() {
+            Some(presentation) => {
+                layers.push(presentation);
+                Some(layers.len())
+            }
+            None => None,
+        };
         match &self.overlay {
             Overlay::Palette { .. } => layers.push(self.palette_view()),
+            Overlay::Projects { .. } => layers.push(self.projects_view()),
             Overlay::Prompt { .. } => layers.push(self.prompt_view()),
             Overlay::Picker { .. } => layers.push(self.picker_view()),
             Overlay::Worktree(_) => layers.push(self.worktree_view()),
@@ -171,8 +184,12 @@ impl App {
         // viewer itself hides it, or the layer would be drawn under it.
         let covering = layers.len() - 1 - usize::from(holds_viewer);
         self.artifacts.web.end_frame(covering > 0);
+        // The slide's page hides under any layer drawn after the presentation.
+        self.present_web.end_frame(presenting.is_some_and(|above| layers.len() > above));
         // Drawn after every layer, the viewer's tab included, so the page settles last.
         let settle = super::artifacts::web::Settle { web: &self.artifacts.web };
+        layers.push(iced::widget::canvas(settle).width(Length::Fill).height(Length::Fill).into());
+        let settle = super::artifacts::web::Settle { web: &self.present_web };
         layers.push(iced::widget::canvas(settle).width(Length::Fill).height(Length::Fill).into());
         layers.push(crate::gpu_errors::guard());
         stack(layers).into()
@@ -369,6 +386,15 @@ impl App {
                 self.focused().is_some_and(|id| self.view_of(id) == super::panes::View::Artifacts),
                 Some(Action::Artifacts)
             ),
+            icon(
+                Icon::PullRequest,
+                tip("Pull requests: los de todas las sesiones, con filtros (Ctrl+. y)"),
+                self.prs_filter.all
+                    && self
+                        .focused()
+                        .is_some_and(|id| self.view_of(id) == super::panes::View::PullRequests),
+                Some(Action::AllPrs)
+            ),
             Space::new().height(Length::Fill),
             icon(
                 Icon::Sliders,
@@ -515,8 +541,13 @@ impl App {
         } else {
             match view {
                 super::panes::View::Terminal => self.terminal(Surface::Pane(pane), &session.id),
+                // Beside a presentation the chat is drawn there, and one box takes the keys.
+                super::panes::View::Chat if self.present_chat_of() == Some(session.id.as_str()) => {
+                    Space::new().into()
+                }
                 super::panes::View::Chat => self.chat_view(&session.id),
                 super::panes::View::Artifacts => self.documents_page(&session.id),
+                super::panes::View::PullRequests => self.prs_page(&session.id),
                 view => match (pane == self.focus, view.page()) {
                     (false, Some(page)) => self.code_page(&session.id, page),
                     _ => self.code_view(&session.id),
@@ -554,10 +585,18 @@ impl App {
         );
         let mut line = row![].spacing(8).align_y(iced::Alignment::Center);
         line = match chat {
-            Some(chat) => line
-                .push(container(chat.chips).width(Length::Fill).clip(true))
-                .push(chat.nav)
-                .push(chat.folds),
+            Some(chat) => {
+                let wide = self.chat_rails_fit(id, chat.pane_width);
+                line.push(container(chat.chips).width(Length::Fill).clip(true)).push(
+                    self.header_menu_button(
+                        id,
+                        self.focus,
+                        super::header_menu::Group::Chat { wide },
+                        Icon::Message,
+                        "Conversación: moverse, plegar, medios y subagentes",
+                    ),
+                )
+            }
             None => line.push(Space::new().width(Length::Fill)),
         };
         container(line.push(leave))
@@ -656,7 +695,7 @@ Doble clic para renombrar (Ctrl+Shift+R)",
                 }
             };
             let tab = iced::widget::mouse_area(tab)
-                .on_right_press(Message::TabMenu(Some(id.clone())))
+                .on_right_press(Message::TabMenu(id.clone()))
                 .on_middle_press(Message::CloseAsk(id.clone()));
             tabs = tabs.push(hover_tip(tab, tip_box_owned(tip, p), tooltip::Position::Bottom));
             if id == session.id && !viewer_shown {
@@ -711,8 +750,8 @@ Doble clic para renombrar (Ctrl+Shift+R)",
     /// The session's header, laid out for the pane's width. The title is not repeated: the
     /// session's tab names it. Below [`super::panes::MEDIUM_WIDTH`] the folder goes, below
     /// [`super::panes::COMPACT_WIDTH`] the branch goes too and the buttons fold into "⋯", which
-    /// opens them on a second row. In the conversation (`chat`) its chips and buttons join this
-    /// row, and the session's buttons fold into "⋯" below [`super::panes::FULL_HEADER_WIDTH`].
+    /// opens them on a second row. In the conversation (`chat`) its chips join this row and its
+    /// buttons wait in the "Conversación" menu, beside the "Código" and "Vista" menus.
     fn pane_header<'a>(
         &'a self,
         card: &Card,
@@ -724,27 +763,6 @@ Doble clic para renombrar (Ctrl+Shift+R)",
         let p = &self.palette;
         let narrow = width < super::panes::COMPACT_WIDTH;
         let medium = width < super::panes::MEDIUM_WIDTH;
-        let folder = card.folder.clone();
-        let programs = hangar_core::platform::outside_programs(hangar_core::platform::Os::CURRENT);
-        let open = |index: usize, glyph: Icon, tip: &'static str| -> Element<'a, Message> {
-            let (_, program, args) = programs[index];
-            let folder = folder.clone();
-            let message = Message::External(program, args, folder);
-            hover_tip(
-                icon_flat(glyph, Some(message), p),
-                tip_box(tip, p),
-                tooltip::Position::Bottom,
-            )
-            .into()
-        };
-        let code = |glyph: Icon, action: Action, tip: &'static str| -> Element<'a, Message> {
-            hover_tip(
-                icon_flat(glyph, Some(Message::Run(action)), p),
-                tip_box(tip, p),
-                tooltip::Position::Bottom,
-            )
-            .into()
-        };
         // The conversation and the code view want the room: one short row, with the branch
         // and the folder moved into the project's tooltip.
         let compact = self.mode_of(&session.id) != super::modes::Mode::Terminal || medium;
@@ -778,12 +796,17 @@ Doble clic para renombrar (Ctrl+Shift+R)",
         };
         header =
             header.push(hover_tip(place, tip_box_owned(place_tip, p), tooltip::Position::Bottom));
-        let folds = match chat {
+        let chat_menu = match chat {
             Some(chat) => {
-                header = header
-                    .push(container(chat.chips).width(Length::Fill).clip(true))
-                    .push(chat.nav);
-                Some(chat.folds)
+                header = header.push(container(chat.chips).width(Length::Fill).clip(true));
+                let wide = self.chat_rails_fit(&session.id, chat.pane_width);
+                Some(self.header_menu_button(
+                    &session.id,
+                    pane,
+                    Group::Chat { wide },
+                    Icon::Message,
+                    "Conversación: moverse, plegar, medios y subagentes",
+                ))
             }
             None if compact => {
                 header = header.push(Space::new().width(Length::Fill));
@@ -819,85 +842,40 @@ Doble clic para renombrar (Ctrl+Shift+R)",
                 None
             }
         };
-        // Folded: below the compact width everything, in the conversation below the full
-        // width everything but the Chat | Terminal switch.
-        let fold = narrow || (folds.is_some() && width < super::panes::FULL_HEADER_WIDTH);
-        let switch_inline = !narrow;
-        let mut buttons = row![
-            self.layout_buttons(pane),
-            code(Icon::FolderTree, Action::Tree, "Ver el árbol de archivos (Ctrl+Shift+B)"),
-            open(0, Icon::Code, "Abrir esta sesión en VS Code (Ctrl+Shift+E)"),
-            open(1, Icon::FolderOpen, "Abrir la carpeta de esta sesión"),
-        ]
-        .spacing(2)
-        .align_y(iced::Alignment::Center);
-        if !(fold && switch_inline) {
-            buttons = buttons.push(self.mode_switch(&session.id));
+        // Folded: below the compact width every button but the pane's own goes behind "⋯".
+        let fold = narrow;
+        let mut buttons =
+            row![self.prs_button(&session.id, pane)].spacing(2).align_y(iced::Alignment::Center);
+        if let Some(menu) = chat_menu {
+            buttons = buttons.push(menu);
         }
-        let mut buttons = buttons
-            .push(code(
-                Icon::Diff,
-                Action::Changes,
-                "Cambios: lo que todavía no está commiteado (Ctrl+Shift+D)",
-            ))
-            .push(code(
-                Icon::History,
-                Action::Commits,
-                "Commits: el historial de esta rama (Ctrl+Shift+L)",
-            ))
-            .push(code(
+        let buttons = buttons
+            .push(self.header_menu_button(
+                &session.id,
+                pane,
+                Group::Code,
                 Icon::Branch,
-                Action::Branch,
-                "Rama: todo lo que cambia, como en un pull request (Ctrl+Shift+K)",
+                "Código: archivos, cambios, commits, rama y abrir afuera",
             ))
-            .push(code(
-                Icon::Search,
-                Action::SearchFiles,
-                "Buscar en todos los archivos (Ctrl+. b)",
-            ))
-            .push(code(
-                Icon::FileText,
-                Action::Artifacts,
-                "Artifacts: los artifacts y documentos de esta sesión, formateados (Ctrl+. a)",
-            ))
-            .push(hover_tip(
-                container(icon_flat(
-                    Icon::Globe,
-                    Some(Message::Browser(super::browser_view::Msg::Toggle(session.id.clone()))),
-                    p,
-                ))
-                .id(iced::widget::Id::from(format!("browser-toggle-{}", session.id))),
-                tip_box("Navegador: ver en vivo el navegador que maneja esta sesión (Ctrl+. v)", p),
-                tooltip::Position::Bottom,
-            ))
-            .push(code(
-                Icon::Focus,
-                Action::FocusMode,
-                "Modo enfoque: solo esta sesión (Ctrl+Shift+Z)",
+            .push(self.header_menu_button(
+                &session.id,
+                pane,
+                Group::View,
+                Icon::Columns,
+                "Vista: dividir, fijar, enfoque, artifacts y navegador",
             ));
-        if let Some(folds) = folds {
-            buttons = buttons.push(folds);
-        }
+        let buttons = buttons.push(self.mode_switch(&session.id));
         let more_open = fold && self.layout.more == Some(pane);
         let (header, folded) = match fold {
             false => (header.push(buttons), None),
-            true => {
-                if switch_inline {
-                    header = header.push(self.mode_switch(&session.id));
-                }
-                (
-                    header.push(hover_tip(
-                        icon_flat(
-                            Icon::More,
-                            Some(Message::Views(super::panes::Msg::More(pane))),
-                            p,
-                        ),
-                        tip_box("Los botones de la sesión", p),
-                        tooltip::Position::Bottom,
-                    )),
-                    more_open.then_some(buttons),
-                )
-            }
+            true => (
+                header.push(hover_tip(
+                    icon_flat(Icon::More, Some(Message::Views(super::panes::Msg::More(pane))), p),
+                    tip_box("Los botones de la sesión", p),
+                    tooltip::Position::Bottom,
+                )),
+                more_open.then_some(buttons),
+            ),
         };
         // Outside the folded buttons, so any pane can send its tab beside it.
         let header = header.push(self.beside_button(pane));
@@ -946,6 +924,12 @@ Doble clic para renombrar (Ctrl+Shift+R)",
         if surface == Surface::Preview && attached.screen.untouched() {
             return centered(text("Conectando con la sesión…").color(color(p.text.secondary)));
         }
+        // Output that arrived while no view drew this grid woke nothing: ask for its frame.
+        if attached.screen.drawn_again()
+            && let Some(super::Handle(_, wake)) = &self.handle
+        {
+            let _ = wake.send(());
+        }
         let view = TerminalView {
             pane: surface,
             view: &attached.view,
@@ -975,12 +959,11 @@ Doble clic para renombrar (Ctrl+Shift+R)",
                 iced::Size::new(c.width.max(1) as f32 * m.cell_w, m.cell_h),
             )
         });
-        let canvas: Element<'_, Message> =
-            canvas(view).width(Length::Fill).height(Length::Fill).into();
+        let grid: Element<'_, Message> = crate::terminal_view::terminal(view);
         let typed = id.to_string();
         // One shape whatever is drawn over the grid: a tree that changed shape would drop the
-        // canvas's state (the button held, Ctrl, the grid size) in the middle of a gesture.
-        let surface = crate::app::terminal::ime::Ime::new(canvas, ime_at, move |text| {
+        // grid's state (the button held, Ctrl, the grid size) in the middle of a gesture.
+        let surface = crate::app::terminal::ime::Ime::new(grid, ime_at, move |text| {
             Message::ImeCommit(typed.clone(), text)
         });
         let mut layers = iced::widget::Stack::new().push(surface);

@@ -64,6 +64,15 @@ Much of the interface is still in Spanish, so the labels quoted below are the on
   ocultos"; a click on it shows every project again. **"Chats libres"**, the conversations
   without a folder, is one more project there, so the list can show only them or everything but
   them. The hidden projects are kept with the filters and with a saved view (`hide_projects`).
+  The project filter takes several projects at once: a click on a project adds it to the ones
+  shown and a second click takes it out. The first chosen project is saved as `project` and the
+  others as `more_projects`, with the filters and with a saved view. The list fits a dozen
+  projects before it scrolls. Two `Ctrl+K` entries reach the filters from the keyboard.
+  **"Filtrar por proyecto"** lists the projects with a search box: Enter or a click shows that
+  project alone, Tab adds it to the ones shown or takes it out, and no other filter changes.
+  **"Abrir panel de filtros"** opens the options with the keyboard on their first control: `↑`
+  and `↓` change row, Tab and Shift+Tab go to the next and the previous control, Enter does what
+  a click does, typing searches the projects and Esc closes.
   The options also filter by pull request (`abierto`, `borrador`, `integrado`,
   `cerrado` or `sin PR`, kept with a saved view and set from a terminal with `hangar filter --pr
   open|draft|merged|closed|none`), each saved view has `↑` and `↓` to change its
@@ -94,6 +103,19 @@ Much of the interface is still in Spanish, so the labels quoted below are the on
   away; Enter does the same with the project already chosen, which is the one the current
   session belongs to. The branch name is optional; an empty one becomes a dated name. "+ agregar proyecto"
   adds a repo without losing the dialog.
+- **Choose the Claude account of any new session:** when `~/.claude-accounts.json` names two
+  or more accounts, "Nueva sesión", "+ worktree" and the branch box of the picker show the same
+  "Cuenta" chips as a free chat. The lit chip is the account the folder rules give (`byPath`,
+  then the GitHub organization, then `default`), so doing nothing opens as before. Choosing
+  another one runs the session on that account, for example a work worktree on the
+  personal account once the work account reaches its usage limit, and Hangar records it,
+  so the session wakes on that account later whatever the folder rules say. A session's menu
+  also has "Abrir con otra cuenta…": a new session in the same folder on the chosen account,
+  with a new conversation, since Claude Code will not resume a conversation of another
+  account. From the command line, `hangar new --dir <carpeta> --account <perfil>` and
+  `hangar new --project <p> --branch <b> --account <perfil>` do the same; an unknown profile is
+  refused with the list of known ones. An agent may pass only its own account, which lets it
+  open a folder whose rules give the other one; any other profile is refused as unknown.
 - **A session's conversation, outside the window:** `hangar chat` lists the sessions that have
   one and `hangar chat <id> [n]` prints the last `n` turns, read from the transcript Claude Code
   writes rather than from the terminal screen. It is the reader the phone client is built on,
@@ -106,6 +128,10 @@ Much of the interface is still in Spanish, so the labels quoted below are the on
   command or dictation, the keys that answer a terminal prompt, the worktree's files, a ripgrep
   search, editing and saving a file, and the branch's changes, commits and diffs, and starting a
   session or a whole worktree.
+  An agent's numbered question is answered with one tap from the list, the lines of a diff take
+  comments that go to the agent together, and a session's screenshots, videos and documents are
+  in one place. Turned sideways it shows two things at once: the list and a conversation, or a
+  conversation and its changes.
   The server is off in a new config: set `"phone": {"enabled": true}` in `config.json` and
   restart `hangard` to turn it on (a config saved by an earlier Hangar already has it on).
   `hangar phone` says whether it is on and prints the link, the token and the `tailscale serve`
@@ -216,7 +242,8 @@ Much of the interface is still in Spanish, so the labels quoted below are the on
   names itself in a tooltip, and a file tab's tooltip is its whole path. `Ctrl+PageDown` and `Ctrl+PageUp` walk the strip, and
   `Ctrl+W` closes the tab on screen unless that tab is a terminal, because an agent needs
   that key to delete a word.
-  - **Right-clicking a tab** closes it, the others, the ones to its right, or all of them.
+  - **Right-clicking a tab** opens the same menu as right-clicking its card in the list, and
+    its last group closes the tab, the others, the ones to its right, or all of them.
     Closing one tab happens straight away, the same as its ×. **A bulk close that would take
     a terminal asks first**, naming the agents, and offers closing only the views instead:
     closing an agent's tab ends the Claude Code running in it.
@@ -511,8 +538,9 @@ With nothing changing, hangar-next redraws only once a second while a dot in the
 once every 30 seconds otherwise. In the background its dots sit still; minimized it does not
 wake at all. Terminal output is drawn once per frame the screen shows (60 a second on a 60 Hz
 screen, 120 on a 120 Hz one; on Linux it assumes 60), at most 60 behind other windows and 4
-while minimized. It asks for the integrated GPU where a laptop has two; `WGPU_POWER_PREF=high`
-picks the discrete one. `HANGAR_FRAME_LOG=1` logs every update or view over 16 ms.
+while minimized. It draws with the high-performance GPU where a laptop has two (`WGPU_POWER_PREF=low` picks
+the integrated one), presents in mailbox mode on Windows (`ICED_PRESENT_MODE` overrides it),
+runs at above normal priority on Windows, and leaves multisampling off (`HANGAR_MSAA=1`). `HANGAR_FRAME_LOG=1` logs every update or view over 16 ms.
 [performance.md](performance.md) has the measurements and how to run them.
 
 ## The terminal in hangar-next
@@ -629,7 +657,7 @@ background strip on one row; `"cómoda"`, the default, keeps them apart.
 - **Resting on a name in code** such as `follow_poll` shows its signature and definition,
   found in the files the turn touched; a click opens it.
 - **The keyboard icon beside the box** shows the keys for the agent (Esc, Enter solo, ⇧Tab,
-  arrows, Ctrl+C). With text selected, **"Citar en la respuesta"** quotes it into the box.
+  arrows, Ctrl+C). "Responder" under an answer quotes it into the box.
   **"Enviar"** with its arrow sends what the box holds, as Enter does.
 - **The box** has its own line, about three lines tall and growing with the text; the button
   beside the keyboard makes it tall to read a long prompt. Pasted pictures show in it, larger
@@ -701,7 +729,7 @@ background strip on one row; `"cómoda"`, the default, keeps them apart.
 | `Ctrl+Shift+V`           | Paste, writing a clipboard image to a file |
 | `Shift+Enter`            | Newline instead of sending the prompt |
 | `Ctrl+B`                 | Show or hide the sidebar          |
-| `Ctrl+=` / `-` / `0`     | Bigger, smaller or default font   |
+| `Ctrl+=` / `-` / `0`     | Zoom the whole window in, out or back to 100 %, kept for the next start |
 | `F11`                    | Full screen                       |
 | `Ctrl+Shift+Z`           | Focus mode, hangar-next only      |
 

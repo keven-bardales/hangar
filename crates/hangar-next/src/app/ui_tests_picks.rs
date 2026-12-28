@@ -132,13 +132,13 @@ fn a_pinned_session_goes_to_the_top_and_stays_after_a_save() {
     app.reorder(true);
     let first = cards::ids(&app.sidebar_model());
     let last = first.last().cloned().unwrap();
-    app.menu = Some((last.clone(), Point::ORIGIN));
+    app.menu = Some(CardMenu::on_card(last.clone(), Point::ORIGIN));
     click(&mut app, "Fijar arriba");
     assert_eq!(cards::ids(&app.sidebar_model())[0], last);
     assert!(app.config.as_ref().is_some_and(|c| c.pinned.contains(&last)), "saved");
     assert!(on_screen(&app, &format!("tarea {last}")));
     assert!(on_screen(&app, crate::icons::Icon::Pin.glyph()), "the pinned card wears a pin");
-    app.menu = Some((last.clone(), Point::ORIGIN));
+    app.menu = Some(CardMenu::on_card(last.clone(), Point::ORIGIN));
     click(&mut app, "Desfijar");
     assert_eq!(cards::ids(&app.sidebar_model()), first);
 }
@@ -246,4 +246,40 @@ fn the_project_logo_sits_in_the_cards_project_chip_and_a_click_changes_it() {
         messages.iter().any(|m| matches!(m, Message::Ask(Ask::Icon(..)))),
         "a click on the logo still changes it: {messages:?}"
     );
+}
+
+#[test]
+fn an_extra_window_keeps_its_filter_to_itself() {
+    let (mut app, _) = app();
+    config(&mut app);
+    app.main_window = false;
+    let before = app.config.as_ref().map(|c| c.filters.clone());
+    let _ = app.update(Message::Filter(FilterChange::Pr("merged".into())));
+    assert_eq!(app.pr_filter, "merged");
+    assert_eq!(app.config.as_ref().map(|c| c.filters.clone()), before, "config.json untouched");
+    let kept = app.kept.filters.as_ref().expect("the window keeps it in window.json");
+    assert_eq!(kept.pr, "merged");
+    // The first window keeps saving it in config.json.
+    app.main_window = true;
+    let _ = app.update(Message::Filter(FilterChange::Pr("open".into())));
+    assert_eq!(app.config.as_ref().map(|c| c.filters.pr.as_str()), Some("open"));
+}
+
+#[test]
+fn a_window_letter_goes_on_its_title_and_only_one_letter_or_digit_is_taken() {
+    let (mut app, _) = app();
+    let _ = app.update(Message::Run(crate::keymap::Action::WindowLetter));
+    let _ = app.update(Message::PromptInput("p".into()));
+    let _ = app.update(Message::PromptSubmit);
+    assert_eq!(app.kept.badge, Some('P'));
+    assert!(app.title().starts_with("Hangar P"), "{}", app.title());
+    let _ = app.update(Message::Run(crate::keymap::Action::WindowLetter));
+    let _ = app.update(Message::PromptInput("PO".into()));
+    let _ = app.update(Message::PromptSubmit);
+    assert_eq!(app.kept.badge, Some('P'), "two letters are refused");
+    let _ = app.update(Message::Run(crate::keymap::Action::WindowLetter));
+    let _ = app.update(Message::PromptInput(String::new()));
+    let _ = app.update(Message::PromptSubmit);
+    assert_eq!(app.kept.badge, None, "empty takes it away");
+    assert!(app.title().starts_with("Hangar"));
 }

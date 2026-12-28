@@ -218,6 +218,83 @@ fn the_cards_menu_lists_the_gtk_sections_and_each_entry_does_its_part() {
     assert!(matches!(&app.overlay, Overlay::Prompt { ask: Ask::Rename(id), .. } if id == "a"));
 }
 
+/// Right-clicks the tab that names `title`, in the strip of session "a", and runs what it asked.
+fn right_click_tab(app: &mut App, title: &str) {
+    let messages: Vec<Message> = {
+        let mut ui = ui(app);
+        let strip = ui
+            .find(iced::widget::Id::new("tab-strip-a"))
+            .expect("the tab strip is on screen")
+            .bounds();
+        let title = title.to_string();
+        let at = ui
+            .find(move |c: Candidate<'_>| match c {
+                Candidate::Text { content, visible_bounds: Some(bounds), .. }
+                    if content == title && strip.contains(bounds.center()) =>
+                {
+                    Some(bounds.center())
+                }
+                _ => None,
+            })
+            .expect("the tab is in the strip");
+        ui.point_at(at);
+        let right = iced::mouse::Button::Right;
+        let _ = ui.simulate([
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(right)),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(right)),
+        ]);
+        ui.into_messages().collect()
+    };
+    run(app, messages);
+}
+
+#[test]
+fn a_right_click_on_a_tab_opens_its_cards_menu_with_the_closing_entries_after_it() {
+    let (mut app, fake) = two_tabs();
+    right_click_tab(&mut app, "tarea b");
+    assert_eq!(app.menu.as_ref().map(|m| m.id.as_str()), Some("b"), "the tab clicked, not \"a\"");
+    {
+        let mut ui = ui(&app);
+        for label in [
+            "Abrir en",
+            "Ruta del worktree",
+            "Marcar como",
+            "Borrar el worktree…",
+            "Renombrar (Ctrl+Shift+R)",
+            "Fijar arriba",
+            "Voz",
+            "Cerrar las demás (1)",
+            "Cerrar todas (2)",
+        ] {
+            assert!(ui.find(label).is_ok(), "the tab's menu offers {label:?}");
+        }
+    }
+    click(&mut app, "sin leer");
+    assert_eq!(fake.asked(), ["mark b true"], "an entry acts on the tab's session");
+    assert!(app.menu.is_none(), "and closes the menu");
+
+    right_click_tab(&mut app, "tarea b");
+    click(&mut app, "Cerrar");
+    let closed: Vec<String> = fake.said().into_iter().filter(|s| s.starts_with("close")).collect();
+    assert_eq!(closed, ["close b"]);
+    assert!(app.menu.is_none(), "closing the tab closes its menu");
+
+    let _ = app.update(Message::Menu(Some("a".into())));
+    assert!(!has(&app, "Cerrar todas"), "a card's menu has no tabs to close");
+}
+
+#[test]
+fn enter_on_a_tabs_menu_just_opened_closes_no_session() {
+    let (mut app, fake) = two_tabs();
+    terminal::NO_PROGRAMS.with(|n| n.set(true));
+    right_click_tab(&mut app, "tarea b");
+    let enter = iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter);
+    super::ui_tests::press(&mut app, enter, None, iced::keyboard::Modifiers::empty());
+    terminal::NO_PROGRAMS.with(|n| n.set(false));
+    assert!(app.menu.is_none(), "Enter ran the first entry");
+    assert!(!fake.said().iter().any(|s| s.starts_with("close")), "{:?}", fake.said());
+}
+
 #[test]
 fn a_failed_program_says_which_one_could_not_start() {
     let (mut app, _) = two_tabs();
@@ -381,7 +458,8 @@ fn the_session_header_buttons_open_their_views_and_name_their_keys() {
     );
     assert!(has(&app, "Renombrar pane"));
     app.overlay = Overlay::None;
-    click_within(&mut app, "pane-header-a", Icon::Diff.glyph());
+    let code = super::header_menu::Group::Code;
+    super::ui_tests::menu_pick(&mut app, "a", code, "Cambios sin commitear");
     assert!(app.ides.on("a"), "Cambios opens the code view's review");
 }
 
@@ -734,7 +812,7 @@ fn opciones_shows_everything_but_the_hidden_projects_or_only_the_free_chats() {
     assert!(has(&app, "runway · oculto"));
     assert!(has(&app, "Chats libres · oculto"));
 
-    let _ = app.update(Message::Filter(FilterChange::Project(Some(chats.clone()))));
+    let _ = app.update(Message::Filter(FilterChange::OnlyProject(chats.clone())));
     assert_eq!(ids(&app), ["c"], "only the free chats, even after hiding them");
     let _ = app.update(Message::Filter(FilterChange::AllProjects));
     assert_eq!(ids(&app), ["a", "b", "c", "r"]);

@@ -174,11 +174,24 @@ fn serve_client(daemon: Arc<Daemon>, stream: Stream) {
         return;
     }
     daemon.greet(client);
+    let (finding, noting) = (daemon.clone(), daemon.clone());
+    let typing = crate::typing::Typing::new(
+        move |session: &str| finding.terminal(session),
+        move |session: &str, bytes: Vec<u8>| noting.typed(client, session, &bytes),
+    );
+    let mut typing = match typing {
+        Ok(typing) => typing,
+        Err(e) => {
+            eprintln!("hangard: no thread for a client's keys: {e}");
+            daemon.drop_client(client);
+            return;
+        }
+    };
     loop {
         match read_frame::<_, ClientMessage>(&mut reader) {
             Ok(Some(Frame::Message(ClientMessage::Goodbye))) => break,
             Ok(Some(Frame::Message(message))) => handle(&daemon, client, message),
-            Ok(Some(Frame::Input { session, bytes })) => daemon.input(client, &session, bytes),
+            Ok(Some(Frame::Input { session, bytes })) => typing.key(&session, bytes),
             Ok(Some(Frame::Output { .. })) => {}
             Ok(None) => break,
             Err(e) => {
@@ -187,6 +200,7 @@ fn serve_client(daemon: Arc<Daemon>, stream: Stream) {
             }
         }
     }
+    typing.finish();
     daemon.drop_client(client);
 }
 
@@ -312,21 +326,28 @@ fn handle(daemon: &Arc<Daemon>, client: u64, message: ClientMessage) {
             done(id, daemon.wake(&session, None, Pin::Ask).map(|_| String::new()))
         }
         ClientMessage::Lid { id, on } => done(id, daemon.set_lid(on)),
-        ClientMessage::Fork { id, session } => done(id, daemon.fork(&session)),
+        ClientMessage::Fork { id, session } => {
+            done(id, daemon.fork(&session, hangar_core::ids::new_id()))
+        }
         ClientMessage::New { id, folder, name, asleep, repo, branch, chat, account, run } => {
             let elsewhere = !folder.as_os_str().is_empty();
             match (repo, branch, chat) {
                 (None, None, None) => {
-                    let pin = (!asleep).then_some(Pin::Ask);
                     let id_new = hangar_core::ids::new_id();
-                    done(id, daemon.open_running(id_new, folder, name, pin, run))
+                    let opened =
+                        crate::daemon::chosen_pin(&id_new, account.as_deref()).and_then(|pin| {
+                            let pin = (!asleep).then_some(pin);
+                            daemon.open_running(id_new, folder, name, pin, run)
+                        });
+                    done(id, opened)
                 }
                 _ if run.is_some() => done(id, Err(RUN_IN_A_FOLDER.into())),
                 (Some(repo), Some(branch), None) if !elsewhere => {
                     // `git worktree add` fetches first; the client's other requests go on.
                     let daemon = daemon.clone();
                     crate::files::background("new worktree", move || {
-                        let made = daemon.new_worktree(&repo, &branch, name, asleep);
+                        let made =
+                            daemon.new_worktree(&repo, &branch, name, account.as_deref(), asleep);
                         let (ok, message) = match made {
                             Ok(message) => (true, message),
                             Err(message) => (false, message),
@@ -446,6 +467,7 @@ fn stop(daemon: &Arc<Daemon>, client: u64, id: u64, force: bool) {
         }
         // The last frame taken may still be on its way into the socket.
         std::thread::sleep(Duration::from_millis(200));
+        crate::saves::flush(STOP_GRACE);
         std::process::exit(0);
     });
     if spawned.is_err() {

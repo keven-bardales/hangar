@@ -78,7 +78,7 @@ function Tree({ id }: { id: string }) {
             <>
               {found.files.length ? <SectionTitle text={t.files} /> : null}
               {found.files.map((file) => (
-                <Row key={'f' + file} icon="▤" title={file} onPress={() => openFile(id, file)} />
+                <Row key={'f' + file} icon="file" title={file} onPress={() => openFile(id, file)} />
               ))}
               {found.grep?.hits.length ? <SectionTitle text={t.insideFiles} /> : null}
               {(found.grep?.hits ?? []).map((hit, i) => (
@@ -108,7 +108,7 @@ function Tree({ id }: { id: string }) {
             keyExtractor={(e) => e.path}
             renderItem={({ item }) => (
               <Row
-                icon={item.dir ? '▸' : '·'}
+                icon={item.dir ? 'folder' : 'file'}
                 iconColor={item.dir ? colors.accent : undefined}
                 title={item.name + (item.dir ? '/' : '')}
                 dim={item.secret}
@@ -146,7 +146,7 @@ function Changes({ id }: { id: string }) {
       keyExtractor={(f) => f.path}
       ListHeaderComponent={found?.branch ? <SectionTitle text={t.branchDiff + ' · ' + found.branch} /> : undefined}
       renderItem={({ item }) => (
-        <Row icon={item.untracked ? '?' : item.status} title={item.path} onPress={() => openPatch(id, item)} />
+        <Row status={item.untracked ? '?' : item.status} title={item.path} onPress={() => openPatch(id, item)} />
       )}
       ListEmptyComponent={
         <Empty busy={!found && !error} text={error || (found ? found.note || t.noChanges : t.readingDiff)} />
@@ -172,7 +172,7 @@ function Commits({ id }: { id: string }) {
         keyExtractor={(f) => f.path}
         ListHeaderComponent={
           <View style={styles.pad}>
-            <Btn small label={'‹ ' + t.backToCommits} onPress={() => setOpen(null)} />
+            <Btn small icon="arrow-left" label={t.backToCommits} onPress={() => setOpen(null)} />
             <Text style={[styles.subject, { color: colors.text }]}>{open.subject}</Text>
             <Text style={{ color: colors.textSecondary, fontSize: 12 }}>
               {open.sha.slice(0, 7) + ' · ' + open.author + ' · ' + open.when}
@@ -180,7 +180,7 @@ function Commits({ id }: { id: string }) {
           </View>
         }
         renderItem={({ item }) => (
-          <Row icon={item.status} title={item.path} onPress={() => openPatch(id, item, open.sha)} />
+          <Row status={item.status} title={item.path} onPress={() => openPatch(id, item, open.sha)} />
         )}
         ListEmptyComponent={<Empty text={t.noDiff} />}
       />

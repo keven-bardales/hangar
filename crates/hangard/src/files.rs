@@ -21,6 +21,10 @@ use std::time::{Duration, Instant};
 /// How often the daemon reads the request folders.
 pub const TICK: Duration = Duration::from_millis(500);
 
+/// How often starting sessions are read for Claude Code's prompt or trust dialog: each stage
+/// of a start is seen this much after it draws, instead of up to a whole [`TICK`] later.
+pub const FOLLOW_TICK: Duration = Duration::from_millis(100);
+
 /// How often the worktrees are listed again, for each session's project and branch.
 pub const GIT_REFRESH: Duration = Duration::from_secs(4);
 
@@ -32,6 +36,10 @@ const PR_CHECK: Duration = Duration::from_secs(2);
 /// How often the Portless routes are read and their servers probed.
 const SERVERS_REFRESH: Duration = Duration::from_secs(10);
 
+/// How often each spare checkout is fetched and moved to its default branch, which bounds how
+/// old the base of a worktree made from one can be.
+const SPARE_REFRESH: Duration = Duration::from_secs(5 * 60);
+
 /// How long a session asked to close by its own agent stays, so the agent reads the answer.
 const CLOSE_GRACE: Duration = Duration::from_millis(600);
 
@@ -42,71 +50,124 @@ const TIMING_EVERY: Duration = Duration::from_secs(60);
 /// a slow step delays every client's keys and scrolls.
 const SLOW_STEP: Duration = Duration::from_millis(15);
 
-/// The time each step of the tick took since the last log.
+/// A single tick this long is logged at once with its steps, and a step that once took this
+/// long shows in the minute's line whatever its average: a stall of seconds hides in an
+/// average over a hundred quick ticks.
+const SLOW_TICK: Duration = Duration::from_secs(1);
+
+/// The time each step of the tick took since the last log. A step's name may carry a part of
+/// it after a slash (`publish/survey`), timed inside the step itself.
 #[derive(Default)]
 pub struct TickTimes {
     since: Option<Instant>,
     ticks: u32,
-    spent: Vec<(&'static str, Duration)>,
+    /// Each step's total and longest single time since the last log.
+    spent: Vec<(&'static str, Duration, Duration)>,
+    /// Each step's time in the tick under way.
+    current: Vec<(&'static str, Duration)>,
 }
 
 impl TickTimes {
-    fn add(&mut self, step: &'static str, took: Duration) {
-        match self.spent.iter_mut().find(|(name, _)| *name == step) {
+    pub(crate) fn add(&mut self, step: &'static str, took: Duration) {
+        match self.spent.iter_mut().find(|(name, ..)| *name == step) {
+            Some((_, total, peak)) => {
+                *total += took;
+                *peak = (*peak).max(took);
+            }
+            None => self.spent.push((step, took, took)),
+        }
+        match self.current.iter_mut().find(|(name, _)| *name == step) {
             Some((_, total)) => *total += took,
-            None => self.spent.push((step, took)),
+            None => self.current.push((step, took)),
         }
     }
 
+    /// Closes a tick that took `took` in all: the line to log at once when it passed
+    /// [`SLOW_TICK`], naming its steps that passed [`SLOW_STEP`], longest first.
+    pub fn end_tick(&mut self, took: Duration) -> Option<String> {
+        self.ticks += 1;
+        let mut steps = std::mem::take(&mut self.current);
+        if took < SLOW_TICK {
+            return None;
+        }
+        steps.retain(|(_, spent)| *spent >= SLOW_STEP);
+        steps.sort_by_key(|(_, spent)| std::cmp::Reverse(*spent));
+        let steps: Vec<String> =
+            steps.iter().map(|(name, spent)| format!("{name} {} ms", spent.as_millis())).collect();
+        Some(format!("hangard: one tick took {} ms: {}", took.as_millis(), steps.join(", ")))
+    }
+
     /// The log line once [`TIMING_EVERY`] has passed and some step averaged over
-    /// [`SLOW_STEP`]; the counts start over either way.
+    /// [`SLOW_STEP`] or once took [`SLOW_TICK`]; the counts start over either way.
     pub fn report(&mut self, now: Instant) -> Option<String> {
         let since = *self.since.get_or_insert(now);
         if now.duration_since(since) < TIMING_EVERY || self.ticks == 0 {
             return None;
         }
         let ticks = self.ticks;
-        let mut slow: Vec<(&str, Duration)> = self
+        let mut slow: Vec<(&str, Duration, Duration)> = self
             .spent
             .iter()
-            .map(|(name, total)| (*name, *total / ticks))
-            .filter(|(_, average)| *average >= SLOW_STEP)
+            .map(|(name, total, peak)| (*name, *total / ticks, *peak))
+            .filter(|(_, average, peak)| *average >= SLOW_STEP || *peak >= SLOW_TICK)
             .collect();
         *self = TickTimes { since: Some(now), ..TickTimes::default() };
         if slow.is_empty() {
             return None;
         }
-        slow.sort_by_key(|(_, average)| std::cmp::Reverse(*average));
+        slow.sort_by_key(|(_, average, _)| std::cmp::Reverse(*average));
         let steps: Vec<String> = slow
             .iter()
-            .map(|(name, average)| format!("{name} {} ms", average.as_millis()))
+            .map(|(name, average, peak)| {
+                format!("{name} {} ms (peak {} ms)", average.as_millis(), peak.as_millis())
+            })
             .collect();
         Some(format!("hangard: slow tick, average over {ticks} ticks: {}", steps.join(", ")))
     }
 }
 
+/// Times the consecutive parts of one step: each [`Lap::end`] records the time since the
+/// last one.
+pub(crate) struct Lap(Instant);
+
+impl Lap {
+    pub(crate) fn start() -> Lap {
+        Lap(Instant::now())
+    }
+
+    pub(crate) fn end(&mut self, times: &mut TickTimes, part: &'static str) {
+        let now = Instant::now();
+        times.add(part, now.duration_since(self.0));
+        self.0 = now;
+    }
+}
+
 /// Everything one tick does, in the window's order, timing each step into `times`.
 pub fn tick(daemon: &Arc<Daemon>, times: &mut TickTimes) {
-    let mut step = |name: &'static str, work: &mut dyn FnMut()| {
+    let began = Instant::now();
+    let step = |times: &mut TickTimes, name: &'static str, work: &mut dyn FnMut()| {
         let started = Instant::now();
         work();
         times.add(name, started.elapsed());
     };
-    step("shots", &mut || take_shots(daemon));
-    step("close requests", &mut || take_close_requests(daemon));
-    step("control requests", &mut || take_control_requests(daemon));
-    step("follows", &mut || daemon.drive_follows());
-    step("forwards", &mut || daemon.expire_forwards());
-    step("renames", &mut || take_renames_and_ids(daemon));
-    step("footers", &mut || daemon.refresh_footers());
-    step("publish", &mut || daemon.publish());
-    step("phone", &mut || {
+    step(times, "shots", &mut || take_shots(daemon));
+    step(times, "close requests", &mut || take_close_requests(daemon));
+    step(times, "control requests", &mut || take_control_requests(daemon));
+    step(times, "forwards", &mut || daemon.expire_forwards());
+    step(times, "renames", &mut || take_renames_and_ids(daemon));
+    step(times, "footers", &mut || daemon.refresh_footers());
+    let started = Instant::now();
+    daemon.publish_timed(times);
+    times.add("publish", started.elapsed());
+    step(times, "phone", &mut || {
         if let Some(phone) = daemon.phone() {
             phone.deliver(daemon);
         }
     });
-    step("code", &mut || daemon.code.maintain(daemon.code_sessions()));
-    times.ticks += 1;
+    step(times, "code", &mut || daemon.code.maintain(daemon.code_sessions()));
+    if let Some(line) = times.end_tick(began.elapsed()) {
+        eprintln!("{line}");
+    }
     if let Some(line) = times.report(Instant::now()) {
         eprintln!("{line}");
     }
@@ -488,7 +549,11 @@ pub fn caller_account(
 pub fn for_window(action: &Action) -> bool {
     matches!(
         action,
-        Action::Show { .. } | Action::Open { .. } | Action::Filter { .. } | Action::Raise { .. }
+        Action::Show { .. }
+            | Action::Open { .. }
+            | Action::Filter { .. }
+            | Action::Present { .. }
+            | Action::Raise { .. }
     )
 }
 
@@ -623,7 +688,10 @@ fn run(daemon: &Arc<Daemon>, request: Request, visible: agent::Visible) {
                                 path.display()
                             )));
                         }
-                        Ok(path) => path,
+                        Ok(path) => {
+                            refill_spare(repo, workspaces);
+                            path
+                        }
                         Err(e) => return answer(Err(format!("no pude crear el worktree: {e}"))),
                     }
                 }
@@ -678,8 +746,10 @@ fn run(daemon: &Arc<Daemon>, request: Request, visible: agent::Visible) {
             })
         }
         Action::Wake { session } => answer(agent::wake(daemon, &session)),
-        Action::DeleteView { name, project } => {
-            answer(agent::delete_view(daemon, &name, project.as_deref()))
+        Action::DeleteView { name, project, more_projects } => {
+            let named =
+                config::ViewRecord { project, more_projects, ..config::ViewRecord::default() };
+            answer(agent::delete_view(daemon, &name, &named.chosen_projects()))
         }
         Action::Outside { session, program } => answer(agent::outside(daemon, &session, &program)),
         Action::Quiet { on, until_ms } => answer(Ok(agent::quiet(daemon, on, until_ms))),
@@ -688,6 +758,7 @@ fn run(daemon: &Arc<Daemon>, request: Request, visible: agent::Visible) {
         Action::Show { .. }
         | Action::Open { .. }
         | Action::Filter { .. }
+        | Action::Present { .. }
         | Action::Raise { .. } => {}
     }
 }
@@ -735,6 +806,32 @@ fn link(daemon: &Daemon, session: &str, links: &[String]) -> Result<String, Stri
     Ok(format!("agregué a esta sesión: {}", added.join(", ")))
 }
 
+/// Makes `repo`'s next spare checkout off the caller's thread, after a worktree used one up or
+/// was made without one.
+pub fn refill_spare(repo: PathBuf, workspaces: PathBuf) {
+    background("spare", move || {
+        if let Err(e) = git::prepare_spare(&repo, &workspaces) {
+            eprintln!("hangard: no spare worktree for {}: {e:#}", repo.display());
+        }
+    });
+}
+
+/// Keeps every spare checkout on its repository's newest default branch, forever.
+pub fn keep_spares(daemon: &Arc<Daemon>) {
+    loop {
+        let (repos, workspaces) = {
+            let inner = daemon.lock();
+            (inner.config.repos.clone(), inner.config.workspaces_dir.clone())
+        };
+        for repo in repos.iter().filter(|r| git::has_spare(r, &workspaces)) {
+            if let Err(e) = git::prepare_spare(repo, &workspaces) {
+                eprintln!("hangard: the spare worktree of {} is stale: {e:#}", repo.display());
+            }
+        }
+        std::thread::sleep(SPARE_REFRESH);
+    }
+}
+
 /// Runs `work` on its own thread so the tick never waits for git.
 pub fn background(name: &str, work: impl FnOnce() + Send + 'static) {
     if let Err(e) = std::thread::Builder::new().name(format!("hangard {name}")).spawn(work) {
@@ -751,15 +848,15 @@ mod tests {
         let start = Instant::now();
         let mut times = TickTimes::default();
         assert_eq!(times.report(start), None, "the first call only starts the clock");
-        for _ in 0..4 {
-            times.add("publish", Duration::from_millis(40));
+        for took in [40, 40, 40, 80] {
+            times.add("publish", Duration::from_millis(took));
             times.add("shots", Duration::from_millis(1));
-            times.ticks += 1;
+            times.end_tick(Duration::from_millis(took + 1));
         }
         assert_eq!(times.report(start + Duration::from_secs(30)), None, "not a minute yet");
         assert_eq!(
             times.report(start + TIMING_EVERY).as_deref(),
-            Some("hangard: slow tick, average over 4 ticks: publish 40 ms")
+            Some("hangard: slow tick, average over 4 ticks: publish 50 ms (peak 80 ms)")
         );
         assert_eq!(times.ticks, 0, "the counts start over after a log");
     }
@@ -770,8 +867,41 @@ mod tests {
         let mut times = TickTimes::default();
         times.report(start);
         times.add("publish", Duration::from_millis(2));
-        times.ticks += 1;
+        assert_eq!(times.end_tick(Duration::from_millis(2)), None);
         assert_eq!(times.report(start + TIMING_EVERY), None);
+    }
+
+    #[test]
+    fn one_stalled_tick_is_logged_at_once_with_the_sub_steps_that_took_the_time() {
+        let mut times = TickTimes::default();
+        times.add("shots", Duration::from_millis(1));
+        times.add("publish/survey", Duration::from_millis(40));
+        times.add("publish/sessions.json", Duration::from_millis(9_000));
+        times.add("publish", Duration::from_millis(9_050));
+        assert_eq!(
+            times.end_tick(Duration::from_millis(9_060)).as_deref(),
+            Some(
+                "hangard: one tick took 9060 ms: publish 9050 ms, publish/sessions.json 9000 ms, \
+                 publish/survey 40 ms"
+            )
+        );
+        times.add("publish", Duration::from_millis(3));
+        assert_eq!(times.end_tick(Duration::from_millis(3)), None, "the next tick starts clean");
+    }
+
+    #[test]
+    fn a_single_stall_shows_in_the_minute_s_line_even_when_the_average_stays_low() {
+        let start = Instant::now();
+        let mut times = TickTimes::default();
+        times.report(start);
+        for took in std::iter::repeat_n(1, 119).chain([1_500]) {
+            times.add("publish", Duration::from_millis(took));
+            times.end_tick(Duration::from_millis(took));
+        }
+        assert_eq!(
+            times.report(start + TIMING_EVERY).as_deref(),
+            Some("hangard: slow tick, average over 120 ticks: publish 13 ms (peak 1500 ms)")
+        );
     }
 
     #[test]
@@ -801,6 +931,8 @@ mod tests {
         assert!(!for_window(&close), "closing a session is the daemon's own work");
         assert!(for_window(&Action::Raise { args: Vec::new() }), "a second hangar-next");
         assert!(!for_window(&Action::Unknown));
+        let present = Action::Present { deck: Default::default(), add: false, at: None };
+        assert!(for_window(&present), "a presentation is drawn by the window");
     }
 
     #[test]

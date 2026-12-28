@@ -54,6 +54,7 @@ clipboard. Those are the cases below.
 | Guessing the token from response times | The token is compared in constant time, and an empty token matches nothing | `same_token` in `phone.rs` |
 | A transcript names a served path such as `C:\...` or `../..` and the artifact copy lands outside its folder | Every served path and file name goes through `clean()`, which drops `.`, `..`, empty parts and anything with `:` | `relative`, `clean` in `crates/hangar-core/src/artifacts.rs` |
 | A transcript names `~/.ssh/id_rsa` or `.env` as an artifact file, and the copy is opened in a webview with network access | Files that look like secrets (`phone::is_secret`, `.git-credentials`, `.pypirc`, `.credentials.json`), anything inside `.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker` or `.config/gh`, compared without case, and any link that resolves to one of those are never copied | `secret` in `artifacts.rs` |
+| An agent's message names a private file so the phone's evidence list serves it | `GET /api/sessions/:id/media` serves only paths already on that session's list, and a file enters the list only when its first bytes are those of an image, a video or a PDF | `is_media` in `crates/hangar-core/src/evidence.rs`, `media_reply` in `phone.rs` |
 | A local artifact page sends what it can read to another site | Local pages get `connect-src 'self'; form-action 'self'`; they still load scripts, styles, fonts and pictures from the web, because charts and fonts come from CDNs | `serve` in `crates/hangar-view/src/lib.rs` |
 | A program, or a file an agent prints, replaces the clipboard with OSC 52 | OSC 52 writes are ignored unless `terminal.allow_clipboard_write` is `true`, which hangar-client applies to every screen when the window loads its config; reading the clipboard was never allowed | `crates/hangar-core/src/terminal/session.rs`, `Client::config_loaded` |
 | A dropped or pasted file whose name holds `$(...)`, backticks or `;` runs a command when typed into a shell | Paths are typed single-quoted for POSIX shells unless every character is plain. On Windows, where the session may run Git Bash or PowerShell, a path is double-quoted, or single-quoted when it has `$`, a backtick or `!`; one that also has a single quote, or that has a typographic quote (U+2018 to U+201E, which PowerShell reads as a quote), has no quoting both shells read literally and is not typed. A name with a control character (C0, DEL or C1) is never typed | `typed_path` in `crates/hangar-core/src/platform.rs` |
@@ -64,12 +65,19 @@ clipboard. Those are the cases below.
 | A cloned repository's `.git/config` names a program as `core.fsmonitor`, which Hangar's background `git status` and `diff` would run | Both git command builders pass `-c core.fsmonitor=false`, which wins over any repository config | `base` in `crates/hangar-core/src/git.rs`, `git` in `crates/hangar-files/src/git.rs` |
 | A connection claims a 16 MiB frame and sends a few bytes, many times over, so the daemon reserves memory for data that never comes | A frame's payload grows with the bytes that arrive, up to its declared length, instead of being allocated whole from the length prefix | `read_frame` in `crates/hangar-proto/src/lib.rs` |
 | A panic on one thread poisons a terminal's lock and takes every later reader down with it | The terminal session's locks recover a poisoned guard instead of unwrapping | `session.rs` |
+| Whoever has a phone's token types commands in an empty terminal | Typing, and messages, keys or files sent to an empty terminal, need a paired phone with its Face ID lock on and a fresh unlock; every other route of a locked phone answers 423 | `may_type`, `route` in `phone.rs`, `unlock.rs` |
+| A phone subscribes to notices with an address of this machine or its network, so `hangard` sends requests there | Only the hosts of the Apple, Google, Mozilla and Microsoft push services are taken, over HTTPS, with no port, user, fragment or `curl` pattern; redirects are not followed | `service` in `push.rs`, `post` in `speech/http.rs` |
+| An agent's message names a credential file so the phone can download it | Only files the agent's messages name are offered, never the ones `holds_secrets` knows, checked again before the file is read; paths to another machine are never looked at | `downloads` in `evidence.rs`, `download_reply` in `phone.rs` |
 
 ## Known gaps
 
+- When an agent exits and leaves its shell open, that session still counts as an agent's, so a
+  message from a phone with no lock reaches the shell. Only empty terminals ask for the lock.
 - The phone token also travels in `?t=` addresses: the link `hangar phone` prints and the
   addresses of pictures, which `<img>` cannot send a header for. The page removes `?t=` from its
   address bar as soon as it stores the token.
+- The phone keeps the pictures, videos and PDFs it showed in its browser cache for up to 30 days, and
+  revoking its token does not erase them. Clearing the site's data on the phone does.
 - A local artifact page can still leak data through a picture or script address, since those may
   load from any site. `connect-src` stops `fetch`, `XMLHttpRequest`, WebSockets and beacons only.
 - The artifact copy does not check that a file is inside the session's folder: agents publish from

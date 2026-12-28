@@ -372,7 +372,7 @@ fn top_turn(chat: &ChatSession) -> Option<TurnId> {
     let thread = chat.thread();
     let (items, heights) = thread.items();
     let viewport = super::viewport_of(chat.scroll);
-    let item = match list::top_visible(&heights, chat.scroll.offset, viewport) {
+    let item = match list::top_visible(&heights, chat.turns_offset(), viewport) {
         Some(row) => items.get(row).copied(),
         None => items.last().copied(),
     }?;

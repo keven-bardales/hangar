@@ -1,6 +1,7 @@
 import {
   accountChoices,
   badgeCount,
+  firstLine,
   groupTurns,
   namedFile,
   newlyNeeding,
@@ -33,6 +34,35 @@ describe('groupTurns', () => {
     const before = groupTurns([turn])[0].signature;
     const after = groupTurns([{ ...turn, steps: [{ ...turn.steps[0], result: 'ok' } as never] }])[0].signature;
     expect(after).not.toBe(before);
+  });
+});
+
+describe('answers to finished background work', () => {
+  const turn = (who: 'user' | 'agent', at: string, text: string, failed?: boolean): Turn => ({
+    who, at, text, steps: [], ...(failed === undefined ? {} : { notice: { title: 'cargo test', failed } }),
+  });
+
+  it('are folded until he speaks again', () => {
+    const groups = groupTurns([
+      turn('user', '1', 'go'), turn('agent', '2', 'On it'), turn('agent', '3', 'Passed', false),
+      turn('agent', '4', 'Pushed'), turn('user', '5', 'and?'), turn('agent', '6', 'Done'),
+    ]);
+    expect(groups.map((g) => !!g.aside)).toEqual([false, false, true, true, false, false]);
+    expect(groups[2].notice).toEqual({ title: 'cargo test', failed: false });
+  });
+
+  it('show whole when the last one is a report', () => {
+    const report = 'Everything is in place. '.repeat(12);
+    const at = (more: Turn[]) => groupTurns([turn('user', '1', 'go'), turn('agent', '2', report, true), ...more]);
+    expect(at([])[1].aside).toBeUndefined();
+    const folded = at([turn('agent', '3', 'Pushed')])[1];
+    expect(folded.aside).toBe(true);
+    expect(folded.signature).not.toBe(at([])[1].signature);
+  });
+
+  it('show their first line without its marks', () => {
+    expect(firstLine('\n---\n- **Listo:** corrí `cargo test`, ver [el PR](https://x.y)\nmás')).toBe('Listo: corrí cargo test, ver el PR');
+    expect(firstLine('✅')).toBe('✅');
   });
 });
 
@@ -103,11 +133,11 @@ describe('alerts and polling', () => {
 
   it('counts the badge and picks the poll delay from what is on screen', () => {
     expect(badgeCount(sessions)).toBe(2);
-    expect(pollDelay('chat', sessions, 's2')).toBe(1800);
-    expect(pollDelay('chat', sessions, 's1')).toBe(3000);
+    expect(pollDelay('chat', sessions, 's2')).toBe(1500);
+    expect(pollDelay('chat', sessions, 's1')).toBe(2500);
     expect(pollDelay('code', sessions, null)).toBe(10_000);
-    expect(pollDelay('list', sessions, null)).toBe(3000);
-    expect(pollDelay('list', sessions.filter((s) => s.state !== 'working'), null)).toBe(8000);
+    expect(pollDelay('list', sessions, null)).toBe(2000);
+    expect(pollDelay('list', sessions.filter((s) => s.state !== 'working'), null)).toBe(4000);
   });
 
   it('colours diff lines by kind', () => {

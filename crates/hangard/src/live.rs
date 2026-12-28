@@ -21,6 +21,7 @@ use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::tty::{self, EventedPty, EventedReadWrite, Options, Shell};
 use alacritty_terminal::vte::ansi::Processor;
 use hangar_core::ids::now_ms;
+use hangar_core::latency::{self, Mark};
 use hangar_core::terminal::session::Size;
 use hangar_core::terminal::{Launch, SCROLLBACK_LINES, palette};
 use polling::{Event as Interest, Events, PollMode, Poller};
@@ -93,6 +94,10 @@ pub struct Live {
     pub pid: i32,
     pub last_output_ms: Arc<AtomicU64>,
     pub exited: Arc<AtomicBool>,
+    /// When the oldest key not yet written to the program was handed over, for the timings.
+    typed: Arc<Mark>,
+    /// Set while keys wait for the reader, which then stops reading to write them.
+    keys: Arc<AtomicBool>,
 }
 
 impl Live {
@@ -140,6 +145,8 @@ impl Live {
             pid,
             last_output_ms: Arc::new(AtomicU64::new(now_ms())),
             exited: Arc::new(AtomicBool::new(false)),
+            typed: Arc::new(Mark::new()),
+            keys: Arc::new(AtomicBool::new(false)),
         };
         let reader = Reader {
             pty,
@@ -151,13 +158,18 @@ impl Live {
             last_output_ms: live.last_output_ms.clone(),
             exited: live.exited.clone(),
             notify,
+            typed: live.typed.clone(),
+            written: Mark::new(),
+            keys: live.keys.clone(),
         };
         std::thread::Builder::new().name("hangard pty".into()).spawn(move || reader.run())?;
         Ok(live)
     }
 
     pub fn write(&self, bytes: Vec<u8>) {
+        self.typed.set();
         if !bytes.is_empty() && self.input.send(Msg::Input(Cow::Owned(bytes))).is_ok() {
+            self.keys.store(true, Ordering::Release);
             let _ = self.poller.notify();
         }
     }
@@ -226,6 +238,10 @@ struct Reader {
     last_output_ms: Arc<AtomicU64>,
     exited: Arc<AtomicBool>,
     notify: Notify,
+    typed: Arc<Mark>,
+    /// When input last reached the program, so the timings see how soon it answered.
+    written: Mark,
+    keys: Arc<AtomicBool>,
 }
 
 impl Reader {
@@ -265,6 +281,7 @@ impl Reader {
                 let mut term = self.term.lock();
                 self.parser().stop_sync(&mut *term);
             }
+            self.keys.store(false, Ordering::Release);
             while let Ok(msg) = self.rx.try_recv() {
                 match msg {
                     Msg::Input(bytes) => pending.push_back(bytes.into_owned()),
@@ -276,12 +293,14 @@ impl Reader {
                 let _ = self.read(&mut buf);
                 break;
             }
-            if let Err(e) = self.read(&mut buf) {
-                eprintln!("hangard: could not read a terminal: {e}");
-                break;
-            }
+            // Keys go first: reading parses output under the grid's lock, which a survey or
+            // an attach may hold, and a key must not wait for either.
             if let Err(e) = self.write(&mut pending) {
                 eprintln!("hangard: could not write to a terminal: {e}");
+                break;
+            }
+            if let Err(e) = self.read(&mut buf) {
+                eprintln!("hangard: could not read a terminal: {e}");
                 break;
             }
             let wants_write = !pending.is_empty();
@@ -332,7 +351,14 @@ impl Reader {
                 sinks.retain(|_, sink| sink(bytes));
             }
             drop(term);
+            if let Some(took) = self.written.take() {
+                latency::log("hangard", "PTY write -> first output handed to clients", took);
+            }
             self.last_output_ms.store(now_ms(), Ordering::Release);
+            if self.keys.load(Ordering::Acquire) {
+                // The rest of a flood waits; the poller wakes again for it at once.
+                return Ok(());
+            }
         }
     }
 
@@ -351,6 +377,10 @@ impl Reader {
                 }
                 Err(e) => return Err(e),
             }
+        }
+        if let Some(took) = self.typed.take() {
+            latency::log("hangard", "key handed to the terminal -> PTY write", took);
+            self.written.set();
         }
         Ok(())
     }

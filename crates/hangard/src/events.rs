@@ -44,12 +44,16 @@ impl Log {
         self.items.iter().filter(|e| e.at_ms > since).cloned().collect()
     }
 
+    /// Hands the log to the writer thread: it is saved under the state's lock, which must not
+    /// wait for the disk.
     fn save(&self) {
-        let written = serde_json::to_vec(&self.items)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| hangar_core::config::write_atomic(&self.path, &bytes));
-        if let Err(e) = written {
-            eprintln!("hangard: could not save the event log {}: {e}", self.path.display());
+        match serde_json::to_vec(&self.items) {
+            Ok(bytes) => {
+                crate::saves::queue(self.path.clone(), bytes, crate::saves::Flush::Durable)
+            }
+            Err(e) => {
+                eprintln!("hangard: could not save the event log {}: {e}", self.path.display())
+            }
         }
     }
 }
@@ -77,6 +81,7 @@ mod tests {
             log.push(event(at));
         }
         let since = log.since(EVENTS_KEPT as u64);
+        assert!(crate::saves::flush(std::time::Duration::from_secs(10)), "saved");
         assert_eq!(since.iter().map(|e| e.at_ms).collect::<Vec<_>>(), vec![501, 502, 503]);
         let pushed = Log::load(file_in(&dir)).push(event(999));
         let _ = std::fs::remove_dir_all(&dir);

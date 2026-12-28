@@ -176,18 +176,18 @@ fn run(watch: Watch, mut out: Out) {
     }
 }
 
-/// The two places a session's transcript is written: under the personal and the work
-/// profile, in the folder Claude Code names after the working directory.
-fn expected(transcript: &Path) -> [PathBuf; 2] {
-    let home = hangar_core::config::home();
-    let tail = |root: &str| match (
-        transcript.parent().and_then(Path::file_name),
-        transcript.file_name(),
-    ) {
-        (Some(slug), Some(file)) => home.join(root).join("projects").join(slug).join(file),
-        _ => transcript.to_path_buf(),
+/// The places a session's transcript can be written: under each Claude account's config
+/// folder, in the folder Claude Code names after the working directory.
+fn expected(transcript: &Path) -> Vec<PathBuf> {
+    let (Some(slug), Some(file)) =
+        (transcript.parent().and_then(Path::file_name), transcript.file_name())
+    else {
+        return vec![transcript.to_path_buf()];
     };
-    [tail(".claude"), tail(".claude-work")]
+    hangar_core::accounts::config_dirs()
+        .iter()
+        .map(|dir| dir.join("projects").join(slug).join(file))
+        .collect()
 }
 
 /// Waits, one `stat` per expected place every [`POLL`], for a session's transcript to exist,

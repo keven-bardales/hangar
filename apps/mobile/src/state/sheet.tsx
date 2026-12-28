@@ -2,6 +2,7 @@ import { createContext, useContext, useState, type ReactNode } from 'react';
 import { KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { Icon, type IconName } from '../components/Icon';
 import { useApp } from './app';
 
 export interface SheetAction {
@@ -9,6 +10,9 @@ export interface SheetAction {
   detail?: string;
   onPress?: () => void;
   tone?: 'plain' | 'danger' | 'off';
+  icon?: IconName;
+  /** What a screen reader says of a choice among several. */
+  selected?: boolean;
 }
 
 type Content =
@@ -56,6 +60,7 @@ export function SheetProvider({ children }: { children: ReactNode }) {
                   <Pressable
                     key={i + action.label}
                     accessibilityRole="button"
+                    accessibilityState={action.selected === undefined ? undefined : { selected: action.selected }}
                     disabled={action.tone === 'off' && !action.onPress}
                     onPress={() => {
                       close();
@@ -63,9 +68,17 @@ export function SheetProvider({ children }: { children: ReactNode }) {
                     }}
                     style={({ pressed }) => [
                       styles.action,
-                      { borderTopColor: colors.border, backgroundColor: pressed ? colors.hover : 'transparent' },
+                      { backgroundColor: pressed ? colors.hover : 'transparent' },
                     ]}
                   >
+                    {action.icon ? (
+                      <Icon
+                        name={action.icon}
+                        size={19}
+                        color={action.tone === 'danger' ? colors.danger : colors.textSecondary}
+                      />
+                    ) : null}
+                    <View style={styles.actionWords}>
                     <Text
                       style={[
                         styles.actionText,
@@ -84,6 +97,7 @@ export function SheetProvider({ children }: { children: ReactNode }) {
                     {action.detail ? (
                       <Text style={[styles.detail, { color: colors.textSecondary }]}>{action.detail}</Text>
                     ) : null}
+                    </View>
                   </Pressable>
                 ))}
               </ScrollView>
@@ -108,8 +122,8 @@ const styles = StyleSheet.create({
   veil: StyleSheet.absoluteFill,
   sheet: {
     maxHeight: '80%',
-    borderTopLeftRadius: 14,
-    borderTopRightRadius: 14,
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
     borderWidth: 1,
     paddingTop: 12,
     width: '100%',
@@ -117,7 +131,8 @@ const styles = StyleSheet.create({
     alignSelf: 'center',
   },
   title: { fontSize: 13, fontWeight: '600', paddingHorizontal: 16, paddingBottom: 8 },
-  action: { minHeight: 52, justifyContent: 'center', paddingHorizontal: 16, paddingVertical: 10, borderTopWidth: StyleSheet.hairlineWidth },
+  action: { minHeight: 52, flexDirection: 'row', alignItems: 'center', gap: 14, paddingHorizontal: 18, paddingVertical: 8 },
+  actionWords: { flex: 1 },
   actionText: { fontSize: 16 },
   detail: { fontSize: 12, marginTop: 2 },
 });

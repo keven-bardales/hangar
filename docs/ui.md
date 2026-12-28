@@ -101,7 +101,7 @@ layout at fixed widths instead of squeezing the same layout:
 
 | View            | Under 560 px (compact)                                         | 560 to 900 px (medium)         | 900 px and more (wide)        |
 | --------------- | -------------------------------------------------------------- | ------------------------------ | ----------------------------- |
-| Session header  | state and project only; buttons folded into the "more" icon (Lucide `ellipsis`), which opens them on a second row | branch, no folder        | branch and folder; in a conversation the session's buttons stay folded below 1280 px (`FULL_HEADER_WIDTH`) |
+| Session header  | state and project only; the menus and the Chat \| Terminal switch folded into the "more" icon (Lucide `ellipsis`), which opens them on a second row | branch, no folder        | branch and folder |
 | Tab strip       | view tabs show their glyph, the one on screen its title too; the strip scrolls sideways | full titles, scrolls when full | full titles          |
 | Code view       | the side panel or the editor, whichever has the focus; bar buttons as glyphs; no breadcrumb | breadcrumb keeps the file and its folder | everything        |
 | Review          | no tree of changed files; no "desde…" words or "Volver a leer"; no "Lado a lado" switch or title | tree and toolbar               | tree and toolbar              |
@@ -114,8 +114,23 @@ The title is said once, in the session's tab; the header under it starts with th
 also carries the Ctrl+K box, the bell and the lid switch, so a conversation has two rows above
 its first message; `docs/decisions.md` has why.
 
-The widths are constants beside the code that uses them: `COMPACT_WIDTH`, `MEDIUM_WIDTH` and
-`FULL_HEADER_WIDTH` in
+The session's buttons wait in the header's menus (`app/header_menu.rs`): "Código" (tree,
+changes, commits, the branch, search in files, VS Code and the folder), "Vista" (split or pin,
+focus mode, artifacts, the session's browser) and, in a conversation, "Conversación" (previous
+and next message, fold all, media, rails, subagents). Each opens as a popover under its button
+and names every action with its shortcut. The conversation's search is Ctrl+F and its end is
+End or the "Ir al final" pill, so neither has a header button.
+
+Before the menus, the pull request icon (Lucide `git-pull-request`) with a count opens "Pull
+requests de esta tarea" (`app/task_prs.rs`, logic in `hangar-core/src/task_prs.rs`): the pull
+request of the session's branch, the ones its conversation names or `hangar link` attached,
+and the same from the other tabs of its worktree and from every session whose title or branch
+names one of its ticket keys, so a ticket split over two repositories shows as one list. Each
+row says its state, number, title, repository, where it came from, its checks and its review;
+a click opens it in the browser, and "Ver cambios" opens its branch's whole diff in the code
+view of the session that has it checked out. Open ones come first.
+
+The widths are constants beside the code that uses them: `COMPACT_WIDTH` and `MEDIUM_WIDTH` in
 `app/panes.rs` and `ide/view.rs`, `TREE_MIN_WIDTH` in `hangar-editor/src/diff_view.rs`,
 `SPLIT_MIN_WIDTH` in `hangar-editor/src/diff.rs`. Pictures of the terminal, the conversation,
 the code view and a diff at pane widths of 420, 700 and 1200 px come from

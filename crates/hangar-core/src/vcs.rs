@@ -1,4 +1,5 @@
 use crate::files::Change;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -302,6 +303,47 @@ fn run_patch(mut command: Command, failure: &str) -> String {
     if text.trim().is_empty() { "Sin cambios.".to_string() } else { text }
 }
 
+/// How many files the branch changed against the default one, with the lines added and removed,
+/// committed or not. A new file git does not track yet counts as a file, without its lines.
+pub fn branch_total(worktree: &Path) -> Option<(usize, usize, usize)> {
+    let base = merge_base(worktree, &default_branch(worktree)?)?;
+    let counts = branch_counts(worktree, &base);
+    let (added, removed) = counts.values().fold((0, 0), |(a, r), (x, y)| (a + x, r + y));
+    Some((branch_files(worktree, &base).len(), added, removed))
+}
+
+/// How many lines the branch adds to and removes from each file git tracks. A binary file has
+/// no count.
+pub fn branch_counts(worktree: &Path, base: &str) -> HashMap<PathBuf, (usize, usize)> {
+    let out = crate::platform::command("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["diff", "--numstat", "-z", "--no-color", "--no-ext-diff", base])
+        .output();
+    let Ok(out) = out else { return HashMap::new() };
+    parse_numstat(&String::from_utf8_lossy(&out.stdout), worktree)
+}
+
+/// `added TAB removed TAB path NUL`, or for a rename an empty path followed by the old and the
+/// new one, each closed by its own NUL.
+fn parse_numstat(text: &str, root: &Path) -> HashMap<PathBuf, (usize, usize)> {
+    let mut found = HashMap::new();
+    let mut parts = text.split('\0');
+    while let Some(part) = parts.next() {
+        let mut fields = part.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let path = if path.is_empty() { parts.nth(1).unwrap_or_default() } else { path };
+        if let (Ok(added), Ok(removed)) = (added.parse(), removed.parse()) {
+            found.insert(root.join(path), (added, removed));
+        }
+    }
+    found
+}
+
 /// How many lines a patch adds and removes, for the summary beside a file's name.
 pub fn count_lines(patch: &str) -> (usize, usize) {
     let mut added = 0;
@@ -364,6 +406,15 @@ pub fn truncate_patch(patch: &str, max_lines: usize, max_bytes: usize) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numstat_counts_edits_renames_and_skips_binaries() {
+        let text = "3\t1\tsrc/a b.rs\0-\t-\tlogo.png\x000\t2\t\0old.rs\0new.rs\0";
+        let found = parse_numstat(text, Path::new("/r"));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[Path::new("/r/src/a b.rs")], (3, 1));
+        assert_eq!(found[Path::new("/r/new.rs")], (0, 2));
+    }
 
     #[test]
     fn reads_the_fields_of_each_commit() {

@@ -42,9 +42,9 @@ behind `src/platform/storage.ts`.
 | Path                 | What it holds                                                          |
 | -------------------- | ---------------------------------------------------------------------- |
 | `src/app/`           | The screens, one file per route (`expo-router`)                        |
-| `src/app/(tabs)/`    | The four tabs: sessions, notices, new session, settings                |
+| `src/app/(main)/`    | The list and what opens from it: notices, new session, settings        |
 | `src/components/`    | Shared views: buttons, rows, the markdown renderer, a message          |
-| `src/state/`         | The paired server, the polled session list, the bottom sheet           |
+| `src/state/`         | The paired server, the live session list, the layout, the bottom sheet |
 | `src/lib/`           | Logic with no React in it, unit tested: API client, pairing, filters    |
 | `src/platform/`      | What differs between web and native: storage, alerts, files, dictation |
 | `public/`            | The page shell, web manifest, service worker and icons of the web build |
@@ -78,7 +78,7 @@ a worktree with a secret file, a branch diff, two commits and notices.
 To try the web build the way Hangar serves it:
 
 ```sh
-npx expo export -p web
+npm run export:web
 npm run mock
 ```
 
@@ -104,7 +104,7 @@ Hangar's own QR code.
 npx tsc --noEmit
 npx eslint .
 npx jest --maxWorkers=2
-npx expo export -p web
+npm run export:web
 ```
 
 The `Phone app` workflow (`.github/workflows/mobile.yml`) runs the same on every pull request
@@ -123,5 +123,5 @@ npx eas build --platform android
 ```
 
 This needs an Expo account and, for iOS, an Apple developer account; neither is set up yet.
-Push notifications while the app is closed need those builds and a push service on the
-Hangar side; today the app alerts only while it is open.
+The web app gets notices while it is closed (`src/platform/push.web.ts`, `public/sw.js`); the
+native builds alert only while open, and would need Expo's push service.

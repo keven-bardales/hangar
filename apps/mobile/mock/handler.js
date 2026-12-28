@@ -37,13 +37,16 @@ function createMock(options = {}) {
   const now = options.now || (() => Date.now());
   const state = {
     sessions: data.sessions(),
-    chats: { s1: data.turns(now()) },
+    chats: { s1: data.turns(now()), s2: data.drawnTurns(now()) },
     files: { ...data.files },
     notices: data.notices(now()),
     freeChats: data.chats.map((c) => ({ ...c })),
     codes: new Map((options.codes || ['123456']).map((code) => [code, now() + 5 * 60 * 1000])),
     tries: 0,
     devices: [],
+    push: [],
+    computer: null,
+    grants: 0,
     legacy: options.token || 'f'.repeat(64),
     log: [],
   };
@@ -80,6 +83,60 @@ function createMock(options = {}) {
     return ok({ token, device: device.id });
   }
 
+  /** The mock never holds a request: like an older Hangar, it answers `?wait=` at once. */
+  function sessionsReply(query) {
+    const group = (title, keep) => ({ title, ids: state.sessions.filter(keep).map((s) => s.id) });
+    const body = {
+      sessions: state.sessions,
+      notices: state.notices.filter((n) => !n.read).length,
+      views: data.views,
+      desktop: [
+        group('Te necesitan', (s) => s.state === 'needs-you'),
+        group('Trabajando', (s) => s.state === 'working'),
+        group('Listas', (s) => s.state === 'done' || s.state === 'paused'),
+      ],
+    };
+    body.computer = state.computer;
+    const version = hash(JSON.stringify(body));
+    if (param(query, 'known') === version) return ok({ same: true, version });
+    return ok({ ...body, version });
+  }
+
+  /** Takes any answer to its challenge: the real server checks the signature (`unlock.rs`). */
+  function lock(method, device, open, body) {
+    if (method === 'GET') return ok({ on: !!(device && device.lock), unlocked: !device || !device.lock || open, credential: (device && device.lock) || null });
+    if (!device) return fail(403, 'este teléfono entró con el enlace viejo: emparejalo de nuevo con un código');
+    const grant = () => {
+      device.grant = 'g' + (state.grants += 1);
+      return ok({ grant: device.grant });
+    };
+    switch (body.do) {
+      case 'challenge':
+        device.challenge = 'Y2hhbGxlbmdl';
+        return ok({ challenge: device.challenge, device: device.id });
+      case 'on':
+        if (device.lock && !open) return fail(423, 'Hangar está bloqueado en este teléfono');
+        if (!device.challenge || !body.credential || !body.authData) return fail(403, 'no pude comprobar que sos vos, probá de nuevo');
+        device.challenge = null;
+        device.lock = body.credential;
+        return grant();
+      case 'open':
+        if (!device.challenge || body.credential !== device.lock || !body.signature) return fail(403, 'no pude comprobar que sos vos, probá de nuevo');
+        device.challenge = null;
+        return grant();
+      case 'close':
+        device.grant = undefined;
+        return ok({ unlocked: false });
+      case 'off':
+        if (device.lock && !open) return fail(423, 'Hangar está bloqueado en este teléfono');
+        device.lock = undefined;
+        device.grant = undefined;
+        return ok({ on: false });
+      default:
+        return fail(400, 'pedido desconocido');
+    }
+  }
+
   function chatOf(session, query) {
     const n = Math.max(1, Math.min(400, Number(param(query, 'n')) || 60));
     const turns = (state.chats[session.id] || []).slice(-n);
@@ -94,6 +151,7 @@ function createMock(options = {}) {
       account: session.account,
       links: session.links,
       pr: session.pr,
+      question: session.question || null,
       turns,
       note: session.hasChat ? '' : 'esta sesión todavía no reportó su id de Claude Code',
     };
@@ -168,6 +226,21 @@ function createMock(options = {}) {
       case 'POST say':
         if (!body.text || !String(body.text).trim()) return fail(400, 'no hay nada que enviar');
         return say(session, String(body.text));
+      case 'POST choose': {
+        const option = session.question && session.question.options.find((o) => o.digit === body.digit && o.label === body.label);
+        if (!option) return fail(409, 'la pregunta ya cambió');
+        session.question = null;
+        session.state = 'working';
+        return ok({ sent: option.label });
+      }
+      case 'GET evidence':
+        if (session.id === state.computer) return ok({ files: [], downloads: [data.document], artifacts: [] });
+        return ok(session.id === 's1' ? data.evidence : { files: [], artifacts: [] });
+      case 'GET download':
+        if (session.id !== state.computer || param(query, 'path') !== data.document.path) return fail(404, 'ese archivo no es de esta sesión');
+        return { status: 200, body: '%PDF-1.4 mock', file: true };
+      case 'GET media':
+        return { status: 200, body: null, picture: true };
       case 'POST wake':
         session.asleep = false;
         return ok({ waking: true });
@@ -193,6 +266,29 @@ function createMock(options = {}) {
         }
         return ok({ sent: body.key });
       }
+      case 'GET agent':
+        return ok({
+          asleep: session.asleep,
+          model: session.model || null,
+          mode: session.question ? null : session.mode || 'default',
+          modes: data.modes,
+          accounts: ['personal', 'trabajo'],
+          fork: session.hasChat,
+        });
+      case 'POST mode':
+        if (session.question) return fail(409, 'primero respondé lo que pregunta');
+        if (body.mode === 'bypassPermissions') return fail(409, 'este agente no ofrece ese modo');
+        session.mode = body.mode;
+        return ok({ mode: body.mode });
+      case 'POST fork': {
+        if (!session.hasChat) return fail(409, 'esta sesión todavía no tiene conversación para bifurcar');
+        const made = addSession(session.title + ' (bifurcada)', session.project, session.branch, session.cwd, '');
+        state.chats[made.id] = [...(state.chats[id] || [])];
+        return ok({ session: made.id });
+      }
+      case 'POST account':
+        if (!['personal', 'trabajo'].includes(body.account)) return fail(400, 'no conozco esa cuenta');
+        return ok({ session: addSession(session.project, session.project, session.branch, session.cwd, '').id });
       case 'POST image':
       case 'POST upload': {
         if (typeof body.data !== 'string' || !body.data) return fail(400, 'no pude leer el archivo');
@@ -234,6 +330,19 @@ function createMock(options = {}) {
         }
         return ok({ name, definitions: name ? definitions : [] });
       }
+      case 'GET live': {
+        const shown = session.asleep ? { lines: [] } : session.shell ? data.shellScreen(session.typed) : data.agentScreen(session.typed || '');
+        const reply = { ...shown, asleep: session.asleep, shell: !!session.shell, fg: '#d4d4d8', bg: '#141518' };
+        const version = hash(JSON.stringify(reply));
+        return ok(param(query, 'known') === version ? { same: true } : { ...reply, version });
+      }
+      case 'POST type':
+        if (!body.text) return fail(400, 'no hay nada que escribir');
+        session.typed = (session.typed || '') + body.text;
+        return ok({ typed: true });
+      case 'POST fit':
+        session.fitted = [body.cols, body.rows];
+        return ok({ fitted: !!session.shell });
       case 'GET screen': {
         const rows = Math.max(1, Math.min(400, Number(param(query, 'n')) || 120));
         return ok({ session: id, rows, asleep: session.asleep, ready: !session.asleep, text: session.asleep ? '' : session.screen || data.terminal });
@@ -267,7 +376,7 @@ function createMock(options = {}) {
   }
 
   /** One request: `{ method, path, query, token, body }`, body already parsed. */
-  function handle({ method, path, query = '', token = null, body = {} }) {
+  function handle({ method, path, query = '', token = null, unlock = null, body = {} }) {
     state.log.push(method + ' ' + path);
     if (method === 'POST' && path === '/api/pair') return pair(body);
     if (!path.startsWith('/api/')) return { status: 404, body: 'no existe', text: true };
@@ -275,13 +384,51 @@ function createMock(options = {}) {
     if (!authorized(offered)) return fail(401, 'token inválido');
     const rest = path.slice('/api/'.length);
     const route = method + ' ' + rest;
+    const device = deviceFor(offered);
+    const open = !!device && device.grant === (unlock || param(query, 'u') || 'none');
+    if (rest === 'lock') return lock(method, device, open, body);
+    if (device && device.lock && !open && route !== 'DELETE devices/' + device.id) return fail(423, 'Hangar está bloqueado en este teléfono');
+    if (/^POST (terminals|sessions\/[^/]+\/(type|fit))$/.test(route) && !(device && device.lock)) return fail(403, 'para escribir en la terminal activá Face ID en Ajustes');
     switch (route) {
       case 'GET info':
-        return ok({ version: '0.0.0-mock', api: 1, host: 'mock-machine' });
+        return ok({ version: '0.0.0-mock', api: 1, host: 'mock-machine', dictation: true });
+      case 'POST dictate':
+        return typeof body.data === 'string' && body.data ? ok({ text: 'subí el límite a diez segundos' }) : fail(400, 'no pude leer la grabación');
       case 'GET devices':
         return ok(state.devices.map((d) => ({ id: d.id, name: d.name, created: d.created, last_seen: d.last_seen, current: d.token === offered })));
+      case 'GET push': {
+        const held = state.push.find((p) => p.endpoint === param(query, 'endpoint'));
+        return ok({ key: data.pushKey, on: !!held, all: !!(held && held.all) });
+      }
+      case 'POST push':
+        if (body.do === 'test') return state.push.some((p) => p.endpoint === body.endpoint) ? ok({ asked: true }) : fail(409, 'este teléfono no tiene los avisos activados');
+        state.push = state.push.filter((p) => p.endpoint !== body.endpoint);
+        if (body.do === 'on') state.push.push(body);
+        return ok({ on: body.do === 'on' });
+      case 'GET agents': {
+        const all = data.agents();
+        const only = param(query, 'session');
+        return ok({ ...all, agents: all.agents.filter((a) => !only || a.session === only) });
+      }
       case 'GET sessions':
-        return ok({ sessions: state.sessions, notices: state.notices.filter((n) => !n.read).length, views: data.views });
+        return sessionsReply(query);
+      case 'POST terminals': {
+        const from = state.sessions.find((s) => s.id === body.session);
+        const cwd = from ? from.cwd : '/home/alex';
+        const made = addSession(cwd.split('/').pop(), from ? from.project : '', from ? from.branch : '', cwd, '');
+        Object.assign(made, { shell: true, asleep: false, state: 'done', typed: '' });
+        return ok({ session: made.id });
+      }
+      case 'POST computer': {
+        const prompt = String(body.prompt || '').trim();
+        if (!state.computer) {
+          const made = addSession('Mi computadora', '', '', '/home/alex', '');
+          state.computer = made.id;
+          made.state = 'done';
+          state.chats[made.id] = data.computerTurns(now(), prompt);
+        } else if (prompt) say(state.sessions.find((s) => s.id === state.computer), prompt);
+        return ok({ session: state.computer, asked: !!prompt });
+      }
       case 'GET notices':
         return ok({ notices: state.notices, unread: state.notices.filter((n) => !n.read).length });
       case 'POST notices':
@@ -294,8 +441,8 @@ function createMock(options = {}) {
       case 'POST sessions': {
         const tree = data.worktrees.find((t) => t.path === body.worktree);
         if (!tree) return fail(404, 'ese worktree no está en la lista');
-        addSession(tree.dir, tree.repo, tree.branch, tree.path);
-        return ok({ opening: tree.path });
+        addSession(tree.dir, tree.repo, tree.branch, tree.path, body.prompt);
+        return ok({ opening: tree.path, asked: !!body.prompt });
       }
       case 'POST worktrees': {
         const branch = String(body.branch || '').trim();
@@ -303,8 +450,8 @@ function createMock(options = {}) {
         if (branch.startsWith('-') || branch.includes('..') || /\s/.test(branch)) return fail(400, 'ese nombre de rama no sirve');
         const tree = data.worktrees.find((t) => t.repoPath === body.repo);
         if (!tree) return fail(404, 'ese repo no está en la lista');
-        addSession(tree.repo + ': ' + branch, tree.repo, branch, tree.repoPath + '-' + branch.replace(/\W+/g, '-'));
-        return ok({ creating: branch, repo: tree.repo });
+        addSession(tree.repo + ': ' + branch, tree.repo, branch, tree.repoPath + '-' + branch.replace(/\W+/g, '-'), body.prompt);
+        return ok({ creating: branch, repo: tree.repo, asked: !!body.prompt });
       }
       case 'GET chats':
         return ok({ chats: state.freeChats });
@@ -314,8 +461,8 @@ function createMock(options = {}) {
         if (state.freeChats.some((c) => c.name === name.toLowerCase())) return fail(409, 'ya existe un chat con ese nombre');
         const chat = { name: name.toLowerCase(), title: name, path: '/home/alex/hangar-chats/' + name.toLowerCase(), taken: true };
         state.freeChats.push(chat);
-        addSession(name, 'chat', '', chat.path);
-        return ok({ creating: name });
+        addSession(name, 'chat', '', chat.path, body.prompt);
+        return ok({ creating: name, asked: !!body.prompt });
       }
       case 'POST chats/open': {
         const chat = state.freeChats.find((c) => c.path === body.path);
@@ -338,8 +485,8 @@ function createMock(options = {}) {
     return { status: 404, body: 'no existe', text: true };
   }
 
-  function addSession(title, project, branch, cwd) {
-    state.sessions.push({
+  function addSession(title, project, branch, cwd, prompt) {
+    const session = {
       ...data.sessions()[2],
       id: 's' + (state.sessions.length + 10),
       title,
@@ -351,7 +498,10 @@ function createMock(options = {}) {
       idleMs: 0,
       main: false,
       inHand: true,
-    });
+    };
+    state.sessions.push(session);
+    if (prompt) say(session, prompt);
+    return session;
   }
 
   /** A `fetch` for tests: the same requests the app sends, answered in memory. */
@@ -362,19 +512,21 @@ function createMock(options = {}) {
     const query = match && match[2] ? match[2] : '';
     const headers = init.headers || {};
     const token = headers['X-Hangar-Token'] || null;
+    const unlock = headers['X-Hangar-Unlock'] || null;
     let body = {};
     try {
       body = init.body ? JSON.parse(init.body) : {};
     } catch {
       body = {};
     }
-    const reply = handle({ method: init.method || 'GET', path, query, token, body });
-    const text = reply.text ? String(reply.body) : JSON.stringify(reply.body);
+    const reply = handle({ method: init.method || 'GET', path, query, token, unlock, body });
+    const text = reply.text || reply.file ? String(reply.body) : JSON.stringify(reply.body);
     return Promise.resolve({
       ok: reply.status >= 200 && reply.status < 300,
       status: reply.status,
       json: async () => JSON.parse(text),
       text: async () => text,
+      blob: async () => new Blob([text]),
     });
   }
 

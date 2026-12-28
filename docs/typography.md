@@ -96,8 +96,8 @@ Measured in the iced 0.14 source (`iced_wgpu`, `cryoglyph`, `cosmic-text` 0.15):
 - **Anti-aliasing** of text is grayscale: cosmic-text renders every glyph with
   `Format::Alpha`, so there is no subpixel (ClearType) rendering to turn on or off. This is
   what T3 asks for with `-webkit-font-smoothing: antialiased`.
-- **`Settings::antialiasing`** (`.antialiasing(true)` in `app::run`) is MSAA x4 for triangles
-  (canvas drawings and meshes). It does not touch text.
+- **`Settings::antialiasing`** (`antialiasing()` in `app.rs`) is MSAA x4 for triangles
+  (canvas drawings and meshes). It does not touch text. It is off unless `HANGAR_MSAA=1`.
 - **Hinting** is on: cosmic-text hints unless a glyph carries `CacheKeyFlags::DISABLE_HINTING`,
   and iced never sets it. There is no setting.
 - **Subpixel positioning** is on: glyphs are cached in four horizontal bins, so text is laid

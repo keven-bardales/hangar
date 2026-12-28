@@ -4,7 +4,7 @@
 
 use super::chat::{ChatMsg, ChatSession};
 use super::ui_tests::{Fake, run, shown, two_tabs, ui};
-use super::ui_tests_chat::{Scratch, answered, chatting, said, sized};
+use super::ui_tests_chat::{Scratch, all_went, answered, chatting, prompt_box, said, sized};
 use super::*;
 use hangar_chat::Follower;
 use iced::widget::text_editor;
@@ -214,6 +214,7 @@ fn a_failed_request_is_an_error_row_whose_reintentar_sends_his_message_again() {
         assert!(ui.find("Falló el pedido a la API").is_ok());
         assert!(ui.find("529 · Overloaded").is_ok());
     }
+    prompt_box(&app, "❯ ");
     let messages = clicked(&app, "Reintentar");
     run(&mut app, messages);
     assert!(fake.said().contains(&"input a corré los tests".to_string()), "{:?}", fake.said());
@@ -280,6 +281,8 @@ fn editar_sends_the_changed_message_through_rewind_checking_the_screen_each_step
     );
     let _ = app.update(Message::Chat(ChatMsg::RewindStep("a".into(), 2)));
     assert_eq!(fake.said().last().map(String::as_str), Some("input a 2"), "only the conversation");
+    screen(&app, "\x1b[2J\x1b[H");
+    prompt_box(&app, "❯ arreglá el filtro");
     let _ = app.update(Message::Chat(ChatMsg::RewindStep("a".into(), 3)));
     let said = fake.said();
     assert!(
@@ -384,11 +387,18 @@ fn enter_sends_shift_enter_breaks_the_line_and_a_sleeping_session_is_woken_first
         s.asleep = true;
     }
     app.chats.get_mut("a").expect("chatting").draft = text_editor::Content::with_text("seguí");
+    prompt_box(&app, "❯ ");
     let _ = app.update(Message::Chat(ChatMsg::Send("a".into())));
+    assert_eq!(fake.said().last().map(String::as_str), Some("wake a"), "woken, not typed into");
+    if let Some(s) = app.snapshot.sessions.iter_mut().find(|s| s.id == "a") {
+        s.asleep = false;
+    }
+    let at_ms = chat(&app).sending[0].at_ms;
+    let _ = app.update(Message::Chat(ChatMsg::TypeWhenReady("a".into(), at_ms, 200)));
     let said = fake.said();
     let woke = said.iter().position(|s| s == "wake a");
     let typed = said.iter().position(|s| s == "input a seguí");
-    assert!(woke.is_some() && woke < typed, "woken before it is typed into: {said:?}");
+    assert!(woke.is_some() && woke < typed, "typed once it runs: {said:?}");
 }
 
 #[test]
@@ -407,6 +417,7 @@ fn attached_files_wait_above_the_box_and_go_pasted_after_his_words_and_text_past
     let left = [PathBuf::from("/state/clips/1.png"), "/state/adjuntos/informe.pdf".into()];
     assert_eq!(chat(&app).staged, left, "× takes one out");
     app.chats.get_mut("a").expect("chatting").draft = text_editor::Content::with_text("mirá");
+    prompt_box(&app, "❯ ");
     let _ = app.update(Message::Chat(ChatMsg::Send("a".into())));
     let typed: Vec<String> = fake.said().into_iter().filter(|s| s.starts_with("input a")).collect();
     assert_eq!(
@@ -420,6 +431,7 @@ fn attached_files_wait_above_the_box_and_go_pasted_after_his_words_and_text_past
     );
     assert!(chat(&app).staged.is_empty(), "the chips go with the message");
     assert!(ui(&app).find("informe.pdf").is_ok(), "the sent bubble names its files");
+    all_went(&mut app);
     app.chats.get_mut("a").expect("chatting").staged.push("/state/clips/3.png".into());
     let _ = app.update(Message::Chat(ChatMsg::Send("a".into())));
     assert!(
@@ -461,11 +473,13 @@ fn the_conversation_says_why_it_shows_nothing() {
 #[test]
 fn the_model_picker_sends_model_and_effort_commands() {
     let (mut app, fake, _scratch) = chatting_live(&[said("hola"), answered("uno")], "done");
+    prompt_box(&app, "❯ ");
     let messages = clicked_id(&app, super::chat::model_button_id("a"));
     run(&mut app, messages);
     let messages = clicked(&app, "Sonnet");
     run(&mut app, messages);
     assert!(fake.said().contains(&"input a /model sonnet".to_string()), "{:?}", fake.said());
+    all_went(&mut app);
     let messages = clicked_id(&app, super::chat::model_button_id("a"));
     run(&mut app, messages);
     let messages = clicked(&app, "Alto");
@@ -703,4 +717,44 @@ fn an_artifact_a_turn_published_is_found_in_its_tool_answer() {
         tool(r#"{"file_path": "a.html"}"#, "https://claude.ai/artifact/BRPq1 again"),
     ];
     assert_eq!(super::chat::turn_artifacts(&steps), ["https://claude.ai/artifact/BRPq1"]);
+}
+
+/// Claude Code's spinner on the terminal kept attached behind the chat rebuilt the whole window
+/// every frame it redrew; it now waits for the daemon thread's slower round, and the terminal
+/// wakes the window again once it is on screen.
+#[test]
+fn the_terminal_behind_the_chat_does_not_wake_the_window() {
+    let (mut app, fake, _scratch) = chatting_live(&[said("hola")], "working");
+    let (wake, woken) = std::sync::mpsc::channel();
+    app.handle = Some(Handle(fake, wake));
+    let woke = Arc::new(AtomicU64::new(0));
+    let waited = Arc::new(AtomicBool::new(false));
+    let (w, h) = (woke.clone(), waited.clone());
+    let watched = Screen::detached_waking(
+        screen::Size { cols: 80, rows: 24 },
+        app.palette.terminal,
+        app.views.clone(),
+        move || {
+            w.fetch_add(1, Ordering::Relaxed);
+        },
+        move || h.store(true, Ordering::Relaxed),
+    );
+    if let Some(attached) = app.attached.get_mut("a") {
+        attached.screen = watched;
+    }
+    for _ in 0..3 {
+        drop(ui(&app));
+    }
+    screen(&app, "✻ Shimmying… (3s · esc to interrupt)");
+    assert_eq!(woke.load(Ordering::Relaxed), 0, "the chat draws no terminal grid");
+    assert!(waited.load(Ordering::Relaxed), "the output waits for the slower round");
+    if let Some(chat) = app.chats.get_mut("a") {
+        chat.on = false;
+    }
+    drop(ui(&app));
+    assert!(woken.try_recv().is_ok(), "drawn again, the terminal asks for the frame it missed");
+    // That frame takes the grid's changes, as every batch from the daemon thread does.
+    app.refresh();
+    screen(&app, "✶ Shimmying… (4s · esc to interrupt)");
+    assert_eq!(woke.load(Ordering::Relaxed), 1, "as a terminal, its output wakes the window");
 }

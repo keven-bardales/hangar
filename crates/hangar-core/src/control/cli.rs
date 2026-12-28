@@ -50,13 +50,32 @@ impl Context {
 
     /// Whether the caller may see a folder at all, by the same rules the wrapper applies.
     fn may_use_folder(&self, folder: &Path) -> bool {
+        self.may_use_folder_as(folder, None)
+    }
+
+    /// [`Context::may_use_folder`] for a session opening on `chosen`, the caller's own account
+    /// from `--account`: then the folder rules no longer decide.
+    fn may_use_folder_as(&self, folder: &Path, chosen: Option<&Account>) -> bool {
         match &self.caller {
             None => true,
+            // A chosen account never needs the chats folder, so the config is read only without.
+            Some(caller) if chosen.is_some() => {
+                self.resolver.may_open_as(caller, chosen, folder, Path::new(""))
+            }
             Some(caller) => {
                 let base = crate::config::Config::load_or_seed().chats_dir;
                 self.resolver.may_open(caller, folder, &base)
             }
         }
+    }
+
+    /// The account `--account` names, refused when unknown or, for an agent, not its own.
+    fn chosen_account(&self, profile: Option<&str>) -> Result<Option<Account>, String> {
+        profile
+            .map(|p| {
+                self.resolver.rules.chosen_account(p, self.caller.as_ref(), &self.resolver.home)
+            })
+            .transpose()
     }
 
     fn visible(&self, sessions: Vec<Session>) -> Vec<Session> {
@@ -728,11 +747,7 @@ pub fn views(args: &[String]) -> u8 {
     }
     let ctx = Context::from_env();
     let config = crate::config::Config::load_or_seed();
-    let mine: Vec<&ViewRecord> = config
-        .views
-        .iter()
-        .filter(|v| v.project.as_ref().is_none_or(|p| ctx.may_use_folder(p)))
-        .collect();
+    let mine: Vec<&ViewRecord> = config.views.iter().filter(|v| usable_view(&ctx, v)).collect();
     if mine.is_empty() {
         println!("Sin vistas guardadas.");
     }
@@ -742,14 +757,23 @@ pub fn views(args: &[String]) -> u8 {
     0
 }
 
+/// Whether the caller may use a saved view: every project it shows is of its account.
+fn usable_view(ctx: &Context, view: &ViewRecord) -> bool {
+    view.chosen_projects().iter().all(|p| ctx.may_use_folder(p))
+}
+
 /// What a saved view filters, in a line.
 fn view_summary(view: &ViewRecord) -> String {
     let mut parts = Vec::new();
     if !view.states.is_empty() {
         parts.push(format!("estados {}", view.states.join(",")));
     }
-    if let Some(project) = &view.project {
-        parts.push(format!("proyecto {}", crate::git::repo_name(project)));
+    let projects: Vec<String> =
+        view.chosen_projects().iter().map(|p| crate::git::repo_name(p)).collect();
+    match projects.len() {
+        0 => {}
+        1 => parts.push(format!("proyecto {}", projects[0])),
+        _ => parts.push(format!("proyectos {}", projects.join(","))),
     }
     for (on, what) in [
         (view.unread, "sin leer"),
@@ -891,6 +915,44 @@ pub fn open(args: &[String]) -> u8 {
     run().unwrap_or_else(fail)
 }
 
+/// `hangar present <file|folder|url|deck.json>... [--title t] [--add] [--at n] [--wait secs]`
+pub fn present(args: &[String]) -> u8 {
+    let run = || -> Result<u8, String> {
+        let mut args = args.to_vec();
+        let wait = take_wait(&mut args, DEFAULT_WAIT_SECS)?;
+        let title = take_value(&mut args, "--title")?;
+        let add = take_flag(&mut args, "--add");
+        let at = match take_value(&mut args, "--at")? {
+            None => None,
+            Some(n) => match n.parse::<usize>() {
+                Ok(n) if n > 0 => Some(n - 1),
+                _ => {
+                    return Err(format!(
+                        "--at espera el número de una diapositiva, desde 1, no «{n}»"
+                    ));
+                }
+            },
+        };
+        if args.is_empty() && at.is_none() {
+            return Err(usage(
+                "present <archivo|carpeta|url|deck.json>... [--title t] [--add] [--at n]",
+            ));
+        }
+        let deck = match args.is_empty() {
+            // `--at` alone moves the presentation on screen.
+            true => crate::present::Deck::default(),
+            false => {
+                let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+                crate::present::build(&args, &cwd, title)?
+            }
+        };
+        let add = add || args.is_empty();
+        let ctx = Context::from_env();
+        Ok(finish(submit(&ctx, Action::Present { deck, add, at }, wait)))
+    };
+    run().unwrap_or_else(fail)
+}
+
 /// `hangar diff <id|query> [file] [--branch] [--wait secs]`
 pub fn diff(args: &[String]) -> u8 {
     let run = || -> Result<u8, String> {
@@ -983,19 +1045,26 @@ pub fn view(args: &[String]) -> u8 {
         let ctx = Context::from_env();
         load_snapshot()?;
         let config = crate::config::Config::load_or_seed();
-        let usable = |v: &ViewRecord| v.project.as_ref().is_none_or(|p| ctx.may_use_folder(p));
-        let found = config.views.iter().find(|v| v.name == name && usable(v));
+        let found = config.views.iter().find(|v| v.name == name && usable_view(&ctx, v));
         if save {
             if found.is_some() {
                 return Err(format!("ya hay una vista «{name}»"));
             }
             let mut record = ViewRecord { name, ..config.filters };
-            record.project = record.project.filter(|p| ctx.may_use_folder(p));
+            // What the window shows may hold projects of the other account: the view keeps
+            // the caller's.
+            let mut own = record.chosen_projects();
+            own.retain(|p| ctx.may_use_folder(p));
+            record.choose_projects(&own);
             return Ok(finish(submit(&ctx, Action::SaveView { record }, QUICK_WAIT_SECS)));
         }
         let record = found.cloned().ok_or_else(|| format!("no encontré la vista «{name}»"))?;
         if delete {
-            let action = Action::DeleteView { name, project: record.project };
+            let action = Action::DeleteView {
+                name,
+                project: record.project,
+                more_projects: record.more_projects,
+            };
             return Ok(finish(submit(&ctx, action, QUICK_WAIT_SECS)));
         }
         Ok(finish(submit(&ctx, Action::Filter { record }, wait)))
@@ -1065,8 +1134,18 @@ pub fn remove_project(args: &[String]) -> u8 {
 
 /// Which repository `--project` names, among the ones the caller may see.
 fn find_repo(ctx: &Context, repos: &[PathBuf], name: &str) -> Result<PathBuf, String> {
+    find_repo_as(ctx, repos, name, None)
+}
+
+/// [`find_repo`] for a session opening on `chosen`, the caller's own account from `--account`.
+fn find_repo_as(
+    ctx: &Context,
+    repos: &[PathBuf],
+    name: &str,
+    chosen: Option<&Account>,
+) -> Result<PathBuf, String> {
     let wanted = name.to_lowercase();
-    let mine: Vec<&PathBuf> = repos.iter().filter(|r| ctx.may_use_folder(r)).collect();
+    let mine: Vec<&PathBuf> = repos.iter().filter(|r| ctx.may_use_folder_as(r, chosen)).collect();
     let by_path = mine.iter().find(|r| r.as_path() == Path::new(name));
     let by_name = mine.iter().find(|r| {
         r.file_name().map(|n| n.to_string_lossy().to_lowercase()) == Some(wanted.clone())
@@ -1084,7 +1163,7 @@ fn find_repo(ctx: &Context, repos: &[PathBuf], name: &str) -> Result<PathBuf, St
 }
 
 /// `hangar new (--project <p> --branch <b> | --dir <folder> | --chat <name>)
-/// [--prompt <text>] [--name <name>] [--background] [--wait secs]`
+/// [--account <profile>] [--prompt <text>] [--name <name>] [--background] [--wait secs]`
 pub fn new(args: &[String]) -> u8 {
     match new_inner(args) {
         Ok(code) => code,
@@ -1098,6 +1177,7 @@ fn new_inner(args: &[String]) -> Result<u8, String> {
     let branch = take_value(&mut args, "--branch")?;
     let dir = take_value(&mut args, "--dir")?;
     let chat = take_value(&mut args, "--chat")?;
+    let account = take_value(&mut args, "--account")?;
     let prompt = take_value(&mut args, "--prompt")?;
     let name = take_value(&mut args, "--name")?;
     let background = take_flag(&mut args, "--background");
@@ -1109,59 +1189,63 @@ fn new_inner(args: &[String]) -> Result<u8, String> {
     let ctx = Context::from_env();
     // Fails early, and before anything is created, when the window is closed.
     load_snapshot()?;
+    let chosen = ctx.chosen_account(account.as_deref())?;
     let home = ctx.resolver.home.clone();
     let id = crate::ids::new_id();
     // Where it opens, the account it runs as, and whether Hangar has to remember that account
     // because the folder rules alone would say otherwise.
-    let (folder, worktree, account, record, name) = match (project, dir, chat) {
+    let (folder, worktree, account, record, name, in_chat) = match (project, dir, chat) {
         (Some(project), None, None) => {
             let Some(branch) = branch else { return Err("--project necesita --branch".into()) };
             let repos = crate::config::Config::load_or_seed().repos;
-            let repo = find_repo(&ctx, &repos, &project)?;
+            let repo = find_repo_as(&ctx, &repos, &project, chosen.as_ref())?;
             // Recorded because the new worktree's folder may fall under other rules than the
             // repository's.
-            let account = ctx.resolver.for_folder(&repo);
-            (None, Some((repo, branch)), account, true, name)
+            let account = chosen.clone().unwrap_or_else(|| ctx.resolver.for_folder(&repo));
+            (None, Some((repo, branch)), account, true, name, false)
         }
         (None, Some(dir), None) => {
             let folder = crate::platform::canonicalize(&dir)
                 .map_err(|_| format!("no encontré la carpeta «{dir}»"))?;
-            if !folder.is_dir() || !ctx.may_use_folder(&folder) {
+            if !folder.is_dir() || !ctx.may_use_folder_as(&folder, chosen.as_ref()) {
                 return Err(format!("no encontré la carpeta «{dir}»"));
             }
-            let account = ctx.resolver.for_folder(&folder);
-            (Some(folder), None, account, false, name)
+            // A chosen account is recorded, so the session wakes on it whatever the folder
+            // rules say.
+            let record = chosen.is_some();
+            let account = chosen.clone().unwrap_or_else(|| ctx.resolver.for_folder(&folder));
+            (Some(folder), None, account, record, name, false)
         }
         (None, None, Some(chat)) => {
             // A free chat belongs to whoever opens it, the user's to the personal account, and
             // lives in that account's own chats folder.
-            let account =
-                ctx.caller.clone().unwrap_or_else(|| Account::from_config_dir(None, &home));
+            let account = chosen.clone().or_else(|| ctx.caller.clone());
+            let account = account.unwrap_or_else(|| Account::from_config_dir(None, &home));
             let base = crate::config::Config::load_or_seed().chats_dir;
             let chats_dir = ctx.resolver.chats_dir(&base, &account);
             let folder = super::chat_folder(&chats_dir, &chat)
                 .ok_or_else(|| format!("«{chat}» no sirve como nombre de chat"))?;
             std::fs::create_dir_all(&folder)
                 .map_err(|e| format!("no pude crear {}: {e}", folder.display()))?;
-            (Some(folder), None, account, true, name.or(Some(chat)))
+            (Some(folder), None, account, true, name.or(Some(chat)), true)
         }
         _ => return Err(NEW_USAGE.into()),
     };
     let profile = ctx.resolver.rules.profile_of(&account, &home).unwrap_or_default();
+    if run.is_some() && (folder.is_none() || in_chat) {
+        return Err("--terminal y --agent abren en una carpeta: usá --dir".into());
+    }
+    if run.as_deref() == Some(crate::pane::SHELL) && prompt.is_some() {
+        return Err("una terminal vacía no recibe --prompt".into());
+    }
     if record {
-        let what = if worktree.is_some() { "la sesión" } else { "el chat" };
+        let what = if in_chat { "el chat" } else { "la sesión" };
         accounts::record(&id, &account).map_err(|e| format!("no pude abrir {what}: {e}"))?;
     }
     let (repo, branch) = match worktree {
         Some((repo, branch)) => (Some(repo), Some(branch)),
         None => (None, None),
     };
-    if run.is_some() && (folder.is_none() || record) {
-        return Err("--terminal y --agent abren en una carpeta: usá --dir".into());
-    }
-    if run.as_deref() == Some(crate::pane::SHELL) && prompt.is_some() {
-        return Err("una terminal vacía no recibe --prompt".into());
-    }
     let action =
         Action::New { id, folder, repo, branch, name, prompt, background, account: profile, run };
     Ok(finish(submit(&ctx, action, wait)))
@@ -1412,6 +1496,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(view_summary(&view), "estados needs-you · las que esperan");
+        let mut one = ViewRecord::default();
+        one.choose_projects(&["/w/hangar".into()]);
+        assert_eq!(view_summary(&one), "proyecto hangar");
+        one.choose_projects(&["/w/hangar".into(), "/w/runway".into()]);
+        assert_eq!(view_summary(&one), "proyectos hangar,runway");
         assert_eq!(view_summary(&ViewRecord::default()), "todas");
     }
 

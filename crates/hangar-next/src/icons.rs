@@ -68,7 +68,6 @@ pub enum Icon {
     PanelLeftOpen,
     FoldAll,
     UnfoldAll,
-    ToEnd,
     FileText,
     Info,
     FolderOpen,
@@ -76,6 +75,7 @@ pub enum Icon {
     More,
     Columns,
     Commit,
+    PullRequest,
 }
 
 impl Icon {
@@ -130,7 +130,6 @@ impl Icon {
         Icon::PanelLeftOpen,
         Icon::FoldAll,
         Icon::UnfoldAll,
-        Icon::ToEnd,
         Icon::FileText,
         Icon::Info,
         Icon::FolderOpen,
@@ -138,6 +137,7 @@ impl Icon {
         Icon::More,
         Icon::Columns,
         Icon::Commit,
+        Icon::PullRequest,
     ];
 
     /// The icon's character in the bundled font and Lucide's name for it.
@@ -192,7 +192,6 @@ impl Icon {
             Icon::PanelLeftOpen => ("\u{e21d}", "panel-left-open"),
             Icon::FoldAll => ("\u{e228}", "chevrons-down-up"),
             Icon::UnfoldAll => ("\u{e211}", "chevrons-up-down"),
-            Icon::ToEnd => ("\u{e455}", "arrow-down-to-line"),
             Icon::FileText => ("\u{e0cc}", "file-text"),
             Icon::Info => ("\u{e0f9}", "info"),
             Icon::FolderOpen => ("\u{e247}", "folder-open"),
@@ -200,6 +199,7 @@ impl Icon {
             Icon::More => ("\u{e0b6}", "ellipsis"),
             Icon::Columns => ("\u{e098}", "columns-2"),
             Icon::Commit => ("\u{e0e3}", "git-commit-horizontal"),
+            Icon::PullRequest => ("\u{e0e5}", "git-pull-request"),
         }
     }
 

@@ -61,7 +61,7 @@ fn toast_xml(title: &str, body: &str) -> String {
     };
     format!(
         "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text>\
-         </binding></visual></toast>",
+         </binding></visual><audio silent=\"true\"/></toast>",
         safe(title),
         safe(body)
     )
@@ -115,5 +115,7 @@ mod tests {
         let xml = XmlDocument::new().unwrap();
         xml.LoadXml(&HSTRING::from(toast_xml("a <b> & \u{1}\"c\"", "x"))).unwrap();
         assert_eq!(xml.InnerText().unwrap().to_string(), "a <b> & \"c\"x");
+        // Hangar plays its own chime, so the system's toast sound stays off.
+        assert!(toast_xml("a", "b").contains("<audio silent=\"true\"/>"));
     }
 }

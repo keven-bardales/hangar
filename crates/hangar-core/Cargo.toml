@@ -22,6 +22,13 @@ serde.workspace = true
 serde_json.workspace = true
 # Phone tokens are kept in the config only as their SHA-256.
 sha2 = "0.10"
+# Notices to a phone whose app is closed are encrypted and signed (RFC 8291 and 8292), and the
+# phone's Face ID signatures are checked. No default features: keys come from `platform::random`.
+p256 = { version = "0.13", default-features = false, features = ["std", "ecdh", "ecdsa", "pkcs8"] }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
+hkdf = "0.12"
+# Compresses the phone app and its answers, which travel over mobile data; already in the build.
+flate2 = "1"
 # Decodes the audio Gemini returns; already in the workspace for the window.
 base64 = "0.22"
 

@@ -2,7 +2,7 @@
 //! permission, a question or a plan, answered by the key the terminal offers. Drawn by `App`
 //! (this file is a child of `app::chat`), with the reading in [`crate::chat::prompt`].
 
-use super::super::{App, Message, UI_MEDIUM, UI_STRONG, color};
+use super::super::{App, Message, UI_MEDIUM, UI_STRONG, color, later};
 use super::{ChatMsg, ChatSession, danger_soft, ghost, secondary, to_app};
 use crate::chat::prompt::{self, Answer, Asked, Kind, Pending};
 use crate::chat::{failure, todos};
@@ -13,6 +13,15 @@ use iced::{Border, Element, Length, Task};
 
 /// Screen rows read for the prompt: Claude Code's longest list fits in them.
 const SCREEN_ROWS: usize = 40;
+/// How many times the screen is read while the pointer walks to the trusting option of the
+/// trust dialog.
+const TRUST_STEPS: u8 = 8;
+/// How long after a key went to the trust dialog a new click on its card is ignored: as long
+/// as the walk to the trusting option may take.
+const TRUST_QUIET_MS: u64 = 6_000;
+/// How long the terminal is given to move the pointer before the screen is read again: a busy
+/// daemon hands the window a new screen a few hundred milliseconds late.
+const TRUST_STEP: std::time::Duration = std::time::Duration::from_millis(700);
 /// The tallest a proposed plan is drawn above the box before it scrolls.
 const PLAN_HEIGHT: f32 = 240.0;
 
@@ -35,7 +44,7 @@ const METER: f32 = 44.0;
 pub fn context_fill(status: &crate::chat::status::Status) -> Option<f32> {
     let percent = status.percent.map(|p| p as f32 / 100.0).or_else(|| {
         let (used, window) = (status.context?, status.window?);
-        (window > 0).then(|| used as f32 / window as f32)
+        (window > 0).then_some(used as f32 / window as f32)
     })?;
     Some(percent.clamp(0.0, 1.0))
 }
@@ -312,12 +321,71 @@ impl App {
     /// either; a question or a plan always waits on him, and Claude Code may not report it.
     pub(in crate::app) fn chat_prompt(&self, id: &str) -> Option<(Pending, Asked)> {
         let session = self.session(id)?;
-        let pending = prompt::pending(&self.chats.get(id)?.main)?;
         let needs = crate::cards::state_of(session, &self.local) == State::NeedsYou;
-        if pending.kind == Kind::Approval && !needs {
-            return None;
+        let waiting = prompt::pending(&self.chats.get(id)?.main)
+            .filter(|pending| pending.kind != Kind::Approval || needs);
+        if let Some(pending) = waiting
+            && let Some(asked) = self.screen_prompt(id)
+        {
+            return Some((pending, asked));
         }
-        Some((pending, self.screen_prompt(id)?))
+        self.terminal_prompt(id)
+    }
+
+    /// What the terminal asks on its own, with no call of the transcript behind it: the
+    /// folder's trust dialog, or a numbered menu that took the input box's place.
+    fn terminal_prompt(&self, id: &str) -> Option<(Pending, Asked)> {
+        let lines = self.attached.get(id)?.screen.last_lines(SCREEN_ROWS);
+        if prompt::trust(&lines).is_some() {
+            let asked = Asked { question: String::new(), choices: Vec::new() };
+            return Some((Pending::terminal(Kind::Trust), asked));
+        }
+        Some((Pending::terminal(Kind::Terminal), prompt::dialog(&lines)?))
+    }
+
+    /// "Confiar en la carpeta" or "No confiar" on the trust dialog. Its digits do nothing, so
+    /// the down arrow walks the pointer and Enter goes only once the screen shows it on "Yes";
+    /// Esc refuses. Each step reads the screen again, so nothing is pressed on another dialog.
+    pub(in crate::app) fn chat_trust(&mut self, id: &str, accept: bool, step: u8) -> Task<Message> {
+        use hangar_core::context::Trust;
+        let lines =
+            self.attached.get(id).map(|a| a.screen.last_lines(SCREEN_ROWS)).unwrap_or_default();
+        let now = hangar_core::ids::now_ms();
+        let Some(chat) = self.chats.get_mut(id) else { return Task::none() };
+        // The card stays until the terminal's next screen arrives, and a second click on it
+        // would press Enter on whatever dialog comes after this one.
+        if step == 0 && now < chat.trust_keyed_ms + TRUST_QUIET_MS {
+            return Task::none();
+        }
+        let again =
+            |step: u8| later(TRUST_STEP, to_app(ChatMsg::Trust(id.to_string(), accept, step)));
+        let key: &[u8] = match (prompt::trust(&lines), accept) {
+            // The dialog left after an earlier step: that was the answer.
+            (None, _) if step > 0 => return Task::none(),
+            (None, _) => {
+                chat.note = Some("La terminal ya no muestra esa pregunta: no mandé nada".into());
+                return Task::none();
+            }
+            (Some(_), false) => b"\x1b",
+            (Some(Trust::OnYes), true) => b"\r",
+            (Some(Trust::Elsewhere), true) if step >= TRUST_STEPS => {
+                chat.note = Some("No pude llegar a esa opción: contesta en la terminal".into());
+                return Task::none();
+            }
+            // Still the screen the last arrow was pressed on: the pointer's move has not been
+            // drawn yet, and a second arrow would carry it past the option.
+            (Some(Trust::Elsewhere), true) if step > 0 && chat.trust_seen == lines => {
+                return again(step + 1);
+            }
+            (Some(Trust::Elsewhere), true) => b"\x1b[B",
+        };
+        chat.trust_keyed_ms = now;
+        chat.trust_seen = lines;
+        self.send(|l| l.input(id, key));
+        match key == b"\x1b[B" {
+            true => again(step + 1),
+            false => Task::none(),
+        }
     }
 
     /// A click on a choice: its key goes to the terminal only if the screen still offers that
@@ -422,9 +490,43 @@ impl App {
                 .spacing(6)
                 .into()
             }
-            Kind::Question => {
+            Kind::Trust => {
+                let trust = |accept: bool| to_app(ChatMsg::Trust(id.to_string(), accept, 0));
+                let folder = self
+                    .session(id)
+                    .map(|s| s.folder.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let yes = button(text("Confiar en la carpeta").size(13).font(UI_MEDIUM))
+                    .padding([4, 12])
+                    .on_press(trust(true))
+                    .style(move |_, _| button::Style {
+                        background: Some(iced::Background::Color(color(p.accent.default))),
+                        text_color: color(p.bg.base),
+                        border: Border { radius: 6.0.into(), ..Border::default() },
+                        ..button::Style::default()
+                    });
+                let no = button(text("No confiar").size(13).font(UI_MEDIUM))
+                    .padding([4, 12])
+                    .on_press(trust(false))
+                    .style(move |_, status| danger_soft(p, status));
+                column![
+                    title("Claude Code pregunta si confías en esta carpeta"),
+                    text(folder).font(MONO).size(12).color(color(p.text.primary)),
+                    text("Podrá leer, editar y ejecutar archivos ahí. Sin eso no arranca.")
+                        .size(12)
+                        .color(color(p.text.secondary)),
+                    row![yes, no].spacing(6),
+                ]
+                .spacing(6)
+                .into()
+            }
+            Kind::Question | Kind::Terminal => {
+                let heading = match pending.kind {
+                    Kind::Terminal => "La terminal pregunta",
+                    _ => "Te pregunta",
+                };
                 let mut list = column![
-                    title("Te pregunta"),
+                    title(heading),
                     text(asked.question.clone())
                         .size(14)
                         .font(UI_MEDIUM)

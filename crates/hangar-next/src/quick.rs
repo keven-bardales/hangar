@@ -29,11 +29,18 @@ pub const ACTIONS: &[(&str, &str, Option<Action>)] = &[
         "y sus documentos Markdown y HTML · Ctrl+. a",
         Some(Action::Artifacts),
     ),
+    (
+        "Todos los pull requests",
+        "de todas las sesiones, con filtros · Ctrl+. y",
+        Some(Action::AllPrs),
+    ),
     ("La rama como pull request", "Ctrl+Shift+K", Some(Action::Branch)),
     ("Árbol de archivos", "Ctrl+Shift+B", Some(Action::Tree)),
     ("Modo panel", "Ctrl+Shift+M", Some(Action::PanelMode)),
     ("Barra lateral", "Ctrl+B", Some(Action::ToggleSidebar)),
     ("Quitar la vista y limpiar los filtros", "Ctrl+Shift+X", Some(Action::ClearFilters)),
+    ("Filtrar por proyecto", "ver solo uno, o varios con Tab", Some(Action::FilterProjects)),
+    ("Abrir panel de filtros", "Opciones, con el teclado", Some(Action::Filters)),
     ("Notificaciones", "Ctrl+Shift+I", Some(Action::Notifications)),
     ("Ir a la sesión que te necesita", "Ctrl+Shift+A", Some(Action::GoNeeds)),
     ("Modo atención", "Ctrl+Shift+Y", Some(Action::AttentionMode)),
@@ -47,6 +54,16 @@ pub const ACTIONS: &[(&str, &str, Option<Action>)] = &[
     ("Corridas", "tests y builds de los agentes, su memoria · Ctrl+. x", Some(Action::Runs)),
     ("Conectar teléfono", "QR, Tailscale y teléfonos conectados", Some(Action::Phone)),
     ("Ajustes", "tema, fuente, agentes, carpetas · Ctrl+,", Some(Action::Settings)),
+    (
+        "Nueva ventana",
+        "otra ventana de Hangar con su propio filtro y su botón en la barra de tareas",
+        Some(Action::NewWindow),
+    ),
+    (
+        "Letra de esta ventana",
+        "en su ícono y su título; las ventanas con letra abren con Hangar",
+        Some(Action::WindowLetter),
+    ),
 ];
 
 /// What a result does when chosen.
@@ -119,8 +136,11 @@ pub fn items(
         .into_iter()
         .map(|c| {
             let subtitle = format!("{} · {}", c.project, c.branch_name);
+            // Its branch's pull request finds it too, even when the conversation never named it.
+            let mut links = c.links.clone();
+            links.extend(c.pr.as_ref().map(|pr| pr.url.clone()).filter(|u| !links.contains(u)));
             Item::new(Kind::Session, c.title.clone(), subtitle, format!("s:{}", c.id))
-                .with_links(c.links.clone())
+                .with_links(links)
         })
         .collect();
     items.extend(

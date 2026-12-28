@@ -128,6 +128,8 @@ impl LinkRecord {
 pub struct ViewRecord {
     #[serde(default)]
     pub name: String,
+    /// The project the view shows, or the first of them when it shows several: a Hangar that
+    /// reads only this field then shows part of the view, never a project it left out.
     #[serde(default)]
     pub project: Option<PathBuf>,
     /// A `State` slug, from when the filter took one state. Read when `states` is empty so a
@@ -160,6 +162,35 @@ pub struct ViewRecord {
     /// Projects left out of the list: "everything but these".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hide_projects: Vec<PathBuf>,
+    /// The projects the view shows besides `project`, when it shows several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_projects: Vec<PathBuf>,
+}
+
+impl ViewRecord {
+    /// Every project the view shows, each once; none means every project.
+    pub fn chosen_projects(&self) -> Vec<PathBuf> {
+        let mut chosen: Vec<PathBuf> = Vec::new();
+        for project in self.project.iter().chain(&self.more_projects) {
+            if !chosen.contains(project) {
+                chosen.push(project.clone());
+            }
+        }
+        chosen
+    }
+
+    /// Whether this is the saved view `name` that shows exactly `projects`. The same name
+    /// over other projects is another view, so a caller that may name only some of a view's
+    /// projects cannot reach it.
+    pub fn is_view(&self, name: &str, projects: &[PathBuf]) -> bool {
+        self.name == name && self.chosen_projects() == projects
+    }
+
+    /// Makes the view show these projects: the first in `project`, the others beside it.
+    pub fn choose_projects(&mut self, chosen: &[PathBuf]) {
+        self.project = chosen.first().cloned();
+        self.more_projects = chosen.iter().skip(1).cloned().collect();
+    }
 }
 
 /// A session put off by hand from the queue of waiting sessions: it leaves the queue and the
@@ -209,6 +240,43 @@ pub struct PhoneRecord {
     /// `http://localhost:8081`. Empty, which is the default, sends no CORS header at all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dev_origins: Vec<String>,
+    /// The key that signs the notices sent to a closed app; made on the first start.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub push_key: String,
+    /// The phones that asked for those notices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub push: Vec<PushRecord>,
+    /// The session of "Mi computadora", the agent of the home folder the phone opens first.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub computer: String,
+}
+
+impl PhoneRecord {
+    /// Takes a device out, with its notices. Whether it was there.
+    pub fn forget(&mut self, device: &str) -> bool {
+        let before = self.devices.len();
+        self.devices.retain(|d| d.id != device);
+        self.push.retain(|p| p.device != device);
+        self.devices.len() != before
+    }
+}
+
+/// Where a phone's notices go when its app is closed, as its browser handed it over.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PushRecord {
+    /// Its address at the push service of Apple, Google, Mozilla or Microsoft.
+    pub endpoint: String,
+    /// The phone's public key and secret, both base64url, which only it can decrypt with.
+    pub p256dh: String,
+    pub auth: String,
+    /// The paired device it belongs to; empty when it came with the owner's token.
+    #[serde(default)]
+    pub device: String,
+    /// The address the phone opens the app with, which a tapped notice goes back to.
+    pub origin: String,
+    /// Also when an agent finishes, and not only when it needs him.
+    #[serde(default)]
+    pub all: bool,
 }
 
 impl Default for PhoneRecord {
@@ -219,6 +287,9 @@ impl Default for PhoneRecord {
             token: String::new(),
             devices: Vec::new(),
             dev_origins: Vec::new(),
+            push_key: String::new(),
+            push: Vec::new(),
+            computer: String::new(),
         }
     }
 }
@@ -236,6 +307,20 @@ pub struct DeviceRecord {
     /// When it last called the API, in milliseconds since the epoch, kept to the minute.
     #[serde(default)]
     pub last_seen: u64,
+    /// The key it proves who holds it with, when it asks for Face ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<LockRecord>,
+}
+
+/// The public half of a phone's Face ID key; see [`crate::unlock`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockRecord {
+    /// The credential's id, in base64url as the browser names it.
+    pub credential: String,
+    /// The key, an uncompressed P-256 point in base64url.
+    pub key: String,
+    /// The address the app was open at, the only one the key works for.
+    pub origin: String,
 }
 
 fn default_phone_port() -> u16 {
@@ -1163,6 +1248,38 @@ pub fn is_main_checkout(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_view_of_one_project_is_written_as_before_and_several_keep_the_first_in_project() {
+        let (hangar, runway) = (PathBuf::from("/w/hangar"), PathBuf::from("/w/runway"));
+        let mut view = ViewRecord::default();
+        view.choose_projects(std::slice::from_ref(&hangar));
+        let text = serde_json::to_string(&view).unwrap();
+        assert!(text.contains(r#""project":"/w/hangar""#), "{text}");
+        assert!(!text.contains("more_projects"), "one project adds no field: {text}");
+        assert_eq!(view.chosen_projects(), std::slice::from_ref(&hangar));
+
+        view.choose_projects(&[hangar.clone(), runway.clone(), hangar.clone()]);
+        assert_eq!(view.project, Some(hangar.clone()), "the first stays where it was read");
+        let back: ViewRecord =
+            serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
+        assert_eq!(back.chosen_projects(), [hangar.clone(), runway.clone()], "each one once");
+
+        let old: ViewRecord = serde_json::from_str(r#"{"project": "/w/runway"}"#).unwrap();
+        assert_eq!(old.chosen_projects(), std::slice::from_ref(&runway));
+        // Written by hand with no first project: the others still count.
+        let loose: ViewRecord =
+            serde_json::from_str(r#"{"more_projects": ["/w/runway"]}"#).unwrap();
+        assert_eq!(loose.chosen_projects(), std::slice::from_ref(&runway));
+        view.name = "dos".into();
+        assert!(view.is_view("dos", &[hangar.clone(), runway.clone()]));
+        assert!(!view.is_view("dos", std::slice::from_ref(&hangar)), "not by its first alone");
+        assert!(!view.is_view("otra", &[hangar.clone(), runway.clone()]));
+        assert!(loose.is_view("", std::slice::from_ref(&runway)) && !loose.is_view("", &[]));
+        view.name.clear();
+        view.choose_projects(&[]);
+        assert_eq!(view, ViewRecord::default(), "none chosen is every project");
+    }
 
     #[test]
     fn one_bad_agent_entry_is_skipped_and_the_rest_of_the_config_loads() {

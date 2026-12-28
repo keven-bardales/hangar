@@ -17,6 +17,11 @@ pub enum Kind {
     Question,
     /// `ExitPlanMode`: a plan to approve or keep working on.
     Plan,
+    /// A numbered dialog on the terminal that no call of the transcript explains, such as a
+    /// menu a command opened.
+    Terminal,
+    /// Claude Code's folder trust dialog, which only the arrows and Enter answer.
+    Trust,
 }
 
 /// The newest tool call the transcript has no answer for.
@@ -29,6 +34,19 @@ pub struct Pending {
     pub summary: String,
     /// The call's arguments as JSON, for the plan's text.
     pub input: String,
+}
+
+impl Pending {
+    /// What stands for the call when the terminal asks something on its own.
+    pub fn terminal(kind: Kind) -> Pending {
+        Pending {
+            kind,
+            turn: TurnId::default(),
+            tool: String::new(),
+            summary: String::new(),
+            input: String::new(),
+        }
+    }
 }
 
 /// One choice of the terminal's numbered list.
@@ -269,7 +287,12 @@ fn squeezed(text: &str) -> String {
 /// A row drawn as one of the input box's rules: a plain `─` line, never a dialog's corners.
 fn plain_rule(line: &str) -> bool {
     let line = line.trim();
-    line.chars().count() >= 10 && line.chars().all(|c| c == '─')
+    if line.chars().count() >= 10 && line.chars().all(|c| c == '─') {
+        return true;
+    }
+    // Claude Code writes the conversation's name into the rule: "──── Name ─".
+    let lead = line.chars().take_while(|c| *c == '─').count();
+    lead >= 10 && line.ends_with(" ─")
 }
 
 /// The rows of Claude Code's input box, its prompt row first; `None` when the screen does
@@ -375,6 +398,41 @@ pub fn unsent(lines: &[String], typed: &Typed) -> Option<bool> {
     Some(!held.is_empty() && starts_with_sent(&held, typed))
 }
 
+/// Whether Claude Code's input box is on screen and takes what is typed: the last block, with
+/// no trust dialog, permission or menu in its place.
+pub fn ready(lines: &[String]) -> bool {
+    input_box(lines).is_some()
+}
+
+/// Whether a dialog took the input box's place, so anything typed would answer it: the
+/// folder's trust dialog, or a numbered list with the pointer on a choice and no box under it.
+pub fn blocked(lines: &[String]) -> bool {
+    if trust(lines).is_some() {
+        return true;
+    }
+    box_rows(lines).is_none() && lines.iter().any(|l| pointed_choice(l))
+}
+
+/// What a dialog that took the input box's place asks, with its numbered choices. `None`
+/// when the box is on screen, or when the dialog has no numbered list to answer.
+pub fn dialog(lines: &[String]) -> Option<Asked> {
+    // The trust dialog ignores digits, so its choices cannot be picked by their number.
+    if trust(lines).is_some() || !blocked(lines) {
+        return None;
+    }
+    let asked = read(lines)?;
+    // The pointer sits on one of this list's choices: a list in the conversation has none.
+    let on = |row: &String, choice: &Choice| {
+        pointed_choice(row) && option(clean(row)).is_some_and(|(_, label)| label == choice.label)
+    };
+    asked.choices.iter().any(|choice| lines.iter().any(|row| on(row, choice))).then_some(asked)
+}
+
+/// Where the pointer is in the folder's trust dialog, when that dialog is on screen.
+pub fn trust(lines: &[String]) -> Option<hangar_core::context::Trust> {
+    hangar_core::context::trust_dialog(&lines.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +452,30 @@ mod tests {
 │   2. Yes, and don't ask again for cargo test commands in /w/x │
 │   3. No, and tell Claude what to do differently (esc) │
 ╰──────────────────────────────────────╯";
+
+    /// Claude Code writes the conversation's name into the top rule of its input box.
+    const NAMED_BOX: &str = "\
+✻ Worked for 22m 8s · done 12:01 PM · 29 messages hidden (/focus to show)
+                                                             context 35% [-]
+
+──────────────────────────────────────────────── Feedback visual y pacientes ─
+❯ pushea y publica los cambios porfavor
+──────────────────────────────────────────────────────────────────────────────";
+
+    #[test]
+    fn a_box_whose_top_rule_carries_the_conversation_name_still_takes_the_message() {
+        let lines = screen(NAMED_BOX);
+        let typed = Typed::new("pushea y publica los cambios porfavor", Vec::new(), Vec::new());
+        assert!(ready(&lines), "the box is on screen");
+        assert!(echoed(&lines, &typed), "the message shows in it, so Enter goes");
+        assert_eq!(
+            unsent(&lines, &typed),
+            Some(true),
+            "Retry presses Enter instead of typing it again"
+        );
+        let empty = NAMED_BOX.replace("pushea y publica los cambios porfavor", "");
+        assert_eq!(unsent(&screen(&empty), &typed), Some(false), "once it went the box is empty");
+    }
 
     #[test]
     fn a_permission_prompt_reads_as_its_question_and_numbered_choices() {
@@ -663,6 +745,47 @@ mod tests {
         let typed = Typed::new("hola", vec![], vec![]);
         assert_eq!(unsent(&idle_screen("❯"), &typed), Some(false));
         assert!(echoed(&idle_screen("❯ hola"), &typed));
+    }
+
+    /// The trust dialog as a session in a new folder shows it.
+    fn trust_screen() -> Vec<String> {
+        screen(
+            " Is this a project you trust?\n\n ❯ 1. Yes, I trust this folder\n   2. No, exit\n\n \
+             Enter to confirm · Esc to cancel",
+        )
+    }
+
+    /// A menu a command opened between the input box's rules.
+    fn menu_screen() -> Vec<String> {
+        boxed(&[], &[" Select model", " ❯ 1. Default", "   2. Sonnet"])
+    }
+
+    #[test]
+    fn a_dialog_in_the_boxs_place_blocks_typing() {
+        let trust = trust_screen();
+        assert!(blocked(&trust) && !ready(&trust), "typing here would answer it");
+        let menu = menu_screen();
+        assert!(blocked(&menu) && !ready(&menu), "a menu between the rules is no input box");
+    }
+
+    #[test]
+    fn a_numbered_list_above_the_input_box_blocks_nothing() {
+        let answered = boxed(&["❯ 1. primero esto", "⏺ 1. Uno", "  2. Dos"], &["❯ "]);
+        assert!(ready(&answered) && !blocked(&answered));
+        let starting = screen("Claude Code v2.1.337\n  cargando…");
+        assert!(!ready(&starting) && !blocked(&starting), "no box yet, and nothing asked");
+    }
+
+    #[test]
+    fn a_dialog_reads_as_its_choices_unless_only_the_arrows_answer_it() {
+        let trust = trust_screen();
+        assert_eq!(super::trust(&trust), Some(hangar_core::context::Trust::OnYes));
+        assert_eq!(dialog(&trust), None, "its numbers pick nothing: it has its own buttons");
+        let asked = dialog(&menu_screen()).expect("the menu's choices");
+        let labels: Vec<&str> = asked.choices.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, ["Default", "Sonnet"]);
+        let answered = boxed(&["❯ 1. primero esto", "⏺ 1. Uno", "  2. Dos"], &["❯ "]);
+        assert_eq!(dialog(&answered), None, "the box is there to type in");
     }
 
     #[test]

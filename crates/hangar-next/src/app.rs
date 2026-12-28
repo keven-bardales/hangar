@@ -12,20 +12,26 @@
 mod artifacts;
 mod browser_view;
 mod chat;
+mod chat_draft;
+mod chat_work;
 mod cli;
 mod code;
 mod dialogs;
+mod header_menu;
 mod media;
 mod modes;
+mod options_keys;
 mod overlays;
 mod panel;
 mod panes;
 mod phone;
+mod present;
 mod runs;
 mod settings;
 mod shell;
 mod sidebar;
 pub(crate) mod tabs;
+mod task_prs;
 // The measurement of `docs/performance.md`; it brings its own counting allocator.
 #[cfg(test)]
 #[path = "../benches/perf.rs"]
@@ -71,9 +77,17 @@ mod ui_tests_picks;
 #[cfg(test)]
 mod ui_tests_polish;
 #[cfg(test)]
+mod ui_tests_present;
+#[cfg(test)]
+mod ui_tests_projects;
+#[cfg(test)]
+mod ui_tests_prs;
+#[cfg(test)]
 mod ui_tests_qa;
 #[cfg(test)]
 mod ui_tests_scroll;
+#[cfg(test)]
+mod ui_tests_send;
 #[cfg(test)]
 mod ui_tests_settings;
 #[cfg(test)]
@@ -138,9 +152,12 @@ const PEEK_LINGER: Duration = Duration::from_millis(1000);
 const LOCAL_EVERY: Duration = Duration::from_secs(2);
 /// How long the daemon thread waits for news before checking that the window still listens.
 const DAEMON_IDLE: Duration = Duration::from_secs(1);
-/// The terminal font size steps of Ctrl+= and Ctrl+-, and its floor.
-const ZOOM_STEP: f32 = 1.0;
+/// The smallest terminal font size the settings can pick.
 const MIN_FONT: f32 = 7.0;
+/// How much Ctrl+= and Ctrl+- grow or shrink the whole window, and the zoom's limits.
+const ZOOM_STEP: f32 = 0.1;
+const ZOOM_MIN: f32 = 0.5;
+const ZOOM_MAX: f32 = 3.0;
 /// How many sessions Ctrl+Tab and Ctrl+K remember.
 const RECENT: usize = 20;
 /// How often the clock ticks while something on screen counts time: a pulsing dot, the
@@ -185,6 +202,24 @@ static PACE_US: AtomicU64 = AtomicU64::new(0);
 
 /// The refresh rate of the window's screen in millihertz, 0 while unknown.
 static SCREEN_MHZ: AtomicU64 = AtomicU64::new(0);
+
+/// How often output of terminals no view draws reaches the window: a terminal kept attached
+/// behind the chat updates the prompt, dialogs and dictation the chat reads from it four times
+/// a second, instead of rebuilding the window every frame the agent redraws its spinner.
+const HIDDEN_EVERY: Duration = Duration::from_millis(250);
+
+/// Whether a terminal no view draws printed since the window last refreshed its grids.
+static HIDDEN_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+/// Whether output no view draws waits for the window, taking the mark; see [`HIDDEN_EVERY`].
+fn hidden_output_due() -> bool {
+    HIDDEN_OUTPUT.swap(false, Ordering::AcqRel)
+}
+
+/// `scale` inside the zoom's limits, rounded to its steps so repeated presses land on 110 %.
+fn clamp_zoom(scale: f32) -> f32 {
+    ((scale * 10.0).round() / 10.0).clamp(ZOOM_MIN, ZOOM_MAX)
+}
 
 fn window_size() -> iced::Size {
     let bits = WINDOW.load(Ordering::Relaxed);
@@ -248,7 +283,10 @@ pub enum FilterChange {
     Attention,
     HideMain,
     HideDetached,
-    Project(Option<PathBuf>),
+    /// Adds a project to the ones the list shows, or takes it out of them.
+    ToggleProject(PathBuf),
+    /// Shows this project alone.
+    OnlyProject(PathBuf),
     /// Leaves a project out of the list, or puts it back.
     HideProject(PathBuf),
     /// Every project again: no project chosen and none left out.
@@ -257,6 +295,25 @@ pub enum FilterChange {
     Pr(String),
     View(String),
     Clear,
+}
+
+/// The open right-click menu of a session, from its card or from its tab.
+#[derive(Clone, Debug, PartialEq)]
+struct CardMenu {
+    id: String,
+    at: Point,
+    /// Opened on the session's tab, so it also offers closing the tabs around it.
+    on_tab: bool,
+}
+
+impl CardMenu {
+    fn on_card(id: String, at: Point) -> Self {
+        Self { id, at, on_tab: false }
+    }
+
+    fn on_tab(id: String, at: Point) -> Self {
+        Self { id, at, on_tab: true }
+    }
 }
 
 /// An entry of the card menu.
@@ -284,6 +341,10 @@ pub enum Message {
     PaneResized(pane_grid::ResizeEvent),
     /// The views of a session as tabs, side by side and the pinned pane.
     Views(panes::Msg),
+    /// The header's pull requests button: the session's Pull requests tab.
+    ShowPrs(String),
+    /// A change to the Pull requests tab's scope or filters.
+    Prs(task_prs::PrsMsg),
     Paste(Option<String>),
     /// The leader's guide may open if this chord, by its number, is still waiting.
     Guide(u64),
@@ -303,6 +364,14 @@ pub enum Message {
     Options(bool),
     Filter(FilterChange),
     ProjectSearch(String),
+    /// Enter in the project search of "Opciones": the control under the keyboard.
+    OptionsSubmit,
+    /// "Filtrar por proyecto": what was typed, Enter on the highlighted row, a row clicked
+    /// (that project alone) and a row's "sumar" or "quitar".
+    ProjectsInput(String),
+    ProjectsSubmit,
+    ProjectsChoose(usize),
+    ProjectsToggle(usize),
     PeekEnter(String),
     PeekOpen(u64),
     PeekLeave,
@@ -343,8 +412,10 @@ pub enum Message {
     /// Opens the box that asks for a name or an icon.
     Ask(Ask),
     PromptInput(String),
-    /// Chooses the account of the free chat the prompt box is naming, by its place.
-    ChatAccount(usize),
+    /// Chooses the Claude account of the session the open box is creating, by its place.
+    Account(usize),
+    /// The profile the folder rules give each folder, read off the window's thread.
+    FolderProfiles(HashMap<PathBuf, String>),
     PromptSubmit,
     /// Marks a session unread, or read, in its saved record.
     Mark(String, bool),
@@ -390,7 +461,8 @@ pub enum Message {
     WorktreeChoose(PathBuf),
     WorktreeName(String),
     WorktreeCreate,
-    WorktreeNamed(PathBuf, String),
+    /// The repository, the free branch name and the account chosen when "Crear" was pressed.
+    WorktreeNamed(PathBuf, String, Option<String>),
     /// "Marcar como" one of the four states.
     MarkState(String, State),
     /// "Borrar el worktree…", and its question once git said what would be lost.
@@ -405,8 +477,8 @@ pub enum Message {
     BellGo(String),
     BellReadAll,
     BellClear,
-    /// A tab's right-click menu, "Cerrar", and the bulk entries.
-    TabMenu(Option<String>),
+    /// A right click on a session's tab: its card's menu, "Cerrar", and the bulk entries.
+    TabMenu(String),
     TabClose(String),
     TabCloseMany(Vec<String>),
     /// Panel mode starts: the window, whether it was maximized and its size.
@@ -415,6 +487,8 @@ pub enum Message {
     ToastClicked(String),
     /// The artifacts viewer and the links that open it.
     Artifact(artifacts::Msg),
+    /// A presentation `hangar present` put on screen.
+    Present(present::PresentMsg),
     /// The browser view of a session ("Navegador").
     Browser(browser_view::Msg),
     /// The clipboard held a picture, saved here for this session, or it could not be saved.
@@ -459,6 +533,15 @@ pub enum Message {
     WindowState(bool, iced::Size),
     /// The "+" of a pane's tab strip: its menu for a worktree, where the pointer is.
     PlusMenu(Option<(PathBuf, Pane)>),
+    /// A menu of a pane's header for a session, where the pointer is, or none to close it.
+    HeaderMenu(Option<(String, Pane, header_menu::Group)>),
+    /// A row of a header menu: the menu closes and the row's message runs.
+    HeaderPick(Box<Message>),
+    /// "Ver cambios" of a pull request of the task: the session with its branch, and the
+    /// branch's whole diff.
+    PrChanges(String),
+    /// A window key pressed while the artifact page held the keyboard.
+    PageKey(Action),
     /// A new tab in this worktree, in this pane: an agent or an empty terminal.
     NewTab(PathBuf, Pane, crate::dialogs::NewTab),
     /// For a session's code view: explorer, editors, search, review.
@@ -522,6 +605,11 @@ enum Overlay {
         needle: String,
         at: usize,
         actions: Option<usize>,
+    },
+    /// "Filtrar por proyecto": what was typed and the row the keyboard is on.
+    Projects {
+        needle: String,
+        at: usize,
     },
     Bandeja {
         at: usize,
@@ -612,6 +700,11 @@ pub enum Ask {
     AddRepo(bool),
     /// "Nuevo worktree en <repo> (nombre de la rama)".
     NewBranch(PathBuf),
+    /// "Letra de esta ventana".
+    Badge,
+    /// "Abrir con otra cuenta…": a new session in this session's folder on another account,
+    /// optionally named.
+    OtherAccount(String),
 }
 
 /// The keyboard session list: which card has the focus ring, and whether `g` waits for a
@@ -686,12 +779,18 @@ pub struct App {
     /// What the prompt box says under its field: a dialog under way or why a picture was
     /// refused.
     prompt_note: Option<String>,
-    /// The Claude accounts "Nuevo chat libre" offers, personal first, and the chosen one;
-    /// empty when `~/.claude-accounts.json` names fewer than two.
-    chat_accounts: Vec<String>,
-    chat_account: usize,
-    /// Reads those accounts each time the box opens, so an edit to the file shows at once.
-    read_chat_accounts: fn() -> Vec<String>,
+    /// The Claude accounts the box creating a session offers, personal first, and the one he
+    /// chose; empty when `~/.claude-accounts.json` names fewer than two. With no choice a
+    /// session opens on the account its folder rules give.
+    accounts: Vec<String>,
+    account: Option<usize>,
+    /// Reads those accounts each time a box opens, so an edit to the file shows at once.
+    read_accounts: fn() -> Vec<String>,
+    /// The profile the folder rules give each folder a box offered, the chip lit until he
+    /// chooses another.
+    folder_profiles: HashMap<PathBuf, String>,
+    /// Reads those profiles; it runs git, so only on a thread.
+    read_folder_profiles: fn(Vec<PathBuf>) -> HashMap<PathBuf, String>,
     /// The filters came from the config once; later readings do not undo his changes.
     filters_loaded: bool,
     /// The sidebar's order, held still while the pointer is on the list.
@@ -704,6 +803,9 @@ pub struct App {
     steady: cards::Steady,
     pointer_in_list: bool,
     attached: HashMap<String, Attached>,
+    /// How many views were built, which tells a terminal's output whether a recent view drew
+    /// its grid (`screen::Drawn`).
+    views: Arc<AtomicU64>,
     panes: pane_grid::State<Slot>,
     focus: Pane,
     metrics: Metrics,
@@ -715,12 +817,14 @@ pub struct App {
     chord: u64,
     guide: bool,
     options: bool,
+    /// The control of "Opciones" the keyboard is on, when the keyboard opened it.
+    options_at: Option<options_keys::Stop>,
     project_search: String,
     peek: Option<Peek>,
     /// Counts hover events, so a late timer for an older one does nothing.
     peek_seq: u64,
-    /// The card whose menu is open, and where.
-    menu: Option<(String, Point)>,
+    /// The session whose menu is open, on its card or on its tab.
+    menu: Option<CardMenu>,
     /// The entry of the card's menu the keyboard is on.
     menu_at: Option<usize>,
     /// The card whose "×" was clicked once and now says "¿cerrar?".
@@ -766,6 +870,16 @@ pub struct App {
     chat_viewer: Option<iced::widget::image::Handle>,
     /// The artifacts viewer, and the mode each artifact was left in.
     artifacts: artifacts::Artifacts,
+    /// The Pull requests tab's scope and filters, the same for every session.
+    prs_filter: task_prs::PrsFilter,
+    /// The first window of the profile, not one opened with "Nueva ventana" (`--window`).
+    main_window: bool,
+    /// What an agent shows with `hangar present`, over the whole window.
+    presentation: Option<present::Presentation>,
+    /// The webview of a presentation's slide: a video, a PDF, an HTML or claude.ai page.
+    present_web: artifacts::web::Web,
+    /// The presenting session's chat beside the slides, kept for the next presentation.
+    present_chat: bool,
     /// The sessions shown with their browser, and what each view last heard.
     browsers: browser_view::Browsers,
     dictation: Option<Dictation>,
@@ -816,8 +930,6 @@ pub struct App {
     layout: panes::Layout,
     /// SVG logos by repository, made again when a reading changes them.
     svg_logos: HashMap<PathBuf, iced::widget::svg::Handle>,
-    /// The tab whose right-click menu is open, and where.
-    tab_menu: Option<(String, Point)>,
     /// The saved records already put each session on its conversation or its terminal.
     chatting_restored: bool,
     /// The `font` of the config last applied to the terminals.
@@ -828,6 +940,8 @@ pub struct App {
     endpoint: String,
     /// The "+" menu of a tab strip: the worktree, the pane, where it opened.
     plus_menu: Option<(PathBuf, Pane, Point)>,
+    /// The open menu of a pane's header.
+    header_menu: Option<header_menu::Open>,
     /// Whether the window has the keyboard, which fills the cursor of the focused pane.
     window_focused: bool,
     /// Whether the window is minimized: no clock, and output at four frames a second.
@@ -865,6 +979,14 @@ pub struct App {
 pub fn run(tokens: Tokens, profile: Option<PathBuf>, script: Script) -> iced::Result {
     let kept = crate::local::WindowRecord::read(&window_file(profile.as_deref()));
     let size = iced::Size::new(kept.width.unwrap_or(1440.0), kept.height.unwrap_or(900.0));
+    let colours = badge_colours(tokens.theme(&tokens.default_theme));
+    let icon = window_icon(kept.badge, &colours);
+    // An extra window tells the taskbar how to reopen it from a pinned button.
+    if crate::instance::name().is_some()
+        && let Some((rgba, size)) = icon_pixels(kept.badge, &colours)
+    {
+        crate::instance::mark_taskbar(profile.clone(), kept.badge, rgba, size);
+    }
     let mut application = iced::application(
         move || App::new(tokens.clone(), profile.clone(), script.clone()),
         App::update,
@@ -872,26 +994,51 @@ pub fn run(tokens: Tokens, profile: Option<PathBuf>, script: Script) -> iced::Re
     )
     .title(App::title)
     .subscription(App::subscription)
+    .scale_factor(App::scale_factor)
     .theme(App::theme)
     .default_font(UI)
     .window(iced::window::Settings {
         size,
         maximized: kept.maximized,
-        icon: window_icon(),
+        icon,
         ..iced::window::Settings::default()
     })
-    .antialiasing(true);
+    .antialiasing(antialiasing());
     for bytes in FONTS {
         application = application.font(bytes);
     }
     application.run()
 }
 
+/// Whether the window draws with 4x multisampling. Off: iced's rectangles and text are
+/// smoothed by their own shaders, and multisampling made the GPU draw and resolve a buffer four
+/// times the window's size every frame. `HANGAR_MSAA=1` turns it back on.
+fn antialiasing() -> bool {
+    std::env::var("HANGAR_MSAA").is_ok_and(|v| v == "1")
+}
+
 /// The brand logo at 256 px, for the title bar and, outside Windows, the taskbar; on Windows
 /// the taskbar also reads the icon resource `build.rs` embeds in the program.
-fn window_icon() -> Option<iced::window::Icon> {
-    let (rgba, width, height) = script::decode_png(include_bytes!("../assets/icon-256.png"))?;
-    iced::window::icon::from_rgba(rgba, width, height).ok()
+fn window_icon(badge: Option<char>, colours: &[[u8; 3]]) -> Option<iced::window::Icon> {
+    let (rgba, size) = icon_pixels(badge, colours)?;
+    iced::window::icon::from_rgba(rgba, size, size).ok()
+}
+
+/// The logo's pixels, with the window's letter drawn on when it has one.
+fn icon_pixels(badge: Option<char>, colours: &[[u8; 3]]) -> Option<(Vec<u8>, u32)> {
+    let (mut rgba, width, _) = script::decode_png(include_bytes!("../assets/icon-256.png"))?;
+    if let Some(letter) = badge {
+        crate::badge::draw(&mut rgba, width, letter, crate::badge::colour_of(letter, colours));
+    }
+    Some((rgba, width))
+}
+
+/// The colours a window's letter circle is drawn in, from the brand's tokens.
+fn badge_colours(p: &crate::tokens::Theme) -> Vec<[u8; 3]> {
+    [p.accent.default, p.pr.open, p.pr.merged, p.pr.closed]
+        .iter()
+        .map(|c| [c.r, c.g, c.b])
+        .collect()
 }
 
 fn color(c: Rgba) -> iced::Color {
@@ -987,7 +1134,7 @@ fn apply_family(family: Option<String>) {
 
 /// Where this window keeps its size, whether it was maximized and the list's width.
 fn window_file(profile: Option<&std::path::Path>) -> PathBuf {
-    hangar_core::config::roots(profile).state.join("hangar-next").join("window.json")
+    crate::instance::dir(profile).join("window.json")
 }
 
 /// A frame's budget at 60 frames a second: longer updates or views show as a stall.
@@ -1030,7 +1177,7 @@ fn message_kind(message: &Message) -> String {
 
 /// Where this window keeps the sessions left in the code view.
 fn modes_file(profile: Option<&std::path::Path>) -> PathBuf {
-    hangar_core::config::roots(profile).state.join("hangar-next").join("modes.json")
+    crate::instance::dir(profile).join("modes.json")
 }
 
 impl App {
@@ -1115,9 +1262,11 @@ impl App {
             filters: Filters::default(),
             pr_filter: String::new(),
             prompt_note: None,
-            chat_accounts: Vec::new(),
-            chat_account: 0,
-            read_chat_accounts: chat_accounts,
+            accounts: Vec::new(),
+            account: None,
+            read_accounts: accounts,
+            folder_profiles: HashMap::new(),
+            read_folder_profiles: hangar_core::accounts::folder_profiles,
             filters_loaded: false,
             order: Vec::new(),
             queue: cards::Queue::default(),
@@ -1125,6 +1274,7 @@ impl App {
             steady: cards::Steady::default(),
             pointer_in_list: false,
             attached: HashMap::new(),
+            views: Arc::default(),
             panes,
             focus,
             metrics,
@@ -1134,6 +1284,7 @@ impl App {
             chord: 0,
             guide: false,
             options: false,
+            options_at: None,
             project_search: String::new(),
             peek: None,
             peek_seq: 0,
@@ -1163,6 +1314,11 @@ impl App {
             chat_pictures: chat::PictureCache::default(),
             chat_viewer: None,
             artifacts: artifacts::Artifacts::default(),
+            prs_filter: task_prs::PrsFilter::default(),
+            main_window: crate::instance::is_main(),
+            presentation: None,
+            present_web: artifacts::web::Web::default(),
+            present_chat: false,
             browsers: browser_view::Browsers::default(),
             dictation: None,
             dictation_seq: 0,
@@ -1192,12 +1348,12 @@ impl App {
             focus_mode: false,
             layout: Default::default(),
             svg_logos: HashMap::new(),
-            tab_menu: None,
             chatting_restored: false,
             font_applied: None,
             theme_applied: String::new(),
             endpoint: String::new(),
             plus_menu: None,
+            header_menu: None,
             window_focused: true,
             minimized: false,
             sidebar_width: 370.0,
@@ -1294,8 +1450,13 @@ impl App {
     /// "Hangar · project/folder" of the focused session, so time trackers that read window
     /// titles know which work is on screen.
     fn title(&self) -> String {
+        let app = match (self.kept.badge, crate::instance::name()) {
+            (Some(letter), _) => format!("Hangar {letter}"),
+            (None, Some(name)) => format!("Hangar {name}"),
+            (None, None) => "Hangar".to_string(),
+        };
         let Some(session) = self.focused().and_then(|id| self.session(id)) else {
-            return "Hangar".into();
+            return app;
         };
         let folder = session.folder.file_name().map(|f| f.to_string_lossy().into_owned());
         let place = match (session.project.as_str(), folder) {
@@ -1303,7 +1464,7 @@ impl App {
             (project, Some(folder)) if folder != project => format!("{project}/{folder}"),
             (project, _) => project.to_string(),
         };
-        if place.is_empty() { "Hangar".into() } else { format!("Hangar \u{b7} {place}") }
+        if place.is_empty() { app } else { format!("{app} \u{b7} {place}") }
     }
 
     fn grid(&self, pane: Pane) -> screen::Size {
@@ -1345,6 +1506,13 @@ impl App {
             self.local.marked = standing;
             self.save_marks();
         }
+        // Once the daemon says a prompted session works, its own word takes over for good.
+        let sessions = &self.snapshot.sessions;
+        self.local.prompted.retain(|id, at| {
+            let reported = sessions.iter().find(|s| s.id == *id).map(|s| s.state.as_str());
+            let reported = reported.and_then(State::from_slug).unwrap_or(State::Done);
+            cards::prompted(*at, reported, now)
+        });
         let working: Vec<&str> = self
             .snapshot
             .sessions
@@ -1369,23 +1537,12 @@ impl App {
                 .filter(|s| local.settings.pinned.contains(&s.id))
                 .map(|s| s.id.clone())
                 .collect();
-            if !pinned.is_empty() {
-                for group in &mut fresh {
-                    group.ids.retain(|id| !pinned.contains(id));
-                }
-                match fresh.first_mut() {
-                    Some(group) => {
-                        group.ids.splice(0..0, pinned);
-                    }
-                    None => fresh.push(view::Group { title: None, ids: pinned }),
-                }
-            }
+            view::pins_first(&mut fresh, pinned);
         }
         let still = self.pointer_in_list
             || self.peek.as_ref().is_some_and(|p| p.open)
             || self.menu.is_some()
-            || self.options
-            || self.tab_menu.is_some();
+            || self.options;
         self.order = if still && !force { cards::hold(&self.order, &fresh) } else { fresh };
     }
 
@@ -1418,11 +1575,14 @@ impl App {
         }
         let Some(Handle(link, wake)) = self.handle.clone() else { return };
         let dirty = Arc::new(AtomicBool::new(true));
-        let notify = screen::notify(dirty.clone(), move || {
+        let drawn = screen::Drawn::new(self.views.clone());
+        let wake = move || {
             let _ = wake.send(());
-        });
+        };
+        let hidden = || HIDDEN_OUTPUT.store(true, Ordering::Release);
+        let notify = screen::notify(dirty.clone(), drawn.clone(), wake, hidden);
         let session = link.attach(id, grid.cols, grid.rows, notify);
-        let screen = Screen::new(session, dirty, self.palette.terminal);
+        let screen = Screen::new(session, dirty, drawn, self.palette.terminal);
         let asleep = self.session(id).is_some_and(|s| s.asleep);
         let attached = Attached {
             screen,
@@ -1436,10 +1596,12 @@ impl App {
         self.attached.insert(id.to_string(), attached);
     }
 
-    /// Whether a pane or a preview still shows `id`.
+    /// Whether a pane or a preview still shows `id`, or a chat message to it is still on its
+    /// way: its Enter waits on what the screen shows, which a detached session no longer has.
     fn needed(&self, id: &str) -> bool {
         self.preview.as_deref() == Some(id)
             || self.panes.iter().any(|(_, slot)| slot.session.as_deref() == Some(id))
+            || self.chats.get(id).is_some_and(|c| c.sending.iter().any(|s| s.on_its_way()))
     }
 
     fn release(&mut self, id: &str) {
@@ -1616,13 +1778,17 @@ impl App {
             Message::Local(local) => {
                 let first = !self.filters_loaded;
                 if first {
-                    self.filters = cards::filters_from(&local.settings.filters);
-                    self.pr_filter = local.settings.filters.pr.clone();
+                    // An extra window opens on its own filter, or on the first window's.
+                    let kept = self.kept.filters.clone();
+                    let record = kept.as_ref().unwrap_or(&local.settings.filters);
+                    self.filters = cards::filters_from(record);
+                    self.pr_filter = record.pr.clone();
                 }
                 self.filters_loaded = true;
                 let mut local = *local;
                 local.prs = self.slow.prs.clone();
                 local.marked = std::mem::take(&mut self.local.marked);
+                local.prompted = std::mem::take(&mut self.local.prompted);
                 // The reading thread knows nothing of the bell: without this, every reading
                 // reorders the list as if his unread notices were read.
                 local.notified = self.inbox.unread_panes();
@@ -1670,6 +1836,11 @@ impl App {
             Message::Mouse(surface, mouse) => return self.mouse(surface, mouse),
             Message::PaneClicked(pane) => return self.focus_pane(pane),
             Message::Views(msg) => return self.views_message(msg),
+            Message::ShowPrs(id) => {
+                self.prs_filter.all = false;
+                return self.set_view(&id, panes::View::PullRequests);
+            }
+            Message::Prs(msg) => self.prs_filter.update(msg),
             Message::PaneResized(event) => self.panes.resize(event.split, event.ratio),
             Message::Paste(Some(text)) => {
                 if let Some(id) = self.typing_target()
@@ -1732,10 +1903,12 @@ impl App {
             }
             Message::Options(open) => {
                 self.options = open;
+                self.options_at = None;
                 self.menu = None;
             }
             Message::Filter(change) => self.filter(change),
-            Message::ProjectSearch(text) => self.project_search = text,
+            Message::ProjectSearch(text) => self.options_search(text),
+            Message::OptionsSubmit => return self.options_activate(),
             Message::PeekEnter(id) => {
                 self.peek_seq += 1;
                 let reopening = self.peek.as_ref().is_some_and(|p| p.id == id && p.open);
@@ -1795,7 +1968,7 @@ impl App {
                 if id.is_some() {
                     self.peek = None;
                 }
-                self.menu = id.map(|id| (id, cursor()));
+                self.menu = id.map(|id| CardMenu::on_card(id, cursor()));
                 self.menu_at = None;
                 self.options = false;
                 self.bell_open = false;
@@ -1867,6 +2040,19 @@ impl App {
                 }
                 return self.palette_run();
             }
+            Message::ProjectsInput(text) => {
+                if let Overlay::Projects { needle, at } = &mut self.overlay {
+                    *needle = text;
+                    *at = 0;
+                }
+            }
+            Message::ProjectsSubmit => {
+                if let Overlay::Projects { at, .. } = &self.overlay {
+                    return self.projects_pick(*at, true);
+                }
+            }
+            Message::ProjectsChoose(index) => return self.projects_pick(index, true),
+            Message::ProjectsToggle(index) => return self.projects_pick(index, false),
             Message::BandejaInput(text) => {
                 if let Overlay::Bandeja { reply, .. } = &mut self.overlay {
                     *reply = text;
@@ -1896,12 +2082,18 @@ impl App {
                 return Task::batch([self.ask(Ask::AddRepo(back)), self.pick_repo(back)]);
             }
             Message::Ask(ask) => return self.ask(ask),
-            Message::ChatAccount(at) => {
-                if at < self.chat_accounts.len() {
-                    self.chat_account = at;
+            Message::Account(at) => {
+                if at < self.accounts.len() {
+                    self.account = Some(at);
                 }
-                return iced::widget::operation::focus(iced::widget::Id::new("prompt"));
+                let field = match self.overlay {
+                    Overlay::Picker { .. } => "picker",
+                    Overlay::Worktree(_) => "worktree-search",
+                    _ => "prompt",
+                };
+                return iced::widget::operation::focus(iced::widget::Id::new(field));
             }
+            Message::FolderProfiles(found) => self.folder_profiles.extend(found),
             Message::PromptInput(value) => {
                 if let Overlay::Prompt { text, .. } = &mut self.overlay {
                     *text = value;
@@ -1952,14 +2144,24 @@ impl App {
             Message::CloseOverlay => self.overlay = Overlay::None,
             Message::OpenPhone => return self.phone_open(),
             Message::Phone(message) => return self.phone_message(message),
-            Message::Chat(message) => return self.chat_message(message),
+            Message::Chat(message) => {
+                let background = matches!(message, chat::ChatMsg::Event(..));
+                let task = self.chat_message(message);
+                // What he left unsent survives a restart, a crash or another window.
+                if !background {
+                    self.keep_drafts();
+                }
+                return task;
+            }
             Message::Artifact(message) => return self.artifact_message(message),
+            Message::Present(message) => return self.present_message(message),
             Message::Browser(message) => return self.browser_message(message),
             Message::Tick => {
                 if self.steady.ripen(&mut self.snapshot.sessions, now_ms()) {
                     self.reorder(false);
                 }
-                return Task::batch([self.ui_turns(), self.tick(), self.phone_tick()]);
+                let overdue = self.chat_overdue();
+                return Task::batch([self.ui_turns(), self.tick(), self.phone_tick(), overdue]);
             }
             Message::QuietPicker(open) => self.quiet_picker = open,
             Message::QuietSet(on, until) => {
@@ -1981,8 +2183,9 @@ impl App {
                 }
             }
             Message::PickerOpen(folder) => {
+                let account = self.chosen_profile();
                 self.overlay = Overlay::None;
-                self.open_in(folder);
+                self.open_in(folder, account);
             }
             Message::PickerFirst => {
                 let Overlay::Picker { needle } = &self.overlay else { return Task::none() };
@@ -2010,7 +2213,9 @@ impl App {
                 }
             }
             Message::WorktreeCreate => return self.create_worktree(),
-            Message::WorktreeNamed(repo, branch) => return self.request_worktree(repo, branch),
+            Message::WorktreeNamed(repo, branch, account) => {
+                return self.request_worktree(repo, branch, account);
+            }
             Message::MarkState(id, state) => self.mark_state(id, state),
             Message::DeleteAsk(id) => return self.delete_ask(id),
             Message::DeleteReady(id, warning) => self.delete_ready(id, warning),
@@ -2035,11 +2240,15 @@ impl App {
             }
             Message::TabMenu(id) => {
                 self.plus_menu = None;
-                self.tab_menu = id.map(|id| (id, cursor()));
-                self.menu = None;
+                self.header_menu = None;
+                self.peek = None;
+                self.menu = Some(CardMenu::on_tab(id, cursor()));
+                self.menu_at = None;
+                self.options = false;
+                self.bell_open = false;
             }
             Message::TabClose(id) => {
-                self.tab_menu = None;
+                self.menu = None;
                 self.send(|l| l.close(&id));
             }
             Message::TabCloseMany(victims) => self.close_tabs(victims),
@@ -2048,7 +2257,32 @@ impl App {
             }
             Message::PlusMenu(place) => {
                 self.plus_menu = place.map(|(folder, pane)| (folder, pane, cursor()));
-                self.tab_menu = None;
+                self.menu = None;
+                self.header_menu = None;
+            }
+            Message::HeaderMenu(open) => {
+                self.header_menu = open.map(|(session, pane, group)| header_menu::Open {
+                    session,
+                    pane,
+                    group,
+                    at: cursor(),
+                });
+                self.plus_menu = None;
+                self.menu = None;
+            }
+            Message::HeaderPick(message) => {
+                self.header_menu = None;
+                return self.update(*message);
+            }
+            Message::PageKey(action) => {
+                self.artifacts.web.clicked_outside();
+                return self.run(action);
+            }
+            Message::PrChanges(id) => {
+                if self.focused() != Some(id.as_str()) {
+                    self.show(id);
+                }
+                return self.run(Action::Branch);
             }
             Message::NewTab(folder, pane, what) => {
                 self.plus_menu = None;
@@ -2137,9 +2371,11 @@ impl App {
             Message::WindowState(maximized, size) => {
                 self.kept.maximized = maximized;
                 // A maximized window keeps the size it comes back to.
+                // The window opens at this size before any zoom applies.
                 if !maximized {
-                    self.kept.width = Some(size.width);
-                    self.kept.height = Some(size.height);
+                    let scale = self.scale_factor();
+                    self.kept.width = Some(size.width * scale);
+                    self.kept.height = Some(size.height * scale);
                 }
                 self.keep_window();
             }
@@ -2201,6 +2437,27 @@ impl App {
         }
     }
 
+    /// Puts `asked` (one letter or digit, or nothing) on this window's icon and title, and on
+    /// Windows tells the taskbar how to reopen this window from a pinned button.
+    fn set_badge(&mut self, asked: &str) -> Task<Message> {
+        let letter = crate::badge::letter(asked);
+        if letter.is_none() && !asked.trim().is_empty() {
+            self.set_notice("La letra de la ventana es una letra o un número");
+            return Task::none();
+        }
+        self.kept.badge = letter;
+        self.keep_window();
+        let Some((rgba, size)) = icon_pixels(letter, &badge_colours(&self.palette)) else {
+            return Task::none();
+        };
+        #[cfg(not(test))]
+        crate::instance::mark_taskbar(self.profile.clone(), letter, rgba.clone(), size);
+        let Ok(icon) = iced::window::icon::from_rgba(rgba, size, size) else {
+            return Task::none();
+        };
+        iced::window::latest().and_then(move |id| iced::window::set_icon(id, icon.clone()))
+    }
+
     fn keep_window(&self) {
         let (kept, file) = (self.kept.clone(), window_file(self.profile.as_deref()));
         write_later(move || {
@@ -2212,29 +2469,37 @@ impl App {
 
     /// Hands the notifications the inbox took to the desktop, unless "No molestar" holds
     /// them: then they wait in the list and in "Mientras no estabas".
-    fn tell(&self, told: Vec<hangar_core::notify::Notification>, quiet: bool) {
-        if quiet || !terminal::may_start_programs() {
+    fn tell(
+        &self,
+        told: Vec<hangar_core::notify::Notification>,
+        quiet: bool,
+        sessions: &[SessionInfo],
+    ) {
+        if quiet || told.is_empty() || !terminal::may_start_programs() {
             return;
         }
-        for notification in told {
-            #[cfg(windows)]
-            if let Err(e) = crate::toast::show(
-                &notification.pane,
-                &notification.summary(),
-                &notification.project,
-            ) {
-                eprintln!("hangar-next: the toast was not shown: {e}");
-            }
-            // Linux: the desktop's own notifications, through `notify-send`; a click opens it.
-            #[cfg(not(windows))]
-            if let Err(e) = crate::notify_desktop::show(
-                &notification.pane,
-                &notification.summary(),
-                &notification.project,
-            ) {
-                eprintln!("hangar-next: the notification was not shown: {e}");
-            }
+        // Each window tells about the sessions it shows, so a toast and the lit taskbar button
+        // lead to the window that holds the session, and none is told twice.
+        let me = crate::instance::name();
+        let windows: Vec<(String, view::Filters)> =
+            crate::instance::open_extras(self.profile.as_deref())
+                .into_iter()
+                .map(|(name, record)| {
+                    let filters = match Some(name.as_str()) == me {
+                        true => self.filters.clone(),
+                        false => cards::filters_from(&record),
+                    };
+                    (name, filters)
+                })
+                .collect();
+        let told: Vec<_> = told
+            .into_iter()
+            .filter(|n| cards::notifies_here(&n.pane, sessions, &self.local, &windows, me))
+            .collect();
+        if told.is_empty() {
+            return;
         }
+        announce(told);
     }
 
     /// Takes the events the client heard of since the last look. The first time ever, every
@@ -2314,7 +2579,9 @@ impl App {
     /// counts time, rarely when nothing on screen changes with it, and not at all while the
     /// window is minimized and nothing waits on it.
     pub(super) fn tick_every(&self) -> Option<Duration> {
-        if self.turns.waiting() > 0 || self.window_moved() {
+        // A chat message on its way is settled by the clock if its own looks were lost.
+        let sending = self.chats.values().any(|c| c.sending.iter().any(|s| s.on_its_way()));
+        if self.turns.waiting() > 0 || self.window_moved() || sending {
             return Some(TICK_EVERY);
         }
         if self.minimized {
@@ -2328,9 +2595,10 @@ impl App {
 
     /// Whether the window's size changed since it was kept.
     fn window_moved(&self) -> bool {
-        let size = window_size();
+        let (size, scale) = (window_size(), self.scale_factor());
         WINDOW.load(Ordering::Relaxed) != 0
-            && (self.kept.width, self.kept.height) != (Some(size.width), Some(size.height))
+            && (self.kept.width, self.kept.height)
+                != (Some(size.width * scale), Some(size.height * scale))
     }
 
     /// Whether something on screen changes by the second: a pulsing dot in the list, the
@@ -2492,6 +2760,12 @@ impl App {
             let bytes: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
             self.send(|l| l.input(&id, bytes));
         }
+        if focused {
+            // The daemon sends `hangar show` and the other screen requests to the window
+            // used last, so the one he brings to the front takes them.
+            let showing = self.focused().map(String::from);
+            self.send(|l| l.showing(showing.as_deref()));
+        }
         if !focused {
             self.unfocused_since.get_or_insert(now_ms());
             return let_go.unwrap_or_else(Task::none);
@@ -2527,12 +2801,21 @@ impl App {
             FilterChange::Attention => f.only_waiting = !f.only_waiting,
             FilterChange::HideMain => f.hide_default_branch = !f.hide_default_branch,
             FilterChange::HideDetached => f.hide_detached = !f.hide_detached,
-            FilterChange::Project(project) => {
-                // Choosing a project shows it, even one he had left out.
-                if let Some(chosen) = &project {
-                    f.hide_projects.retain(|h| h != chosen);
+            FilterChange::ToggleProject(project) => {
+                match f.projects.iter().position(|p| *p == project) {
+                    Some(at) => {
+                        f.projects.remove(at);
+                    }
+                    None => {
+                        // Choosing a project shows it, even one he had left out.
+                        f.hide_projects.retain(|h| *h != project);
+                        f.projects.push(project);
+                    }
                 }
-                f.project = project;
+            }
+            FilterChange::OnlyProject(project) => {
+                f.hide_projects.retain(|h| *h != project);
+                f.projects = vec![project];
             }
             FilterChange::HideProject(project) => {
                 match f.hide_projects.iter().position(|h| *h == project) {
@@ -2540,15 +2823,13 @@ impl App {
                         f.hide_projects.remove(at);
                     }
                     None => {
-                        if f.project.as_ref() == Some(&project) {
-                            f.project = None;
-                        }
+                        f.projects.retain(|p| *p != project);
                         f.hide_projects.push(project);
                     }
                 }
             }
             FilterChange::AllProjects => {
-                f.project = None;
+                f.projects.clear();
                 f.hide_projects.clear();
             }
             FilterChange::Pr(slug) => {
@@ -2568,7 +2849,13 @@ impl App {
         self.reorder(true);
         // The current filters persist, so the list opens as he left it.
         let record = self.record("");
-        if self.config.as_ref().is_some_and(|c| c.filters != record) {
+        if !self.main_window {
+            // An extra window keeps its filter to itself, so the first one's stays as it is.
+            if self.kept.filters.as_ref() != Some(&record) {
+                self.kept.filters = Some(record);
+                self.keep_window();
+            }
+        } else if self.config.as_ref().is_some_and(|c| c.filters != record) {
             self.save(|c| c.filters = record);
         }
     }
@@ -2614,11 +2901,12 @@ impl App {
                 let on_screen = self.focused().map(String::from);
                 let fresh = self.watch.observe(&snapshot.sessions, on_screen.as_deref(), now_ms());
                 let told = notices::record(&mut self.inbox, fresh, &snapshot.sessions);
-                self.tell(told, quiet.is_some());
+                self.tell(told, quiet.is_some(), &snapshot.sessions);
                 if !self.chatting_restored && !snapshot.sessions.is_empty() {
                     self.chatting_restored = true;
                     for record in records.iter().filter(|r| r.chatting) {
                         self.chats.entry(record.id.clone()).or_default().on = true;
+                        self.restore_draft(&record.id);
                     }
                 }
                 self.records = records.into_iter().map(|r| (r.id.clone(), r)).collect();
@@ -2779,7 +3067,7 @@ impl App {
             }
             "tabmenu" => {
                 if let Some(id) = self.focused().map(String::from) {
-                    self.tab_menu = Some((id, Point::new(560.0, 70.0)));
+                    self.menu = Some(CardMenu::on_tab(id, Point::new(560.0, 70.0)));
                 }
             }
             "bell" => self.bell_open = true,
@@ -2825,7 +3113,7 @@ impl App {
             "list" => self.list = Some(ListMode { at: 0, g: false }),
             "menu" => {
                 if let Some(id) = cards::ids(&self.sidebar_model()).first().cloned() {
-                    self.menu = Some((id, Point::new(140.0, 220.0)));
+                    self.menu = Some(CardMenu::on_card(id, Point::new(140.0, 220.0)));
                 }
             }
             "hover" => {
@@ -2860,7 +3148,7 @@ impl App {
     }
 
     fn menu_do(&mut self, item: MenuItem) -> Task<Message> {
-        let Some((id, _)) = self.menu.take() else { return Task::none() };
+        let Some(CardMenu { id, .. }) = self.menu.take() else { return Task::none() };
         let Some(card) = self.card(&id) else { return Task::none() };
         match item {
             MenuItem::OpenIn(index) => {
@@ -2902,27 +3190,45 @@ impl App {
     fn ask(&mut self, ask: Ask) -> Task<Message> {
         let text = match &ask {
             Ask::Rename(id) => self.session(id).map(|s| s.name.clone()).unwrap_or_default(),
-            Ask::SaveView | Ask::NewChat | Ask::AddRepo(_) | Ask::NewBranch(_) => String::new(),
+            Ask::SaveView
+            | Ask::NewChat
+            | Ask::AddRepo(_)
+            | Ask::NewBranch(_)
+            | Ask::OtherAccount(_) => String::new(),
+            Ask::Badge => self.kept.badge.map(String::from).unwrap_or_default(),
             Ask::Icon(repo, _) => self.local.settings.icons.get(repo).cloned().unwrap_or_default(),
         };
-        if ask == Ask::NewChat {
-            self.chat_accounts = (self.read_chat_accounts)();
-            self.chat_account = 0;
-        }
+        let offered = match &ask {
+            Ask::NewChat => {
+                // No folders to read, so the task is empty.
+                let none = self.offer_accounts(Vec::new());
+                // A free chat's folder says nothing of its account, so personal is chosen.
+                self.account = (!self.accounts.is_empty()).then_some(0);
+                none
+            }
+            Ask::NewBranch(repo) => self.offer_accounts(vec![repo.clone()]),
+            Ask::OtherAccount(id) => {
+                let folder = self.session(id).map(|s| s.folder.clone());
+                self.offer_accounts(folder.into_iter().collect())
+            }
+            _ => Task::none(),
+        };
+        let lonely = matches!(ask, Ask::OtherAccount(_)) && self.accounts.is_empty();
         self.overlay = Overlay::Prompt { ask, text };
-        self.prompt_note = None;
+        self.prompt_note = lonely.then(|| ONE_ACCOUNT.to_string());
         self.menu = None;
         self.options = false;
         let field = iced::widget::Id::new("prompt");
-        iced::widget::operation::focus(field.clone())
-            .chain(iced::widget::operation::select_all(field))
+        let focus = iced::widget::operation::focus(field.clone())
+            .chain(iced::widget::operation::select_all(field));
+        Task::batch([focus, offered])
     }
 
     fn answer_prompt(&mut self, ask: Ask, text: &str) -> Task<Message> {
         match ask {
             Ask::NewChat if text.is_empty() => {}
             Ask::NewChat => {
-                let account = self.chat_accounts.get(self.chat_account).cloned();
+                let account = self.chosen_profile();
                 if let Some(link) = self.daemon() {
                     let id = link.new_chat(text, account.as_deref());
                     self.pending.insert(id, Pending::Chat);
@@ -2939,9 +3245,31 @@ impl App {
                     error: Some("Creando…".into()),
                     ..QuickWorktree::default()
                 });
-                return self.request_worktree(repo, text.to_string());
+                let account = self.chosen_profile();
+                return self.request_worktree(repo, text.to_string(), account);
+            }
+            Ask::OtherAccount(id) => {
+                let folder = self.session(&id).map(|s| s.folder.clone());
+                let account =
+                    self.lit_other(folder.as_deref()).and_then(|at| self.accounts.get(at));
+                let (Some(folder), Some(account)) = (folder, account.cloned()) else {
+                    // Nothing to open with: the box stays, saying why.
+                    let note =
+                        if self.accounts.is_empty() { ONE_ACCOUNT } else { "Elegí la cuenta" };
+                    self.prompt_note = Some(note.into());
+                    self.overlay =
+                        Overlay::Prompt { ask: Ask::OtherAccount(id), text: text.into() };
+                    return Task::none();
+                };
+                // A new conversation: Claude Code will not resume one of another account.
+                let name = (!text.is_empty()).then(|| text.to_string());
+                if let Some(link) = self.daemon() {
+                    let id = link.new_session(folder, name, Some(&account), false);
+                    self.pending.insert(id, Pending::Show);
+                }
             }
             Ask::Rename(id) => self.send(|l| l.rename(&id, text)),
+            Ask::Badge => return self.set_badge(text),
             Ask::SaveView if text.is_empty() => {}
             Ask::SaveView => {
                 let record = self.record(text);
@@ -3024,8 +3352,6 @@ impl App {
         let up = self.up();
         if let Mouse::Wheel(wheel) = mouse {
             let Some(attached) = self.attached.get_mut(&id) else { return Task::none() };
-            // The rows move by the touchpad's part of a row too, which the cache has drawn.
-            attached.cache.clear();
             let mode = attached.screen.mode();
             match attached.scroller.scroll(wheel, mode) {
                 crate::scroll::Scrolled::View(rows) => attached.screen.scroll(rows),
@@ -3280,6 +3606,15 @@ impl App {
         {
             return task;
         }
+        if let Some(task) = self.options_key(stroke) {
+            return task;
+        }
+        if matches!(self.overlay, Overlay::None)
+            && !self.options
+            && let Some(task) = self.present_key(stroke)
+        {
+            return task;
+        }
         if let Some(task) = self.term_key(stroke, text.as_deref()) {
             return task;
         }
@@ -3355,12 +3690,13 @@ impl App {
             return Some(Task::none());
         }
         if escape
-            && (self.menu.is_some() || self.options || self.bell_open || self.tab_menu.is_some())
+            && (self.menu.is_some() || self.options || self.bell_open || self.header_menu.is_some())
         {
+            self.header_menu = None;
             self.menu = None;
             self.options = false;
+            self.options_at = None;
             self.bell_open = false;
-            self.tab_menu = None;
             return Some(Task::none());
         }
         if self.quiet_picker {
@@ -3388,6 +3724,7 @@ impl App {
                 return Some(Task::none());
             }
             Overlay::Palette { .. } => return Some(self.palette_key(stroke)),
+            Overlay::Projects { .. } => return Some(self.projects_key(stroke)),
             Overlay::Bandeja { .. } => {
                 if escape {
                     self.overlay = Overlay::None;
@@ -3461,6 +3798,61 @@ impl App {
         Task::none()
     }
 
+    /// The rows of "Filtrar por proyecto" for what was typed: "Todos los proyectos" (`None`)
+    /// while the box is empty, then the projects whose name holds the text.
+    fn project_picks(&self, needle: &str) -> Vec<Option<cards::ProjectChoice>> {
+        let settings = &self.local.settings;
+        let found = cards::project_list(&settings.repos, &settings.chats_dir, needle, &[]);
+        let all = needle.trim().is_empty().then_some(None);
+        all.into_iter().chain(found.into_iter().map(Some)).collect()
+    }
+
+    fn projects_key(&mut self, stroke: Stroke) -> Task<Message> {
+        let Overlay::Projects { needle, at } = &self.overlay else { return Task::none() };
+        let (last, at) = (self.project_picks(needle).len().saturating_sub(1), *at);
+        let up = stroke.key == KeyName::Up || (stroke.ctrl && stroke.key == KeyName::Char('k'));
+        let down = stroke.key == KeyName::Down || (stroke.ctrl && stroke.key == KeyName::Char('j'));
+        match stroke.key {
+            KeyName::Escape => self.overlay = Overlay::None,
+            KeyName::Tab => return self.projects_pick(at, false),
+            KeyName::Enter => return self.projects_pick(at, true),
+            _ if up || down => {
+                let to = if up { at.saturating_sub(1) } else { (at + 1).min(last) };
+                if let Overlay::Projects { at, .. } = &mut self.overlay {
+                    *at = to;
+                }
+                return overlays::project_row_in_sight(to);
+            }
+            _ => {}
+        }
+        // Whatever else the box did not take stays out of the terminals.
+        Task::none()
+    }
+
+    /// Applies a row of "Filtrar por proyecto". `only` shows that project alone and closes the
+    /// box; otherwise the project joins or leaves the ones shown and the box stays. Nothing
+    /// but the project filter changes.
+    fn projects_pick(&mut self, index: usize, only: bool) -> Task<Message> {
+        let Overlay::Projects { needle, at } = &mut self.overlay else { return Task::none() };
+        *at = index;
+        let needle = needle.clone();
+        let Some(pick) = self.project_picks(&needle).into_iter().nth(index) else {
+            return Task::none();
+        };
+        match (pick, only) {
+            (None, _) => {
+                self.overlay = Overlay::None;
+                self.filter(FilterChange::AllProjects);
+            }
+            (Some(choice), true) => {
+                self.overlay = Overlay::None;
+                self.filter(FilterChange::OnlyProject(choice.path));
+            }
+            (Some(choice), false) => self.filter(FilterChange::ToggleProject(choice.path)),
+        }
+        Task::none()
+    }
+
     fn away_key(&mut self, stroke: Stroke) -> Task<Message> {
         let rows = self.away_rows();
         let Overlay::Away { at } = &mut self.overlay else { return Task::none() };
@@ -3502,12 +3894,12 @@ impl App {
             // The card's menu, from the keyboard: Shift+F10 or m, as the context menu key.
             KeyName::F(10) if stroke.shift => {
                 keep = false;
-                self.menu = current.map(|id| (id, Point::new(60.0, 160.0)));
+                self.menu = current.map(|id| CardMenu::on_card(id, Point::new(60.0, 160.0)));
                 self.menu_at = Some(0);
             }
             _ if plain('m') => {
                 keep = false;
-                self.menu = current.map(|id| (id, Point::new(60.0, 160.0)));
+                self.menu = current.map(|id| CardMenu::on_card(id, Point::new(60.0, 160.0)));
                 self.menu_at = Some(0);
             }
             KeyName::Enter => {
@@ -3549,7 +3941,8 @@ impl App {
             }
             _ if plain('.') => {
                 if let Some(id) = current {
-                    self.menu = Some((id, Point::new(140.0, 120.0 + 60.0 * mode.at as f32)));
+                    let at = Point::new(140.0, 120.0 + 60.0 * mode.at as f32);
+                    self.menu = Some(CardMenu::on_card(id, at));
                 }
             }
             _ if plain('u') => {
@@ -3713,7 +4106,28 @@ impl App {
     fn palette_search(&self, needle: &str) -> Vec<PaletteResult> {
         let titles: Vec<hangar_proto::LinkInfo> =
             self.details.values().flat_map(|d| d.links.iter().cloned()).collect();
-        quick::search(&self.palette_items(), needle, &titles)
+        let mut results = quick::search(&self.palette_items(), needle, &titles);
+        // A pasted pull request lists every session that holds it: say which one has it as
+        // its branch's pull request or opened it, and which ones only named it, owners first.
+        let owner = |item: &hangar_core::palette::Item| {
+            let Some(Pick::Session(id)) = quick::pick(&item.key) else { return None };
+            let card = self.card(&id)?;
+            let matches = |url: &str| hangar_core::session_links::matches(url, needle);
+            // The card shows an opened pull request as its own too, so ask that first.
+            if card.link_info.iter().any(|i| i.created && matches(&i.url)) {
+                return Some("abierto aquí");
+            }
+            card.pr.as_ref().is_some_and(|pr| matches(&pr.url)).then_some("PR de su rama")
+        };
+        let owns = |item: &hangar_core::palette::Item| owner(item).is_some();
+        for (item, link) in &mut results {
+            if let Some(label) = link.as_mut() {
+                let said = owner(item).unwrap_or("nombrado en su conversación");
+                *label = format!("{said}: {label}");
+            }
+        }
+        results.sort_by_key(|(item, link)| link.is_some() && !owns(item));
+        results
     }
 
     fn palette_run(&mut self) -> Task<Message> {
@@ -3733,7 +4147,7 @@ impl App {
             }
             Some(Pick::View(name)) => self.filter(FilterChange::View(name)),
             Some(Pick::Worktree(path)) | Some(Pick::Chat(path)) => {
-                self.open_in(PathBuf::from(path))
+                self.open_in(PathBuf::from(path), None)
             }
             Some(Pick::Action(Some(action))) => return self.run(action),
             Some(Pick::Action(None)) => {
@@ -3805,13 +4219,9 @@ impl App {
                 });
             }
             Action::ToggleSidebar => self.sidebar = !self.sidebar,
-            Action::FontBigger => self.zoom(ZOOM_STEP),
-            Action::FontSmaller => self.zoom(-ZOOM_STEP),
-            Action::FontReset => {
-                let configured = crate::terminal_view::font_size(&self.local.settings.font);
-                let base = configured.unwrap_or(self.tokens.type_style("mono").size);
-                self.zoom(base - self.metrics.font_size)
-            }
+            Action::ZoomIn => self.set_scale(self.scale_factor() + ZOOM_STEP),
+            Action::ZoomOut => self.set_scale(self.scale_factor() - ZOOM_STEP),
+            Action::ZoomReset => self.set_scale(1.0),
             Action::PreviousSession => self.step(-1),
             Action::NextSession => self.step(1),
             Action::GoNeeds => {
@@ -3871,6 +4281,12 @@ impl App {
             }
             Action::FocusMode => self.toggle_focus_mode(),
             Action::Artifacts => return self.show_documents(),
+            Action::AllPrs => return self.show_all_prs(),
+            Action::WindowLetter => return self.ask(Ask::Badge),
+            Action::NewWindow => match crate::instance::open_new(self.profile.as_deref()) {
+                Ok(name) => self.set_notice(format!("Abriendo la ventana {name}")),
+                Err(e) => self.set_notice(e),
+            },
             Action::Subagents => {
                 if let Some(id) = self.focused().map(String::from) {
                     // From the terminal it opens on the conversation, where the sidebar lives.
@@ -3969,6 +4385,16 @@ impl App {
                 }
             }
             Action::ClearFilters => self.filter(FilterChange::Clear),
+            Action::Filters => return self.open_options_with_keys(),
+            Action::FilterProjects => {
+                self.options = false;
+                self.options_at = None;
+                self.menu = None;
+                self.overlay = Overlay::Projects { needle: String::new(), at: 0 };
+                return iced::widget::operation::focus(iced::widget::Id::new(
+                    overlays::PROJECT_FILTER,
+                ));
+            }
             Action::AttentionMode => self.filter(FilterChange::Attention),
             Action::PreviousRecent => {
                 if let Some(id) = self.recent.get(1).cloned() {
@@ -4109,15 +4535,24 @@ impl App {
             self.send(|l| l.input(&id, &bytes));
             self.typed_in_terminal(&id);
             if let Some(attached) = self.attached.get_mut(&id) {
-                // Only a touchpad part way through a row drew the rows shifted.
-                if attached.scroller.part(attached.screen.mode()) != 0.0 {
-                    attached.cache.clear();
-                }
                 attached.scroller.reset();
             }
             self.refresh();
         }
         Task::none()
+    }
+
+    /// How big the whole window draws, 1 for its natural size.
+    fn scale_factor(&self) -> f32 {
+        self.kept.zoom.map_or(1.0, clamp_zoom)
+    }
+
+    /// Ctrl+= and Ctrl+-: the whole window grows or shrinks, and stays so the next time.
+    fn set_scale(&mut self, scale: f32) {
+        let scale = clamp_zoom(scale);
+        self.kept.zoom = (scale != 1.0).then_some(scale);
+        self.keep_window();
+        self.set_notice(format!("Zoom {:.0} %", scale * 100.0));
     }
 
     fn zoom(&mut self, by: f32) {
@@ -4155,7 +4590,11 @@ impl App {
             Some(every) => Subscription::run_with(every, tick_stream),
             None => Subscription::none(),
         };
-        let tick = Subscription::batch([tick, Subscription::run(toast_stream)]);
+        let tick = Subscription::batch([
+            tick,
+            Subscription::run(toast_stream),
+            Subscription::run(page_keys_stream),
+        ]);
         let chats = self
             .chat_watches()
             .into_iter()
@@ -4474,7 +4913,7 @@ impl App {
     fn converse_send(&mut self, id: &str, said: &str) -> Task<Message> {
         let message = hangar_core::speech::conversation::message(said);
         if self.chats.contains_key(id) {
-            return self.chat_say(id, message);
+            return self.chat_command(id, message);
         }
         self.send(|l| l.input(id, message.as_bytes()));
         later(Duration::from_millis(300), Message::Chat(chat::ChatMsg::Enter(id.to_string())))
@@ -4630,6 +5069,26 @@ fn toast_stream() -> impl iced::futures::Stream<Item = Message> {
     })
 }
 
+/// The window keys the artifact page hands back while it holds the keyboard.
+fn page_keys_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(4, async move |mut sender| {
+        let keys = artifacts::web::page_keys();
+        let spawned =
+            std::thread::Builder::new().name("hangar-next page keys".into()).spawn(move || {
+                use iced::futures::executor::block_on;
+                while let Ok(action) = keys.recv() {
+                    if block_on(sender.send(Message::PageKey(action))).is_err() {
+                        return;
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("hangar-next: could not listen to the page's keys: {e}");
+        }
+        std::future::pending::<()>().await;
+    })
+}
+
 /// The key as the keymap reads it: letters lowercase, and the shifted sign for punctuation so
 /// `Ctrl++` is `+` on every layout.
 fn stroke(key: &keyboard::Key, modified: &keyboard::Key, mods: Mods) -> Stroke {
@@ -4725,6 +5184,53 @@ fn named_key(named: Named) -> Option<Key> {
     })
 }
 
+/// Shows notifications on the thread that announces them, in the order they were told. A
+/// Windows toast is COM and registry calls, 8 to 30 ms each, that stalled the window when another
+/// session finished; the chime and the taskbar flash go with them.
+fn announce(told: Vec<hangar_core::notify::Notification>) {
+    type Queue = std::sync::Mutex<Option<std::sync::mpsc::Sender<Vec<Notification>>>>;
+    use hangar_core::notify::Notification;
+    static QUEUE: std::sync::OnceLock<Queue> = std::sync::OnceLock::new();
+    let queue = QUEUE.get_or_init(|| {
+        let (sender, told) = std::sync::mpsc::channel::<Vec<Notification>>();
+        let spawned = std::thread::Builder::new()
+            .name("hangar-announce".into())
+            .spawn(move || told.into_iter().for_each(show_notifications));
+        std::sync::Mutex::new(spawned.ok().map(|_| sender))
+    });
+    let sender = queue.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match sender {
+        Some(sender) => {
+            if let Err(e) = sender.send(told) {
+                show_notifications(e.0);
+            }
+        }
+        None => show_notifications(told),
+    }
+}
+
+fn show_notifications(told: Vec<hangar_core::notify::Notification>) {
+    crate::attention::play();
+    crate::attention::flash();
+    for notification in told {
+        #[cfg(windows)]
+        if let Err(e) =
+            crate::toast::show(&notification.pane, &notification.summary(), &notification.project)
+        {
+            eprintln!("hangar-next: the toast was not shown: {e}");
+        }
+        // Linux: the desktop's own notifications, through `notify-send`; a click opens it.
+        #[cfg(not(windows))]
+        if let Err(e) = crate::notify_desktop::show(
+            &notification.pane,
+            &notification.summary(),
+            &notification.project,
+        ) {
+            eprintln!("hangar-next: the notification was not shown: {e}");
+        }
+    }
+}
+
 /// Starts the shared client on a thread of its own and hands the window everything that
 /// arrived since the last batch in one message, so a session streaming output costs one update
 /// and one redraw per batch.
@@ -4760,23 +5266,36 @@ fn daemon_loop(
         return;
     }
     let mut last = None;
+    // The echo of a key skips the pace: typing must not feel like streaming output.
+    let echoes = client.echoes();
+    let pause = |wait: Duration| {
+        echoes.pause(wait);
+    };
     loop {
         // A frame the program never ended is drawn when its time is up, even if nothing else
         // arrives; drawing it wakes this loop with a batch.
         let idle = client
             .expire_syncs()
-            .map_or(DAEMON_IDLE, |due| due.clamp(Duration::from_millis(1), DAEMON_IDLE));
-        match link::next_paced(&events, &woken, idle, &mut last) {
+            .map_or(DAEMON_IDLE, |due| due.clamp(Duration::from_millis(1), DAEMON_IDLE))
+            .min(HIDDEN_EVERY);
+        match link::next_paced(&events, &woken, idle, &mut last, pause) {
             Batch::Events(batch) => {
+                // The batch refreshes every grid, the ones no view draws too.
+                HIDDEN_OUTPUT.store(false, Ordering::Release);
                 if block_on(sender.send(Message::Daemon(batch))).is_err() {
                     return handle.stop();
                 }
                 let pace = PACE_US.load(Ordering::Relaxed);
-                if pace > 0 {
-                    std::thread::sleep(Duration::from_micros(pace));
+                if pace > 0 && echoes.pause(Duration::from_micros(pace)) {
+                    last = None;
                 }
             }
             Batch::Idle if sender.is_closed() => return handle.stop(),
+            Batch::Idle if hidden_output_due() => {
+                if block_on(sender.send(Message::Daemon(Vec::new()))).is_err() {
+                    return handle.stop();
+                }
+            }
             Batch::Idle => {}
             Batch::Ended => return,
         }
@@ -4849,8 +5368,10 @@ fn slow_stream(
                 if block_on(sender.send(Message::Slow(Box::new(quick)))).is_err() {
                     return;
                 }
+                // hangard asks `gh` for every session already; one window asking too is plenty.
+                let ask_gh = crate::instance::is_main();
                 loop {
-                    let slow = local::slow_round(profile.as_deref(), Some(&mut prs));
+                    let slow = local::slow_round(profile.as_deref(), ask_gh.then_some(&mut prs));
                     if block_on(sender.send(Message::Slow(Box::new(slow)))).is_err() {
                         return;
                     }
@@ -4864,8 +5385,11 @@ fn slow_stream(
     })
 }
 
-/// The profiles of `~/.claude-accounts.json` a new free chat can belong to.
-fn chat_accounts() -> Vec<String> {
+/// What "Abrir con otra cuenta…" says when there is no other account to open with.
+const ONE_ACCOUNT: &str = "~/.claude-accounts.json nombra una sola cuenta";
+
+/// The profiles of `~/.claude-accounts.json` a new session can run on.
+fn accounts() -> Vec<String> {
     let home = hangar_core::config::home();
     hangar_core::accounts::Rules::load(&home).chat_choices(&home)
 }

@@ -19,8 +19,9 @@ pub const STORE_FILE: &str = "links.json";
 /// What a scan collects. A store entry read by an older scan is read again from the start, so
 /// what the newer one collects reaches every session. Version 2: Markdown and HTML documents;
 /// 3: the claude-artifacts server's calls, their files and descriptions, ticket titles; 4: when
-/// each artifact was published, tickets' status from Jira and Linear results.
-pub const SCAN: u32 = 4;
+/// each artifact was published, tickets' status from Jira and Linear results; 5: the pull
+/// requests a session opened.
+pub const SCAN: u32 = 5;
 
 /// The most a multi-file artifact's copy takes, all its files together.
 pub const COPY_TOTAL_LIMIT: u64 = 4 * COPY_LIMIT;
@@ -157,7 +158,9 @@ impl Store {
             if out.iter().any(|i| i.url == parsed.canonical) {
                 continue;
             }
-            if let Some(other) = best(&parsed.canonical) {
+            if let Some(mut other) = best(&parsed.canonical) {
+                // Another session published it; this one only named it.
+                other.created = false;
                 out.push(other);
             }
         }
@@ -195,12 +198,6 @@ fn relative(info: &LinkInfo) -> Option<PathBuf> {
     clean(info.path.as_deref()?.rsplit(['/', '\\']).next()?)
 }
 
-/// Folders that hold keys or credentials: nothing inside one is copied.
-const SECRET_FOLDERS: [&str; 5] = [".ssh", ".gnupg", ".aws", ".kube", ".docker"];
-
-/// Credential files of common tools, by name, beyond what [`crate::phone::is_secret`] knows.
-const SECRET_FILES: [&str; 3] = [".git-credentials", ".pypirc", ".credentials.json"];
-
 /// Whether the file at `path` must not be copied: a key or credentials file by its name, or
 /// anything in a folder of keys, compared without case, for the path as written and for the
 /// file it resolves to, so a link to a key is refused too. The path comes from the agent's
@@ -208,16 +205,9 @@ const SECRET_FILES: [&str; 3] = [".git-credentials", ".pypirc", ".credentials.js
 /// with network access.
 fn secret(path: &Path) -> bool {
     let named = |path: &Path| {
-        let parts: Vec<String> = path
-            .components()
-            .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase())
-            .collect();
-        let gh = parts.windows(2).any(|pair| pair[0] == ".config" && pair[1] == "gh");
-        gh || parts.iter().any(|name| {
-            crate::phone::is_secret(name)
-                || SECRET_FOLDERS.contains(&name.as_str())
-                || SECRET_FILES.contains(&name.as_str())
-        })
+        let part = |part: std::path::Component| part.as_os_str().to_string_lossy().into_owned();
+        crate::phone::holds_secrets(path)
+            || path.components().any(|one| crate::phone::is_secret(&part(one)))
     };
     named(path) || std::fs::canonicalize(path).is_ok_and(|real| named(&real))
 }
@@ -773,6 +763,7 @@ mod tests {
             path: Some("/tmp/plan.html".into()),
             version: Some("1".into()),
             copy: Some("/state/artifacts/rfgao/1/plan.html".into()),
+            created: true,
             ..LinkInfo::default()
         };
         store.apply(
@@ -805,7 +796,7 @@ mod tests {
         assert_eq!(store.info("reader").len(), 2, "the store itself is not changed");
         // A session that knows nothing of an artifact of its links gets it whole.
         let other = store.shared("third", &links[..1]);
-        assert_eq!(other, [published]);
+        assert_eq!(other, [LinkInfo { created: false, ..published }], "named, not published here");
     }
 
     #[test]

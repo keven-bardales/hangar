@@ -12,7 +12,7 @@ use alacritty_terminal::term::{Term, TermDamage, TermMode, viewport_to_point};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use hangar_client::{Notice, Notify, Session};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::tokens::{Rgba, TerminalColors};
 
@@ -38,14 +38,57 @@ impl Size {
 }
 
 /// A notify that marks the grid changed and then calls `wake`, so output arriving many times
-/// per frame costs one redraw.
-pub fn notify(dirty: Arc<AtomicBool>, wake: impl Fn() + Send + Sync + 'static) -> Notify {
+/// per frame costs one redraw. Output of a screen no recent view drew (`drawn`) calls `hidden`
+/// instead: a terminal kept attached behind the chat changes nothing the window shows.
+pub fn notify(
+    dirty: Arc<AtomicBool>,
+    drawn: Drawn,
+    wake: impl Fn() + Send + Sync + 'static,
+    hidden: impl Fn() + Send + Sync + 'static,
+) -> Notify {
     Box::new(move |notice| {
         if matches!(notice, Notice::Redraw | Notice::Exited | Notice::Title(_)) {
             dirty.store(true, Ordering::Release);
         }
-        wake();
+        match wakes_window(&notice, drawn.on_screen()) {
+            true => wake(),
+            false => hidden(),
+        }
     })
+}
+
+/// Whether a notice wakes the window at once: all do but the output of a screen not on screen.
+fn wakes_window(notice: &Notice, on_screen: bool) -> bool {
+    on_screen || !matches!(notice, Notice::Redraw)
+}
+
+/// Which view last drew a screen's grid, against the window's count of views (`views`, which
+/// each view bumps when it starts). A screen counts as on screen while the view being built or
+/// the one before it drew it, so the frame after it left the screen still wakes once.
+#[derive(Clone, Debug)]
+pub struct Drawn {
+    views: Arc<AtomicU64>,
+    last: Arc<AtomicU64>,
+}
+
+impl Drawn {
+    /// On screen until two views have gone by without drawing it.
+    pub fn new(views: Arc<AtomicU64>) -> Drawn {
+        let last = Arc::new(AtomicU64::new(views.load(Ordering::Acquire)));
+        Drawn { views, last }
+    }
+
+    pub fn on_screen(&self) -> bool {
+        let views = self.views.load(Ordering::Acquire);
+        self.last.load(Ordering::Acquire).saturating_add(1) >= views
+    }
+
+    /// Records that the view being built draws it; true when the view before it did not.
+    fn mark(&self) -> bool {
+        let views = self.views.load(Ordering::Acquire);
+        let before = self.last.swap(views, Ordering::AcqRel);
+        before.saturating_add(1) < views
+    }
 }
 
 /// One cell as it is drawn, colors resolved.
@@ -151,23 +194,51 @@ pub struct Screen {
     palette: TerminalColors,
     /// The grid changed since `take_dirty` was last called; set from the client's threads.
     dirty: Arc<AtomicBool>,
+    /// Which view drew the grid last, which decides whether its output wakes the window.
+    drawn: Drawn,
     /// Every row of the live screen as text, as the last [`Screen::update`] at the bottom saw
-    /// it, so previews never wait on the grid's lock.
+    /// it, so previews never wait on the grid's lock; `None` while the view is scrolled up.
     tail: std::sync::Mutex<Option<Vec<String>>>,
 }
 
 impl Screen {
-    pub fn new(session: Arc<Session>, dirty: Arc<AtomicBool>, palette: TerminalColors) -> Screen {
+    pub fn new(
+        session: Arc<Session>,
+        dirty: Arc<AtomicBool>,
+        drawn: Drawn,
+        palette: TerminalColors,
+    ) -> Screen {
         dirty.store(true, Ordering::Release);
-        Screen { session, palette, dirty, tail: std::sync::Mutex::new(None) }
+        Screen { session, palette, dirty, drawn, tail: std::sync::Mutex::new(None) }
     }
 
     /// A screen with no daemon behind it, fed by hand, for tests.
     #[cfg(test)]
     pub fn detached(size: Size, palette: TerminalColors) -> Screen {
+        Screen::detached_waking(size, palette, Arc::default(), || {}, || {})
+    }
+
+    /// A screen fed by hand whose notices call `wake`, or `hidden` while no view of `views`
+    /// draws it, as an attached one does.
+    #[cfg(test)]
+    pub fn detached_waking(
+        size: Size,
+        palette: TerminalColors,
+        views: Arc<AtomicU64>,
+        wake: impl Fn() + Send + Sync + 'static,
+        hidden: impl Fn() + Send + Sync + 'static,
+    ) -> Screen {
         let dirty = Arc::new(AtomicBool::new(false));
-        let session = Arc::new(Session::new(size.terminal(), notify(dirty.clone(), || {})));
-        Screen::new(session, dirty, palette)
+        let drawn = Drawn::new(views);
+        let notify = notify(dirty.clone(), drawn.clone(), wake, hidden);
+        let session = Arc::new(Session::new(size.terminal(), notify));
+        Screen::new(session, dirty, drawn, palette)
+    }
+
+    /// Records that the view being built draws this grid; true when it changed since the last
+    /// frame and no view drew it just before, so the frame its output did not ask for is due.
+    pub fn drawn_again(&self) -> bool {
+        self.drawn.mark() && self.dirty.load(Ordering::Acquire)
     }
 
     /// Draws bytes as if the program had written them, for tests.
@@ -222,7 +293,12 @@ impl Screen {
     /// The last `lines` rows of the live screen that hold text, for the bandeja and the hover
     /// card's "Te está preguntando".
     pub fn last_lines(&self, lines: usize) -> Vec<String> {
-        let cached = self.tail.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Output since the last update is not in the kept text yet: a screen no view draws
+        // waits for its update, and its prompt must still read as it is.
+        let cached = match self.dirty.load(Ordering::Acquire) {
+            true => None,
+            false => self.tail.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        };
         if let Some(mut out) = cached {
             while out.last().is_some_and(|l| l.is_empty()) {
                 out.pop();
@@ -321,45 +397,47 @@ impl Screen {
         let lines = term.screen_lines();
         let cols = term.columns();
         let range = term.selection.as_ref().and_then(|s| s.to_range(&term));
-        let full = view.rows.len() != lines
-            || view.rows.first().is_some_and(|r| r.len() != cols)
-            || view.offset != offset
-            || range.is_some()
-            || view.selected;
-        let damaged: Option<Vec<usize>> = match track {
-            false => None,
+        let reshaped =
+            view.rows.len() != lines || view.rows.first().is_some_and(|r| r.len() != cols);
+        let every = reshaped || view.offset != offset || range.is_some() || view.selected;
+        // alacritty reports the whole screen damaged whenever its output scrolls, also while
+        // the view stays still in the history; the rows are compared below instead.
+        let partial = match track && !every {
             true => match term.damage() {
-                _ if full => None,
-                TermDamage::Full => None,
                 TermDamage::Partial(rows) => {
                     Some(rows.map(|d| d.line).filter(|l| *l < lines).collect())
                 }
+                TermDamage::Full => None,
             },
+            false => None,
         };
+        let candidates: Vec<usize> = partial.unwrap_or_else(|| (0..lines).collect());
         if track {
             term.reset_damage();
         }
         let term = &*term;
         view.rows.resize_with(lines, Vec::new);
-        let all: Vec<usize>;
-        let rebuild: &[usize] = match &damaged {
-            Some(rows) => rows,
-            None => {
-                all = (0..lines).collect();
-                &all
-            }
-        };
-        for &line in rebuild {
+        // Only the rows whose cells differ from what the view holds are reported, so a row
+        // the program wrote again unchanged, or one the view kept while the history grew,
+        // keeps its drawing.
+        let mut rebuild = Vec::with_capacity(candidates.len());
+        let mut fresh = Vec::with_capacity(cols);
+        for line in candidates {
             let grid_line = Line(line as i32 - offset as i32);
             let Some(row) = view.rows.get_mut(line) else { continue };
-            row.clear();
+            fresh.clear();
             for col in 0..cols {
                 let point = Point::new(grid_line, Column(col));
                 let cell = &term.grid()[point];
                 let selected = range.is_some_and(|r| r.contains(point));
-                row.push(self.glyph(cell, term.colors(), selected));
+                fresh.push(self.glyph(cell, term.colors(), selected));
+            }
+            if *row != fresh {
+                std::mem::swap(row, &mut fresh);
+                rebuild.push(line);
             }
         }
+        let rebuild = &rebuild[..];
         let at = term.grid().cursor.point;
         let shown = at.line.0 + offset as i32;
         let shape = term.cursor_style().shape;
@@ -410,10 +488,14 @@ impl Screen {
                 true => (0..lines).for_each(&mut write),
                 false => rebuild.iter().copied().for_each(&mut write),
             }
+        } else {
+            // The rows built show the history, not the live screen: until the view is back at
+            // the bottom the readers of the prompt read the grid itself, never stale text.
+            *self.tail.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
-        match damaged {
-            Some(rows) => Damage::Rows(rows),
-            None => Damage::Full,
+        match track && !reshaped {
+            true => Damage::Rows(rebuild.to_vec()),
+            false => Damage::Full,
         }
     }
 
@@ -951,7 +1033,7 @@ mod tests {
         assert_eq!(view, s.view(), "the same as a view built from nothing");
         s.select_start(9, 0, false, 1);
         s.select_update(9, 3, true);
-        assert_eq!(s.update(&mut view), Damage::Full, "a selection redraws every row");
+        assert_eq!(s.update(&mut view), Damage::Rows(vec![9]), "only the selected row redraws");
         assert_eq!(s.last_lines(1), ["spinner"], "the previews read the kept text");
     }
 
@@ -971,12 +1053,59 @@ mod tests {
     }
 
     #[test]
+    fn the_live_screen_reads_as_it_is_while_the_view_is_scrolled_up() {
+        let s = screen(10, 4);
+        for n in 0..20 {
+            feed(&s, format!("line {n}\r\n").as_bytes());
+        }
+        let mut view = View::default();
+        let _ = s.update(&mut view);
+        s.scroll(3);
+        let _ = s.update(&mut view);
+        feed(&s, b"prompt");
+        let _ = s.update(&mut view);
+        assert_eq!(s.last_lines(1), ["prompt"], "what the program drew, not the text kept before");
+        s.scroll_to_bottom();
+        let _ = s.update(&mut view);
+        assert_eq!(s.last_lines(1), ["prompt"], "and the same once back at the bottom");
+    }
+
+    #[test]
     fn output_below_a_view_scrolled_up_redraws_the_same_rows_as_a_fresh_view() {
         let (s, mut view) = scrolled(6);
         feed(&s, b"more 1\r\nmore 2\r\n");
         let _ = s.update(&mut view);
         assert_eq!(view.offset, 8, "the view moves along with the output");
         assert_eq!(view, s.view(), "the same as a view built from nothing");
+    }
+
+    #[test]
+    fn output_below_a_view_scrolled_up_changes_no_row_it_shows() {
+        let (s, mut view) = scrolled(6);
+        feed(&s, b"more 1\r\nmore 2\r\n");
+        assert_eq!(s.update(&mut view), Damage::Rows(vec![]), "the rows shown stay as they were");
+    }
+
+    #[test]
+    fn a_row_written_again_with_the_same_text_is_not_reported() {
+        let s = screen(20, 6);
+        let mut view = View::default();
+        feed(&s, b"\x1b[3;1Hprompt> abc");
+        let _ = s.update(&mut view);
+        feed(&s, b"\x1b[2;1H\x1b[K\x1b[3;1Hprompt> abcd");
+        assert_eq!(s.update(&mut view), Damage::Rows(vec![2]), "only the row whose text changed");
+        assert_eq!(view, s.view());
+    }
+
+    #[test]
+    fn scrolling_the_view_reports_the_rows_whose_text_moved() {
+        let (s, mut view) = scrolled(2);
+        s.scroll(1);
+        assert_eq!(s.update(&mut view), Damage::Rows(vec![0, 1, 2, 3]));
+        assert_eq!(view, s.view());
+        s.scroll(-1);
+        let _ = s.update(&mut view);
+        assert_eq!(view, s.view(), "and back");
     }
 
     /// Twenty numbered lines on a 10x4 screen, scrolled up `rows`, with a view kept updated.
@@ -1034,5 +1163,65 @@ mod tests {
         assert!(s.take_dirty());
         assert_eq!(s.view().rows.len(), 3);
         assert_eq!(s.size(), Size { cols: 6, rows: 3 });
+    }
+
+    /// A screen on the window's count of views that counts what woke the window and what
+    /// waited for it.
+    fn counted() -> (Screen, Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicU64>) {
+        let views = Arc::new(AtomicU64::new(0));
+        let (woke, waited) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (w, h) = (woke.clone(), waited.clone());
+        let palette = Tokens::bundled().unwrap().theme("dark").terminal;
+        let s = Screen::detached_waking(
+            Size { cols: 20, rows: 4 },
+            palette,
+            views.clone(),
+            move || {
+                w.fetch_add(1, Ordering::Relaxed);
+            },
+            move || {
+                h.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        (s, views, woke, waited)
+    }
+
+    #[test]
+    fn output_of_a_grid_no_view_draws_waits_and_its_next_drawing_asks_for_the_frame() {
+        let (s, views, woke, waited) = counted();
+        feed(&s, b"uno");
+        assert_eq!((woke.load(Ordering::Relaxed), waited.load(Ordering::Relaxed)), (1, 0));
+        assert!(s.take_dirty());
+        // The view that drew it and the next one, which did not.
+        views.fetch_add(1, Ordering::Relaxed);
+        assert!(!s.drawn_again(), "drawn by the view before: nothing was missed");
+        feed(&s, b" dos");
+        assert_eq!(woke.load(Ordering::Relaxed), 2, "on screen, output wakes the window");
+        // The window takes each frame's output; until then the session tells nothing more.
+        assert!(s.take_dirty());
+        views.fetch_add(2, Ordering::Relaxed);
+        feed(&s, b" tres");
+        assert_eq!(woke.load(Ordering::Relaxed), 2, "no recent view drew it: it does not wake");
+        assert_eq!(waited.load(Ordering::Relaxed), 1, "it waits for the window instead");
+        feed(&s, b"\x07");
+        assert_eq!(woke.load(Ordering::Relaxed), 3, "a bell wakes the window all the same");
+        views.fetch_add(1, Ordering::Relaxed);
+        assert!(s.drawn_again(), "drawn again with output it never showed: its frame is due");
+        assert!(!s.drawn_again(), "asked once per view");
+        assert!(s.take_dirty());
+        feed(&s, b" cuatro");
+        assert_eq!(woke.load(Ordering::Relaxed), 4, "back on screen, output wakes it again");
+    }
+
+    #[test]
+    fn the_prompt_reads_output_that_came_after_the_last_update() {
+        let s = screen(20, 4);
+        let mut view = View::default();
+        feed(&s, b"uno\r\n> ");
+        assert!(s.take_dirty());
+        let _ = s.update(&mut view);
+        assert_eq!(s.last_lines(1), [">"], "the kept text");
+        feed(&s, b"hola");
+        assert_eq!(s.last_lines(1), ["> hola"], "what the grid holds, before any update");
     }
 }

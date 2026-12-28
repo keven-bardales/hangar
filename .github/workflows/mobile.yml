@@ -38,7 +38,7 @@ jobs:
         run: npx jest --maxWorkers=2
       - name: Web export
         run: |
-          npx expo export -p web
+          npm run export:web
           for f in index.html manifest.json sw.js icon-192.png icon-512.png; do
             test -f "dist/$f" || { echo "missing dist/$f"; exit 1; }
           done

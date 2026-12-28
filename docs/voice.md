@@ -6,7 +6,7 @@ aloud, which says what an agent answered. They are set up apart.
 ## Dictation
 
 The microphone in the conversation pane turns speech into text without anything leaving this
-machine. The phone page gets dictation free from the browser; the desktop has no such thing, so
+machine. The desktop has no recognition of its own to call, so
 Hangar runs a local engine and only shows the button when that engine is really installed.
 
 ### What it is made of
@@ -17,6 +17,9 @@ Hangar runs a local engine and only shows the button when that engine is really 
 | `whisper.cpp` | Turns the recording into text, on the processor, offline |
 | `ggml-small.bin` | The multilingual model it reads with, about 466 MB |
 | `voice` in `config.json` | Where those two live, and what language to listen for |
+
+The phone app uses the same engine when its browser cannot listen by itself: the recording
+travels to this machine over the tailnet and comes back as text (`docs/phone.md`).
 
 Nothing is uploaded and nothing is kept: the recording is a wav under the state folder and it is
 deleted the moment it has been read.

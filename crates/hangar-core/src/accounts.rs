@@ -14,6 +14,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// One Claude account, named by the config folder its `claude` process runs with.
 ///
@@ -102,6 +103,44 @@ impl Rules {
         self.profiles.contains_key(profile)
     }
 
+    /// The account of a profile the user named, refused with the file's profiles when it is
+    /// not one of them.
+    pub fn named_account(&self, profile: &str, home: &Path) -> Result<Account, String> {
+        if self.has_profile(profile) {
+            return Ok(self.profile_account(profile, home));
+        }
+        let known: Vec<&str> = self.profiles.keys().map(String::as_str).collect();
+        Err(match known.is_empty() {
+            true => format!(
+                "no conozco la cuenta «{profile}»: ~/.claude-accounts.json no nombra ninguna"
+            ),
+            false => format!("no conozco la cuenta «{profile}». Cuentas: {}", known.join(", ")),
+        })
+    }
+
+    /// The account a new session opens with when `caller` asks for `profile`: any known one for
+    /// the user, only its own for an agent, so an agent never starts work on the other
+    /// organisation's account. An agent is told no more than for a profile that does not
+    /// exist, so the refusal names no other account.
+    pub fn chosen_account(
+        &self,
+        profile: &str,
+        caller: Option<&Account>,
+        home: &Path,
+    ) -> Result<Account, String> {
+        let Some(caller) = caller else { return self.named_account(profile, home) };
+        match self.has_profile(profile) && &self.profile_account(profile, home) == caller {
+            true => Ok(caller.clone()),
+            false => Err(format!("no conozco la cuenta «{profile}»")),
+        }
+    }
+
+    /// The profile the folder rules give `folder`, when one of the file's profiles is that
+    /// account.
+    pub fn folder_profile(&self, folder: &Path, org: Option<&str>, home: &Path) -> Option<String> {
+        self.profile_of(&self.for_folder(folder, org, home), home)
+    }
+
     /// The profiles "Nuevo chat libre" offers, the personal account's first; empty when the
     /// file names fewer than two, since then there is nothing to choose.
     pub fn chat_choices(&self, home: &Path) -> Vec<String> {
@@ -153,6 +192,19 @@ impl Rules {
         crate::chats::dir_for(base, profile.as_deref())
     }
 
+    /// Every Claude Code config folder the file names: the personal one first, then each
+    /// profile's, once each.
+    pub fn config_dirs(&self, home: &Path) -> Vec<PathBuf> {
+        let mut found = vec![Account::from_config_dir(None, home)];
+        for dir in self.profiles.values() {
+            let account = Account::from_config_dir(Some(dir), home);
+            if !found.contains(&account) {
+                found.push(account);
+            }
+        }
+        found.into_iter().map(|account| account.0).collect()
+    }
+
     /// The profile name the wrapper's `Account?` question accepts for an account.
     pub fn profile_of(&self, account: &Account, home: &Path) -> Option<String> {
         self.profiles.keys().find(|name| &self.profile_account(name, home) == account).cloned()
@@ -186,6 +238,16 @@ impl Rules {
     }
 }
 
+/// The Claude Code config folders of this machine, where transcripts, skills and commands are
+/// looked for. Read once: a profile added to `~/.claude-accounts.json` is seen after a restart.
+pub fn config_dirs() -> &'static [PathBuf] {
+    static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        let home = crate::config::home();
+        Rules::load(&home).config_dirs(&home)
+    })
+}
+
 /// The owner in a git remote URL, the second-to-last path segment, as the wrapper takes it:
 /// `git@github.com:Org/repo.git` and `https://github.com/Org/repo` both give `Org`.
 pub fn org_from_remote(url: &str) -> Option<String> {
@@ -194,7 +256,21 @@ pub fn org_from_remote(url: &str) -> Option<String> {
     (segments.len() >= 2).then(|| segments[segments.len() - 2].to_string())
 }
 
-/// The owner of a folder's `origin`, by running git. Only the command line calls this.
+/// The profile the folder rules give each of `folders` that has one, by running git for each
+/// remote: for a thread, never the window's.
+pub fn folder_profiles(folders: Vec<PathBuf>) -> HashMap<PathBuf, String> {
+    let home = crate::config::home();
+    let rules = Rules::load(&home);
+    folders
+        .into_iter()
+        .filter_map(|folder| {
+            let profile = rules.folder_profile(&folder, remote_org(&folder).as_deref(), &home)?;
+            Some((folder, profile))
+        })
+        .collect()
+}
+
+/// The owner of a folder's `origin`, by running git.
 pub fn remote_org(folder: &Path) -> Option<String> {
     let output = crate::platform::command("git")
         .arg("-C")
@@ -417,6 +493,22 @@ impl Resolver {
             return crate::chats::is_chat(&self.chats_dir(chats_base, caller), folder);
         }
         &self.for_folder(folder) == caller
+    }
+
+    /// [`Resolver::may_open`] for a session `caller` opens on the account `chosen`, already
+    /// checked to be its own: then any folder, since the session runs on that account whatever
+    /// the folder rules say.
+    pub fn may_open_as(
+        &self,
+        caller: &Account,
+        chosen: Option<&Account>,
+        folder: &Path,
+        chats_base: &Path,
+    ) -> bool {
+        match chosen {
+            Some(chosen) => chosen == caller,
+            None => self.may_open(caller, folder, chats_base),
+        }
     }
 
     pub fn account_of(&self, pane: &str, folder: &Path) -> Account {
@@ -661,6 +753,17 @@ mod tests {
     }
 
     #[test]
+    fn the_config_folders_are_the_personal_one_then_each_profiles_once() {
+        let rules = Rules::parse(
+            r#"{"profiles": {"personal": "", "acme": "~/.claude-acme", "same": "/h/.claude-acme/"}}"#,
+        );
+        let dirs = rules.config_dirs(&home());
+        assert_eq!(dirs, [PathBuf::from("/h/.claude"), PathBuf::from("/h/.claude-acme")]);
+        // No rules file: the personal folder alone.
+        assert_eq!(Rules::parse("not json").config_dirs(&home()), [PathBuf::from("/h/.claude")]);
+    }
+
+    #[test]
     fn missing_or_broken_rules_are_personal() {
         let rules = Rules::parse("not json");
         assert_eq!(rules.for_folder(Path::new("/h/x"), Some("AcmeVentures"), &home()), personal());
@@ -826,6 +929,56 @@ mod tests {
         assert_eq!(resolver.chats_dir(base, &work()), Path::new("/h/hangar-chats-work"));
         let other = Account(PathBuf::from("/h/.claude-labs"));
         assert_eq!(resolver.chats_dir(base, &other), Path::new("/h/hangar-chats-claude-labs"));
+    }
+
+    #[test]
+    fn an_unknown_account_is_refused_with_the_known_ones() {
+        let rules = Rules::parse(RULES);
+        assert_eq!(rules.named_account("work", &home()), Ok(work()));
+        let refused = rules.named_account("labs", &home()).unwrap_err();
+        assert_eq!(refused, "no conozco la cuenta «labs». Cuentas: personal, work");
+        let none = Rules::default().named_account("work", &home()).unwrap_err();
+        assert!(none.contains("no nombra ninguna"), "{none}");
+    }
+
+    #[test]
+    fn a_person_may_choose_any_known_account() {
+        let rules = Rules::parse(RULES);
+        assert_eq!(rules.chosen_account("work", None, &home()), Ok(work()));
+        assert_eq!(rules.chosen_account("personal", None, &home()), Ok(personal()));
+        assert!(rules.chosen_account("labs", None, &home()).is_err());
+    }
+
+    #[test]
+    fn an_agent_may_choose_only_its_own_account() {
+        let rules = Rules::parse(RULES);
+        assert_eq!(rules.chosen_account("personal", Some(&personal()), &home()), Ok(personal()));
+        let refused = rules.chosen_account("work", Some(&personal()), &home()).unwrap_err();
+        let unknown = rules.chosen_account("labs", Some(&personal()), &home()).unwrap_err();
+        // The other account is refused like one that does not exist, naming no other.
+        assert_eq!(refused, "no conozco la cuenta «work»");
+        assert_eq!(unknown, "no conozco la cuenta «labs»");
+    }
+
+    #[test]
+    fn an_agent_on_its_own_account_may_open_a_folder_of_the_other_one() {
+        let resolver = Resolver::fixed(&home(), Rules::parse(RULES), HashMap::new(), &home());
+        let base = Path::new("/h/hangar-chats");
+        let client = Path::new("/h/code/client/app");
+        assert!(resolver.may_open_as(&personal(), Some(&personal()), client, base));
+        assert!(!resolver.may_open_as(&personal(), Some(&work()), client, base));
+        // Without a chosen account the folder rules decide, as before.
+        assert!(!resolver.may_open_as(&personal(), None, client, base));
+        assert!(resolver.may_open_as(&work(), None, client, base));
+        assert!(resolver.may_open_as(&personal(), None, Path::new("/h/code/mine"), base));
+    }
+
+    #[test]
+    fn a_folder_s_profile_is_the_one_its_rules_give() {
+        let rules = Rules::parse(RULES);
+        let profile = |path: &str| rules.folder_profile(Path::new(path), None, &home());
+        assert_eq!(profile("/h/code/client/app").as_deref(), Some("work"));
+        assert_eq!(profile("/h/code/other").as_deref(), Some("personal"));
     }
 
     #[test]

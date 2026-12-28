@@ -2,10 +2,12 @@ import * as Clipboard from 'expo-clipboard';
 import { memo, useMemo, useState } from 'react';
 import { Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
+import { parseBlock } from '../lib/blocks';
 import { namedFile } from '../lib/chat';
 import { parseMarkdown, safeUrl, type Inline } from '../lib/markdown';
 import { MONO, type Colors } from '../lib/theme';
 import { useApp } from '../state/app';
+import { Block } from './Block';
 
 type OnFile = (path: string, line?: number) => void;
 
@@ -122,9 +124,24 @@ export function CodeBlock({ text, language }: { text: string; language?: string 
 }
 
 /** A message from the agent or from him, drawn from its markdown. */
-export const Markdown = memo(function Markdown({ text, onFile }: { text: string; onFile?: OnFile }) {
+export const Markdown = memo(function Markdown({
+  text,
+  onFile,
+  pictureUrl,
+}: {
+  text: string;
+  onFile?: OnFile;
+  pictureUrl?: (path: string) => string;
+}) {
   const { colors } = useApp();
-  const blocks = useMemo(() => parseMarkdown(text), [text]);
+  const blocks = useMemo(
+    () =>
+      parseMarkdown(text).map((block) => ({
+        ...block,
+        drawn: block.kind === 'code' ? parseBlock(block.language, block.text) : null,
+      })),
+    [text],
+  );
   const base = [styles.text, { color: colors.text }];
   return (
     <View style={styles.gap}>
@@ -174,6 +191,7 @@ export const Markdown = memo(function Markdown({ text, onFile }: { text: string;
               </View>
             );
           case 'code':
+            if (block.drawn) return <Block key={i} block={block.drawn} pictureUrl={pictureUrl} />;
             return <CodeBlock key={i} text={block.text} language={block.language} />;
           case 'table':
             return (

@@ -13,6 +13,11 @@ use super::Msg;
 use crate::terminal_view::{MONO, SYMBOLS};
 use crate::tokens::Theme as Palette;
 
+/// The Artifacts view's section of the artifacts this session published.
+pub const MADE: &str = "Publicados en esta sesión";
+/// Its section of the ones the session only named, often published by another session.
+pub const NAMED: &str = "Nombrados en la conversación";
+
 /// The first line of the Artifacts view of a session that has none yet.
 pub const EMPTY: &str = "Esta sesión todavía no tiene artifacts ni documentos.";
 /// How they appear, under [`EMPTY`].
@@ -180,7 +185,9 @@ impl App {
         }
         let (artifacts, files): (Vec<&Document>, Vec<&Document>) =
             docs.iter().partition(|d| d.artifact);
-        for (title, group) in [("Artifacts", artifacts), ("Documentos", files)] {
+        let (made, named): (Vec<&Document>, Vec<&Document>) =
+            artifacts.into_iter().partition(|d| d.created);
+        for (title, group) in [(MADE, made), (NAMED, named), ("Documentos", files)] {
             if group.is_empty() {
                 continue;
             }

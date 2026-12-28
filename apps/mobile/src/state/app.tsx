@@ -1,14 +1,17 @@
 import Constants from 'expo-constants';
 import { getLocales } from 'expo-localization';
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { Platform, useColorScheme } from 'react-native';
+import { AppState as Phone, Platform, useColorScheme } from 'react-native';
 
 import { ApiError, createClient, pair, type Client } from '../lib/api';
 import { pickLang, stringsFor, type Lang, type Strings } from '../lib/i18n';
+import { closesAfter } from '../lib/lock';
 import { normalizeBase, normalizeCode, parseLink, type PairLink } from '../lib/pairing';
 import { serverStore, type Paired, type Server } from '../lib/servers';
 import { dark, light, type Colors } from '../lib/theme';
+import { grants, makeKey, recognise } from '../platform/lock';
 import { prefs, secure } from '../platform/storage';
+import { forgetChats } from './chats';
 
 interface AppState {
   ready: boolean;
@@ -29,11 +32,36 @@ interface AppState {
   forget(id: string): Promise<void>;
   /** Revokes this device on the server in use, then forgets it here. */
   disconnectThis(): Promise<void>;
+  /** This phone asks for Face ID on the server in use. */
+  hasLock: boolean;
+  /** It does and he has not given it yet, so nothing of Hangar shows. */
+  locked: boolean;
+  /** Asks him for Face ID and opens Hangar. */
+  openLock(): Promise<void>;
+  setLock(on: boolean): Promise<void>;
 }
 
 const Ctx = createContext<AppState | null>(null);
 
 const store = serverStore(secure);
+
+/** Where the last list of a server is kept, to show it while Hangar answers. */
+export const listKey = (server: string) => 'hangar.list.' + server;
+
+/** Whether a server asks for Face ID, kept here so its lock shows before the first request. */
+const lockKey = (server: string) => 'hangar.lock.' + server;
+const grantKey = (server: string) => 'hangar.grant.' + server;
+/** When the app was last put away, kept with the grant in case iOS starts the page over. */
+const AWAY_KEY = 'hangar.away';
+
+/** Drops a server and everything read from it. */
+async function drop(id: string) {
+  await store.remove(id);
+  prefs.set(lockKey(id), null);
+  grants.set(grantKey(id), null);
+  prefs.set(listKey(id), null);
+  forgetChats();
+}
 
 /** What the server lists this phone as, so he can tell his devices apart. */
 function deviceName(): string {
@@ -96,11 +124,30 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [servers, setServers] = useState<Server[]>([]);
   const [pairNote, setPairNote] = useState('');
   const [linkPairing, setLinkPairing] = useState({ busy: false, error: '' });
+  const [lock, setLockState] = useState({ on: false, open: true });
+
+  const readLock = useCallback((id: string) => {
+    const on = prefs.get(lockKey(id)) === 'on';
+    setLockState({ on, open: !on || !!grants.get(grantKey(id)) });
+  }, []);
+
+  /** Notes what the server says of this phone's lock, and shows it. */
+  const holdLock = useCallback(
+    (id: string, on: boolean, grant: string | null) => {
+      prefs.set(lockKey(id), on ? 'on' : null);
+      grants.set(grantKey(id), grant);
+      readLock(id);
+    },
+    [readLock],
+  );
 
   const reload = useCallback(async () => {
-    setServers(await store.list());
-    setServer(await store.active());
-  }, []);
+    const [list, active] = [await store.list(), await store.active()];
+    if (active) readLock(active.id);
+    else setLockState({ on: false, open: true });
+    setServers(list);
+    setServer(active);
+  }, [readLock]);
 
   const learnHost = useCallback(
     async (paired: Paired) => {
@@ -172,7 +219,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const revoked = useCallback(async (id: string) => {
-    await store.remove(id);
+    await drop(id);
     setPairNote(t.pairRevoked);
     await reload();
   }, [reload, t]);
@@ -180,10 +227,56 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const client = useMemo(
     () =>
       server
-        ? createClient({ base: server.base, token: server.token, onUnauthorized: () => void revoked(server.id) })
+        ? createClient({
+            base: server.base,
+            token: server.token,
+            onUnauthorized: () => void revoked(server.id),
+            unlock: () => grants.get(grantKey(server.id)),
+            onLocked: () => holdLock(server.id, true, null),
+          })
         : null,
-    [server, revoked],
+    [server, revoked, holdLock],
   );
+
+  // Put away for a while, it closes: whoever picks the phone up next has to be him.
+  useEffect(() => {
+    if (!server || !client || !lock.on) return;
+    const back = () => {
+      const away = Number(grants.get(AWAY_KEY)) || null;
+      grants.set(AWAY_KEY, null);
+      if (!closesAfter(away, Date.now())) return;
+      if (grants.get(grantKey(server.id))) void client.lock({ do: 'close' }).catch(() => {});
+      holdLock(server.id, true, null);
+    };
+    back();
+    const sub = Phone.addEventListener('change', (next) => {
+      if (next === 'active') back();
+      else if (next === 'background') grants.set(AWAY_KEY, String(Date.now()));
+    });
+    return () => sub.remove();
+  }, [server, client, lock.on, holdLock]);
+
+  const openLock = useCallback(async () => {
+    if (!server || !client) return;
+    const state = await client.lockState();
+    if (!state.on || !state.credential) return holdLock(server.id, false, null);
+    const { challenge } = await client.lock({ do: 'challenge' });
+    const signed = await recognise(challenge ?? '', state.credential);
+    if (!signed) throw new Error(t.lockCancelled);
+    holdLock(server.id, true, (await client.lock(signed)).grant ?? null);
+  }, [server, client, holdLock, t]);
+
+  const setLock = async (on: boolean) => {
+    if (!server || !client) return;
+    if (!on) {
+      await client.lock({ do: 'off' });
+      return holdLock(server.id, false, null);
+    }
+    const { challenge, device } = await client.lock({ do: 'challenge' });
+    const made = await makeKey(challenge ?? '', device ?? '', 'Hangar · ' + server.host);
+    if (!made) throw new Error(t.lockCancelled);
+    holdLock(server.id, true, (await client.lock(made)).grant ?? null);
+  };
 
   const value: AppState = {
     ready,
@@ -196,6 +289,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     client,
     pairNote,
     linkPairing,
+    hasLock: lock.on,
+    locked: !!server && !lock.open,
+    openLock,
+    setLock,
     pairManual,
     pairLink,
     switchTo: async (id) => {
@@ -203,7 +300,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       await reload();
     },
     forget: async (id) => {
-      await store.remove(id);
+      await drop(id);
       await reload();
     },
     disconnectThis: async () => {
@@ -216,7 +313,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           // Already gone on the server, or an older Hangar: forgetting it here is what matters.
         }
       }
-      await store.remove(current.id);
+      await drop(current.id);
       await reload();
     },
   };

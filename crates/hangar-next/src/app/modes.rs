@@ -133,6 +133,9 @@ impl App {
                     session.on = mode == Mode::Chat;
                     let on = session.on;
                     self.send(|l| l.set_chatting(id, on));
+                    if on {
+                        self.restore_draft(id);
+                    }
                 }
                 if mode == Mode::Chat {
                     tasks.push(iced::widget::operation::focus(super::chat::box_id(id)));

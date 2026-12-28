@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+pub mod drawn;
 pub mod glide;
 pub mod keys;
 pub mod palette;

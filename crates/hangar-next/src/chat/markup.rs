@@ -51,8 +51,16 @@ impl Style {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many lines [`pieces`] read on this thread, so a test can tell a cached read.
+    static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The pieces of one line of markup, in order, neighbours with the same style joined.
 pub fn pieces(markup: &str) -> Vec<Piece> {
+    #[cfg(test)]
+    READ.with(|n| n.set(n.get() + 1));
     let mut out: Vec<Piece> = Vec::new();
     let mut style = Style::default();
     let mut text = String::new();
@@ -107,12 +115,12 @@ pub fn cached(markup: &str) -> std::rc::Rc<[Piece]> {
     })
 }
 
-/// Every link in a line of markup, in order.
+/// Every link in a line of markup, in order, from the [`cached`] read.
 pub fn links(markup: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    for link in pieces(markup).into_iter().filter_map(|p| p.link) {
-        if found.last() != Some(&link) {
-            found.push(link);
+    for link in cached(markup).iter().filter_map(|p| p.link.as_ref()) {
+        if found.last() != Some(link) {
+            found.push(link.clone());
         }
     }
     found
@@ -247,6 +255,16 @@ mod tests {
         assert_eq!(got[3].link.as_deref(), Some("https://x.dev/?a=1&b=\"2\""));
         assert_eq!(links(markup).len(), 2);
         assert_eq!(plain(markup), "ver src/a.rs y esto");
+    }
+
+    /// The view asks for every visible line's links on each frame, to list a turn's files.
+    #[test]
+    fn a_lines_links_are_read_once() {
+        let markup = "ver <a href=\"hangar-file:src/b.rs\"><tt>src/b.rs</tt></a>";
+        let before = READ.with(std::cell::Cell::get);
+        assert_eq!(links(markup), vec!["hangar-file:src/b.rs".to_string()]);
+        assert_eq!(links(markup), vec!["hangar-file:src/b.rs".to_string()]);
+        assert_eq!(READ.with(std::cell::Cell::get) - before, 1, "the second frame reads nothing");
     }
 
     #[test]

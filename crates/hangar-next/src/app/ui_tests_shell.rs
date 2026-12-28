@@ -228,7 +228,7 @@ fn the_session_list_and_a_cards_menu_work_from_the_keyboard() {
     let m = keyboard::Key::Character("m".into());
     super::ui_tests::press(&mut app, m, Some("m"), none);
     let first = cards::ids(&app.sidebar_model()).first().cloned();
-    assert_eq!(app.menu.as_ref().map(|(id, _)| id.clone()), first, "m opens the card's menu");
+    assert_eq!(app.menu.as_ref().map(|m| m.id.clone()), first, "m opens the card's menu");
     assert_eq!(app.menu_at, Some(0));
     // The first entries open the folder outside; Down three times lands on "Ruta del worktree".
     let outside = hangar_core::platform::outside_programs(hangar_core::platform::Os::CURRENT);

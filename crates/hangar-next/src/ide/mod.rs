@@ -320,6 +320,8 @@ pub enum Page {
     Commits,
     /// The session's artifacts and documents; the window draws it, from what hangard collects.
     Artifacts,
+    /// The pull requests of the session's task; the window draws it too.
+    PullRequests,
 }
 
 pub enum Tab {
@@ -423,6 +425,7 @@ pub struct Ide {
     pub files_open: bool,
     pub commits_open: bool,
     pub artifacts_open: bool,
+    pub prs_open: bool,
     /// The file the files page shows when a review or the commits were on screen last.
     last_file: Option<PathBuf>,
     /// "¿Confiás en este repositorio?" is on screen: its language servers would run its code.
@@ -479,6 +482,7 @@ impl Ide {
             files_open: false,
             commits_open: false,
             artifacts_open: false,
+            prs_open: false,
             last_file: None,
             trust_question: false,
             trust_asked: false,
@@ -626,6 +630,11 @@ impl Ide {
                 self.artifacts_open = true;
                 Task::none()
             }
+            Page::PullRequests => {
+                self.page = Page::PullRequests;
+                self.prs_open = true;
+                Task::none()
+            }
             Page::Commits => {
                 self.page = Page::Commits;
                 self.commits_open = true;
@@ -645,6 +654,7 @@ impl Ide {
             Page::Files => self.files_open = false,
             Page::Commits => self.commits_open = false,
             Page::Artifacts => self.artifacts_open = false,
+            Page::PullRequests => self.prs_open = false,
             Page::Review(base) => {
                 let at =
                     self.tabs.iter().position(|t| matches!(t, Tab::Review(r) if r.base == *base));
@@ -658,11 +668,12 @@ impl Ide {
                 Some(base) => Page::Review(base.clone()),
                 None if self.commits_open => Page::Commits,
                 None if self.artifacts_open => Page::Artifacts,
+                None if self.prs_open => Page::PullRequests,
                 None => Page::Files,
             };
         }
         // Nothing left to show: the pane goes back to where it was before the code view.
-        let open = self.files_open || self.commits_open || self.artifacts_open;
+        let open = self.files_open || self.commits_open || self.artifacts_open || self.prs_open;
         if !open && self.reviews().is_empty() {
             self.on = false;
         }
@@ -1540,6 +1551,7 @@ impl Ide {
             }
             Cmd::Commits => self.show_page(Page::Commits),
             Cmd::Artifacts => self.show_page(Page::Artifacts),
+            Cmd::PullRequests => self.show_page(Page::PullRequests),
             Cmd::Preview => match self.previewable() {
                 Some(path) => Task::done(Msg::Preview(path)),
                 None => Task::none(),

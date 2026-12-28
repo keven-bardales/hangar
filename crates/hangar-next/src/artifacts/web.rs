@@ -33,6 +33,8 @@ pub struct Web {
     bounds: Cell<Option<Rectangle>>,
     /// Whether the webview was last told to show.
     shown: Cell<bool>,
+    /// The window's zoom this frame, which the place's bounds are measured under.
+    zoom: Cell<f32>,
     /// Every show or hide decision, in order, for tests that look for flicker.
     #[cfg(test)]
     pub decisions: std::cell::RefCell<Vec<bool>>,
@@ -54,9 +56,10 @@ pub fn placement(bounds: Rectangle) -> Option<Rectangle> {
 }
 
 impl Web {
-    /// The view starts drawing the window.
-    pub fn begin_frame(&self) {
+    /// The view starts drawing the window, zoomed by `zoom`.
+    pub fn begin_frame(&self, zoom: f32) {
         self.drawn.set(false);
+        self.zoom.set(zoom);
     }
 
     /// The viewer's body drew the page's place.
@@ -99,7 +102,16 @@ impl Web {
     /// The place was drawn at `bounds`.
     fn place(&self, bounds: Rectangle) {
         self.drawn.set(true);
-        let placed = placement(bounds);
+        let zoom = match self.zoom.get() {
+            z if z > 0.0 => z,
+            _ => 1.0,
+        };
+        let placed = placement(Rectangle {
+            x: bounds.x * zoom,
+            y: bounds.y * zoom,
+            width: bounds.width * zoom,
+            height: bounds.height * zoom,
+        });
         if placed != self.bounds.get() {
             self.bounds.set(placed);
             #[cfg(windows)]
@@ -142,7 +154,7 @@ impl Web {
     }
 
     /// A click reached Hangar, so it is not on the page: the keyboard comes back to Hangar.
-    fn clicked_outside(&self) {
+    pub fn clicked_outside(&self) {
         #[cfg(windows)]
         if let Some(host) = &self.host {
             host.focus_parent();
@@ -193,6 +205,51 @@ impl Web {
         self.host = Some(host::Host::build(parent, page, state)?);
         self.apply();
         Ok(())
+    }
+}
+
+/// Once the page is clicked it holds the keyboard, and Hangar's own keys never reach the
+/// window. The page hands these back: Ctrl+B (the session list) and Ctrl+K (Ctrl+K's box).
+// Only the Windows webview loads it; elsewhere the page opens in `hangar-view`.
+#[cfg_attr(not(windows), allow(dead_code))]
+const KEYS_SCRIPT: &str = r#"window.addEventListener('keydown', function (e) {
+  if (!e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return;
+  var k = (e.key || '').toLowerCase();
+  if (k !== 'b' && k !== 'k') return;
+  e.preventDefault();
+  e.stopPropagation();
+  window.ipc.postMessage('hangar-key:ctrl+' + k);
+}, true);"#;
+
+/// The window action a message of [`KEYS_SCRIPT`] asks for. Anything else a page posts is
+/// ignored, so a page cannot run any other action.
+pub fn page_key(body: &str) -> Option<crate::keymap::Action> {
+    match body {
+        "hangar-key:ctrl+b" => Some(crate::keymap::Action::ToggleSidebar),
+        "hangar-key:ctrl+k" => Some(crate::keymap::Action::Palette),
+        _ => None,
+    }
+}
+
+static PAGE_KEYS: std::sync::OnceLock<
+    std::sync::Mutex<Option<std::sync::mpsc::Sender<crate::keymap::Action>>>,
+> = std::sync::OnceLock::new();
+
+/// The window keys the page hands back, from now on.
+pub fn page_keys() -> std::sync::mpsc::Receiver<crate::keymap::Action> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let slot = PAGE_KEYS.get_or_init(|| std::sync::Mutex::new(None));
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
+    receiver
+}
+
+// Only the Windows webview calls it, as above.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn hand_back(body: &str) {
+    let Some(action) = page_key(body) else { return };
+    let Some(slot) = PAGE_KEYS.get() else { return };
+    if let Some(sender) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = sender.send(action);
     }
 }
 
@@ -373,6 +430,8 @@ mod host {
             let holder = Parent(NonZeroIsize::new(popup as isize).ok_or("sin ventana")?);
             let build = |context: &mut WebContext| {
                 hangar_view::builder(&resolved, context)
+                    .with_initialization_script(super::KEYS_SCRIPT)
+                    .with_ipc_handler(|request| super::hand_back(request.body()))
                     .with_visible(true)
                     .with_focused(false)
                     .build_as_child(&holder)
@@ -462,6 +521,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_page_hands_back_only_the_window_keys_it_names() {
+        use crate::keymap::Action;
+        assert_eq!(page_key("hangar-key:ctrl+b"), Some(Action::ToggleSidebar));
+        assert_eq!(page_key("hangar-key:ctrl+k"), Some(Action::Palette));
+        for other in ["hangar-key:ctrl+w", "ctrl+b", "", "hangar-key:ctrl+b "] {
+            assert_eq!(page_key(other), None, "{other:?}");
+        }
+        assert!(KEYS_SCRIPT.contains("'hangar-key:ctrl+' + k"), "the script posts what it maps");
+    }
+
+    #[test]
     fn the_page_shows_only_where_it_was_drawn_and_nothing_covers_it() {
         let room = Some(Rectangle { x: 200.0, y: 80.0, width: 900.0, height: 600.0 });
         assert!(visible(true, false, room));
@@ -484,15 +554,15 @@ mod tests {
     #[test]
     fn a_frame_without_the_place_hides_it_and_a_covered_one_too() {
         let web = Web::default();
-        web.begin_frame();
+        web.begin_frame(1.0);
         web.mark_drawn();
         web.place(Rectangle { x: 10.0, y: 10.0, width: 300.0, height: 200.0 });
         web.end_frame(false);
         assert!(web.wanted());
-        web.begin_frame();
+        web.begin_frame(1.0);
         web.end_frame(false);
         assert!(!web.wanted(), "a frame that did not draw the place hides the page");
-        web.begin_frame();
+        web.begin_frame(1.0);
         web.mark_drawn();
         web.end_frame(true);
         assert!(!web.wanted(), "covered");

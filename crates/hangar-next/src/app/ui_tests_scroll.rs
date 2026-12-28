@@ -205,6 +205,8 @@ fn the_wheel_scrolls_a_chat_up_and_it_stays_there() {
             let twice = window.offset(&mut app);
             assert!(twice > after_wheel + 100.0, "{at}: a second notch goes further ({twice})");
             window.frame(&mut app, vec![pixels(40.0)]);
+            // A move right after another is reported a few frames later.
+            settle(&mut window, &mut app);
             let touchpad = window.offset(&mut app);
             assert!(touchpad > twice, "{at}: the touchpad too ({twice} then {touchpad})");
         }
@@ -423,13 +425,14 @@ fn every_turn_drawn_around_the_view_is_measured_even_off_screen() {
     let thread = &chat.main;
     let (_, heights) = thread.items();
     let viewport = chat.scroll.viewport;
-    let drawn: Vec<usize> = crate::chat::list::rows(&heights, chat.scroll.offset, viewport, 900.0)
-        .into_iter()
-        .filter_map(|row| match row {
-            crate::chat::list::Row::Turn(at) => Some(at),
-            crate::chat::list::Row::Gap(_) => None,
-        })
-        .collect();
+    let drawn: Vec<usize> =
+        crate::chat::list::rows(&heights, chat.scroll.offset, viewport, super::chat::OVERDRAW)
+            .into_iter()
+            .filter_map(|row| match row {
+                crate::chat::list::Row::Turn(at) => Some(at),
+                crate::chat::list::Row::Gap(_) => None,
+            })
+            .collect();
     // A row drawn above the screen keeps the height it really has, so the list does not
     // jump when it turns into space.
     let unmeasured: Vec<usize> = drawn
@@ -439,4 +442,131 @@ fn every_turn_drawn_around_the_view_is_measured_even_off_screen() {
         .collect();
     assert!(drawn.len() > 3, "rows are drawn around the view: {drawn:?}");
     assert!(unmeasured.is_empty(), "drawn but never measured: {unmeasured:?} of {drawn:?}");
+}
+
+/// Reads what is appended to the transcript of conversation "a", as the worker does.
+struct Arrivals {
+    follower: hangar_chat::Follower,
+    path: std::path::PathBuf,
+}
+
+impl Arrivals {
+    fn new(app: &App) -> Arrivals {
+        let path = app.local.sessions["a"].transcript.clone().expect("a transcript");
+        let folder = path.parent().expect("in its folder").to_path_buf();
+        let (follower, _) = hangar_chat::Follower::open(&path, &folder, 80, 400).expect("it opens");
+        Arrivals { follower, path }
+    }
+
+    /// Appends `lines` to the transcript and hands what the follower reads to the window.
+    fn arrive(&mut self, window: &mut Window, app: &mut App, lines: &[String]) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&self.path).unwrap();
+        for line in lines {
+            writeln!(file, "{line}").unwrap();
+        }
+        drop(file);
+        let update = self.follower.poll().expect("it reads");
+        let folder = self.path.parent().expect("in its folder").to_path_buf();
+        let watch = crate::chat::worker::Watch {
+            session: "a".into(),
+            source: crate::chat::worker::Source::Session {
+                transcript: self.path.clone(),
+                cwd: folder.clone(),
+                claude: None,
+                statusline: folder,
+            },
+        };
+        let event = crate::chat::worker::Event::Update(std::sync::Arc::new(update));
+        window.message(app, Message::Chat(ChatMsg::Event(watch, event)));
+    }
+}
+
+/// How far the top of the window is from the top of the conversation: it stays the same
+/// while what he reads stays still.
+fn from_top(app: &App) -> f32 {
+    let scroll = app.chats["a"].scroll;
+    scroll.content - scroll.viewport - scroll.offset
+}
+
+/// Scrolls conversation "a" up by `notches` wheel notches and lets it settle.
+fn scroll_up(window: &mut Window, app: &mut App, notches: usize) {
+    window.point_at(Point::new(760.0, 400.0));
+    for _ in 0..notches {
+        window.frame(app, vec![lines(3.0)]);
+        settle(window, app);
+    }
+}
+
+#[test]
+fn a_turn_that_arrives_while_he_reads_further_up_leaves_the_list_still() {
+    // One notch keeps the new turns inside the drawn rows, measured as they arrive; six put
+    // them far below, kept as space.
+    for notches in [1, 2, 6] {
+        let (mut app, _scratch) = long_chat();
+        let mut arrivals = Arrivals::new(&app);
+        let mut window = Window::new(&app, 1280.0, 800.0);
+        settle(&mut window, &mut app);
+        scroll_up(&mut window, &mut app, notches);
+        let before = from_top(&app);
+        let content = app.chats["a"].scroll.content;
+        let reply = "una respuesta nueva\n\nCon un segundo párrafo,\n\ny un tercero.";
+        arrivals.arrive(&mut window, &mut app, &[said("otra pregunta"), answered(reply)]);
+        settle(&mut window, &mut app);
+        let scroll = app.chats["a"].scroll;
+        assert!(scroll.content > content + 40.0, "{notches} notches: the turns were added");
+        let after = from_top(&app);
+        assert!((after - before).abs() < 1.0, "{notches} notches: moved from {before} to {after}");
+    }
+}
+
+#[test]
+fn the_last_answer_folding_under_him_leaves_the_list_still() {
+    let (mut app, _scratch, long) = chat_ending_long();
+    let mut arrivals = Arrivals::new(&app);
+    let mut window = Window::new(&app, 1280.0, 800.0);
+    settle(&mut window, &mut app);
+    // Above the long answer, so the turn he reads is one of the earlier ones.
+    window.point_at(Point::new(760.0, 400.0));
+    for _ in 0..60 {
+        let tall = app.chats["a"].main.heights().last().copied().unwrap_or_default();
+        if app.chats["a"].scroll.offset > tall + 200.0 {
+            break;
+        }
+        window.frame(&mut app, vec![lines(3.0)]);
+        settle(&mut window, &mut app);
+    }
+    let before = from_top(&app);
+    arrivals.arrive(&mut window, &mut app, &[said("y ahora?")]);
+    settle(&mut window, &mut app);
+    let thread = &app.chats["a"].main;
+    let folded = thread.turns.iter().find(|v| v.id == long).is_some_and(|v| !v.folded.is_empty());
+    assert!(folded, "the long answer is no longer the last, so it folds");
+    let after = from_top(&app);
+    assert!((after - before).abs() < 1.0, "moved from {before} to {after}");
+}
+
+#[test]
+fn at_the_end_a_new_turn_shows_at_the_bottom() {
+    let (mut app, _scratch) = long_chat();
+    let mut arrivals = Arrivals::new(&app);
+    let mut window = Window::new(&app, 1280.0, 800.0);
+    settle(&mut window, &mut app);
+    assert_eq!(app.chats["a"].scroll.offset, 0.0, "it opens at the end");
+    arrivals.arrive(&mut window, &mut app, &[said("otra"), answered("la respuesta")]);
+    settle(&mut window, &mut app);
+    assert_eq!(app.chats["a"].scroll.offset, 0.0, "it follows the conversation");
+}
+
+#[test]
+fn going_back_to_the_end_follows_again_when_turns_arrive() {
+    let (mut app, _scratch) = long_chat();
+    let mut arrivals = Arrivals::new(&app);
+    let mut window = Window::new(&app, 1280.0, 800.0);
+    settle(&mut window, &mut app);
+    scroll_up(&mut window, &mut app, 3);
+    window.message(&mut app, Message::Chat(ChatMsg::End));
+    arrivals.arrive(&mut window, &mut app, &[said("otra"), answered("la respuesta")]);
+    settle(&mut window, &mut app);
+    assert_eq!(app.chats["a"].scroll.offset, 0.0, "back at the end, it follows");
 }

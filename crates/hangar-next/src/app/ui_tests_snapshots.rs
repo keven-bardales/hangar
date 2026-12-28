@@ -244,6 +244,10 @@ fn snapshots_of_every_view_at_two_sizes() {
         save_sized(&app, &folder, "card-menu", size);
         app.menu = None;
 
+        app.menu = Some(CardMenu::on_tab("a".into(), Point::new(300.0, 40.0)));
+        save_sized(&app, &folder, "tab-menu", size);
+        app.menu = None;
+
         let _ = app.update(Message::PeekEnter("s1".into()));
         let seq = app.peek_seq;
         let _ = app.update(Message::PeekOpen(seq));
@@ -292,4 +296,33 @@ fn snapshots_of_every_view_at_two_sizes() {
         save_sized(&app, &folder, "empty", size);
     }
     let _ = super::window_resized(iced::Size::new(1440.0, 900.0));
+}
+
+#[test]
+fn snapshots_of_the_header_menus() {
+    let Some(folder) = std::env::var_os("HANGAR_SNAPSHOTS").map(PathBuf::from) else {
+        return;
+    };
+    let folder = folder.join("header");
+    std::fs::create_dir_all(&folder).expect("the folder is made");
+    use super::header_menu::{Group, Open};
+    let lines = [said("¿Podés revisar el tema oscuro?"), answered("Sí, ya está.")];
+    let (mut app, _scratch) = chatting(&lines);
+    app.sidebar = false;
+    save_at(&app, &folder, "header-1200", 1200.0);
+    let pane = app.focus;
+    let at = iced::Point::new(700.0, 60.0);
+    for (name, group) in [
+        ("menu-code", Group::Code),
+        ("menu-view", Group::View),
+        ("menu-chat", Group::Chat { wide: true }),
+    ] {
+        app.header_menu = Some(Open { session: "a".into(), pane, group, at });
+        save_at(&app, &folder, name, 1200.0);
+    }
+    let (mut app, _) = two_tabs();
+    app.sidebar = false;
+    super::ui_tests_prs::with_prs(&mut app);
+    let _ = app.set_view("a", super::panes::View::PullRequests);
+    save_at(&app, &folder, "prs-tab", 1200.0);
 }

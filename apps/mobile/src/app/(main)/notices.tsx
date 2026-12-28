@@ -56,7 +56,6 @@ export default function Notices() {
   return (
     <View style={[styles.fill, { backgroundColor: colors.base }]}>
       <Header
-        back={false}
         title={t.noticesTitle}
         sub={found ? (list.length ? t.noticesSummary(list.length, found.unread) : t.noticesNone) : ''}
         right={
@@ -88,9 +87,7 @@ export default function Notices() {
               style={({ pressed }) => [
                 styles.card,
                 {
-                  backgroundColor: pressed ? colors.hover : colors.panel,
-                  borderColor: colors.border,
-                  borderLeftColor: tint,
+                  backgroundColor: pressed ? colors.hover : item.state === 'needs-you' ? colors.attention : colors.panel,
                 },
               ]}
             >
@@ -131,9 +128,7 @@ const styles = StyleSheet.create({
     marginVertical: 4,
     padding: 12,
     minHeight: 64,
-    borderRadius: 10,
-    borderWidth: 1,
-    borderLeftWidth: 4,
+    borderRadius: 14,
   },
   text: { flex: 1, gap: 2 },
   summary: { fontSize: 15 },

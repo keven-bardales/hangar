@@ -5,6 +5,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   View,
@@ -17,6 +18,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { KeyName } from '../lib/types';
 import { useApp } from '../state/app';
+import { Icon, type IconName } from './Icon';
 
 /** The smallest a thumb target gets. */
 export const TOUCH = 44;
@@ -46,7 +48,7 @@ export function Header({
     <View
       style={[
         styles.header,
-        { paddingTop: insets.top + 6, backgroundColor: colors.panel, borderBottomColor: colors.border },
+        { paddingTop: insets.top + 6, backgroundColor: colors.base, borderBottomColor: colors.border },
       ]}
     >
       {back ? (
@@ -57,7 +59,7 @@ export function Header({
           style={styles.headerBack}
           hitSlop={8}
         >
-          <Text style={[styles.headerBackText, { color: colors.accent }]}>‹</Text>
+          <Icon name="arrow-left" size={22} color={colors.text} />
         </Pressable>
       ) : null}
       <View style={styles.headerText}>
@@ -87,6 +89,7 @@ export function Btn({
   small,
   style,
   accessibilityLabel,
+  icon,
 }: {
   label: string;
   onPress: () => void;
@@ -95,6 +98,8 @@ export function Btn({
   small?: boolean;
   style?: StyleProp<ViewStyle>;
   accessibilityLabel?: string;
+  /** Drawn before the label, or alone when the label is empty. */
+  icon?: IconName;
 }) {
   const { colors } = useApp();
   const background =
@@ -118,9 +123,88 @@ export function Btn({
         style,
       ]}
     >
-      <Text style={[styles.btnText, small && styles.btnTextSmall, { color }]} numberOfLines={1}>
+      {icon ? <Icon name={icon} size={16} color={color} /> : null}
+      {label ? (
+        <Text style={[styles.btnText, small && styles.btnTextSmall, { color }]} numberOfLines={1}>
+          {label}
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+}
+
+/** Lines added and removed, as git counts them. */
+export function Counts({ added, removed }: { added?: number; removed?: number }) {
+  const { colors } = useApp();
+  if (!added && !removed) return null;
+  return (
+    <Text style={styles.counts}>
+      <Text style={{ color: colors.addedFg }}>+{added ?? 0}</Text>
+      <Text style={{ color: colors.removedFg }}> -{removed ?? 0}</Text>
+    </Text>
+  );
+}
+
+/** One line that opens something, for the end of a conversation. */
+export function Strip({
+  icon,
+  label,
+  onPress,
+  children,
+}: {
+  icon: IconName;
+  label: string;
+  onPress: () => void;
+  children?: ReactNode;
+}) {
+  const { colors } = useApp();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={onPress}
+      style={({ pressed }) => [styles.strip, { backgroundColor: pressed ? colors.hover : colors.panel }]}
+    >
+      <Icon name={icon} size={17} color={colors.textSecondary} />
+      <Text numberOfLines={1} style={[styles.stripText, { color: colors.text }]}>
         {label}
       </Text>
+      {children}
+      <Icon name="chevron-right" size={16} color={colors.textTertiary} />
+    </Pressable>
+  );
+}
+
+/** A round target with only an icon; `label` is what a screen reader says. */
+export function IconBtn({
+  icon,
+  label,
+  onPress,
+  color,
+  on,
+  badge,
+}: {
+  icon: IconName;
+  label: string;
+  onPress: () => void;
+  color?: string;
+  /** Marks the one that is showing, among several. */
+  on?: boolean;
+  badge?: number;
+}) {
+  const { colors } = useApp();
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={onPress}
+      accessibilityState={on === undefined ? undefined : { selected: on }}
+      style={({ pressed }) => [styles.iconBtn, (pressed || on) && { backgroundColor: colors.selected }]}
+    >
+      <Icon name={icon} size={21} color={color ?? (on ? colors.text : colors.textSecondary)} />
+      {badge ? (
+        <Text style={[styles.badge, { backgroundColor: colors.needs, color: colors.onNeeds }]}>{badge}</Text>
+      ) : null}
     </Pressable>
   );
 }
@@ -145,12 +229,12 @@ export function Chip({
       style={[
         styles.chip,
         {
-          backgroundColor: on ? colors.accentSoft : colors.elevated,
-          borderColor: on ? colors.accent : colors.border,
+          backgroundColor: on ? colors.selected : 'transparent',
+          borderColor: on ? colors.selected : colors.border,
         },
       ]}
     >
-      <Text style={[styles.chipText, { color: on ? colors.accent : colors.text }]}>{label}</Text>
+      <Text style={[styles.chipText, { color: on ? colors.text : colors.textSecondary }]}>{label}</Text>
       {count !== undefined ? (
         <Text style={[styles.chipCount, { color: colors.textSecondary }]}>{count}</Text>
       ) : null}
@@ -222,6 +306,7 @@ export function Field(props: TextInputProps & { style?: StyleProp<TextStyle> }) 
 /** A tappable row of a list: an icon or mark, a name, and marks on the right. */
 export function Row({
   icon,
+  status,
   title,
   detail,
   marks,
@@ -229,7 +314,9 @@ export function Row({
   dim,
   iconColor,
 }: {
-  icon?: string;
+  icon?: IconName;
+  /** What happened to a file (`M`, `A`, `D`, `?`), in the icon's place. */
+  status?: string;
   title: string;
   detail?: string;
   marks?: string[];
@@ -249,8 +336,9 @@ export function Row({
       ]}
     >
       {icon !== undefined ? (
-        <Text style={[styles.rowIcon, { color: iconColor ?? colors.textSecondary }]}>{icon}</Text>
+        <Icon name={icon} size={18} color={iconColor ?? colors.textSecondary} />
       ) : null}
+      {status ? <Text style={[styles.rowStatus, { color: colors.textSecondary }]}>{status}</Text> : null}
       <View style={styles.rowText}>
         <Text
           numberOfLines={2}
@@ -270,6 +358,25 @@ export function Row({
         </Text>
       ))}
     </Pressable>
+  );
+}
+
+/** A setting that is on or off, with what it does. */
+export function SwitchRow({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: boolean;
+  onChange: (on: boolean) => void;
+}) {
+  const { colors } = useApp();
+  return (
+    <View style={[styles.switchRow, { borderBottomColor: colors.border }]}>
+      <Text style={[styles.switchText, { color: colors.text }]}>{label}</Text>
+      <Switch value={value} onValueChange={onChange} accessibilityLabel={label} />
+    </View>
   );
 }
 
@@ -310,7 +417,7 @@ const KEYS: { key: KeyName; label: string }[] = [
 ];
 
 /** The ten keys the server accepts, for prompts text cannot answer. */
-export function KeysRow({ onKey }: { onKey: (key: KeyName) => void }) {
+export function KeysRow({ onKey, more }: { onKey: (key: KeyName) => void; more?: ReactNode }) {
   const { colors } = useApp();
   return (
     <ScrollView
@@ -323,6 +430,7 @@ export function KeysRow({ onKey }: { onKey: (key: KeyName) => void }) {
       {KEYS.map((k) => (
         <Btn key={k.key} small label={k.label} accessibilityLabel={k.key} onPress={() => onKey(k.key)} />
       ))}
+      {more}
     </ScrollView>
   );
 }
@@ -337,16 +445,18 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   headerBack: { width: TOUCH, height: TOUCH, alignItems: 'center', justifyContent: 'center' },
-  headerBackText: { fontSize: 32, lineHeight: 34, fontWeight: '400' },
   headerText: { flex: 1, minWidth: 0, paddingHorizontal: 4 },
   headerRight: { flexDirection: 'row', alignItems: 'center', gap: 4 },
   title: { fontSize: 17, fontWeight: '600' },
   sub: { fontSize: 12, marginTop: 1 },
+  iconBtn: { width: TOUCH, height: TOUCH, borderRadius: TOUCH / 2, alignItems: 'center', justifyContent: 'center' },
   btn: {
     minHeight: TOUCH,
     paddingHorizontal: 14,
     borderRadius: 8,
     borderWidth: 1,
+    flexDirection: 'row',
+    gap: 6,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -376,6 +486,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     fontSize: 16,
   },
+  rowStatus: { width: 18, textAlign: 'center', fontSize: 14, fontWeight: '700' },
   row: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -385,7 +496,6 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 10,
   },
-  rowIcon: { width: 22, textAlign: 'center', fontSize: 15, fontWeight: '700' },
   rowText: { flex: 1, minWidth: 0 },
   rowTitle: { fontSize: 15 },
   rowDetail: { fontSize: 12, marginTop: 2 },
@@ -397,15 +507,46 @@ const styles = StyleSheet.create({
     paddingVertical: 1,
     overflow: 'hidden',
   },
-  section: {
-    fontSize: 12,
+  counts: { fontSize: 13, fontWeight: '500' },
+  strip: {
+    minHeight: TOUCH,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginHorizontal: 12,
+    marginVertical: 3,
+    paddingHorizontal: 14,
+    borderRadius: 14,
+  },
+  stripText: { flex: 1, fontSize: 14, fontWeight: '500' },
+  badge: {
+    position: 'absolute',
+    top: 3,
+    right: 2,
+    minWidth: 17,
+    paddingHorizontal: 4,
+    borderRadius: 9,
+    overflow: 'hidden',
+    textAlign: 'center',
+    fontSize: 11,
+    lineHeight: 17,
     fontWeight: '700',
-    textTransform: 'uppercase',
-    letterSpacing: 0.6,
+  },
+  section: {
+    fontSize: 13,
+    fontWeight: '600',
     paddingHorizontal: 14,
     paddingTop: 16,
     paddingBottom: 6,
   },
   note: { margin: 8, padding: 10, borderRadius: 8, borderWidth: 1 },
   keys: { gap: 6, padding: 6 },
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    minHeight: 52,
+    paddingRight: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  switchText: { flex: 1, fontSize: 14, paddingHorizontal: 14, paddingVertical: 6, lineHeight: 20 },
 });

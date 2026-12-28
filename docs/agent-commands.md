@@ -80,3 +80,43 @@ Today a committed logo file or the cached GitHub avatar wins over `config.icons`
 6. `hangar icon <proyecto> --image <archivo>` sets it; `hangar icon <proyecto>` clears both.
    Messages: "logo de <proyecto> cambiado", "esa imagen no sirve: solo PNG, JPEG, WebP o SVG de
    hasta 1 MB". The window gets "Elegir imagen…" in the project icon prompt.
+
+## Presentations: `hangar present`
+
+An agent answers "muéstrame" with a presentation that covers the whole window, instead of
+leaving pictures and links for the user to open one by one:
+
+```sh
+hangar present evidence/                      # every picture, video, PDF, page and note in it
+hangar present before.png after.png demo.mp4 --title "FS-810 · Evidencia"
+hangar present deck.json                      # titles and notes per slide
+hangar present step-4.png --add               # adds a slide to the one on screen and shows it
+hangar present --at 3                         # moves the one on screen to slide 3
+```
+
+The command line builds the deck (`crates/hangar-core/src/present.rs`): one slide per file by
+its extension, a folder's files by name, web addresses as links, Markdown and text files read
+into the request. A deck file is JSON with a `title` and `slides`; each slide takes an optional
+`title`, an optional `note` (Markdown shown under it) and exactly one of `image`, `images` (side
+by side), `video`, `pdf`, `html`, `url`, `markdown`, `file` (by extension), `hangar` (a
+component object, as in a ```hangar fence), `code` (a source file, with `lines` such as
+`40-80` for part of it) or `diff` (the arguments of a `git diff` run in the deck's folder, empty
+for what is not committed). Paths in a deck file are read from its own folder. An `html` slide
+is the free form: an agent that wants a diagram, an animation or an interactive explainer
+writes its own page, and it runs inside the window with its scripts.
+A missing file, an unknown kind or a slide with two contents fails the command with the reason,
+so the agent fixes it before the user sees anything.
+
+The deck travels in `Action::Present`, which hangard forwards to the window like `Show`, and it
+waits its screen turn. The window draws it as a layer over everything but Ctrl+K and the dialogs
+(`crates/hangar-next/src/app/present.rs`): the deck's title and the presenting session, the
+slide's title, the slide, its note, and a strip of every slide. ← → Space and the
+strip move through it; Esc closes it. "Chat al lado" (or C) draws the presenting
+session's chat to the right of the slides, so the user can write to the agent while it
+stays on screen, and "Comentar" opens it with "Diapositiva N «title»: " in its box. While the
+chat is beside the slides, its pane draws nothing, so only one box takes the keys; letters
+and Space go to that box, Page Up and Page Down change the slide, and Esc hides the chat. Pictures are read on a worker thread for the slide on
+screen and the next one. A video, a PDF, an HTML file or a claude.ai page shows in the same
+WebView2 popup the artifact viewer uses, served by `hangar-view`'s local server, which answers
+the range requests a video needs to seek. Elsewhere, and for any other web address, "Abrir
+aparte" opens it in its own program or the browser.

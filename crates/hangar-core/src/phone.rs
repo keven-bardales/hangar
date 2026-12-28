@@ -15,16 +15,22 @@
 //! without a socket or a window.
 
 use crate::chat::{self, Speaker};
-use crate::config::DeviceRecord;
+use crate::config::{DeviceRecord, LockRecord, PushRecord, VoiceRecord};
 use crate::pairing::{self, Pairing, Refused};
+use crate::permission_mode::{self, Stuck};
+use crate::speech::play::Stop;
+use crate::speech::provider::{Transcribe, Whisper};
+use crate::terminal::drawn::Drawn;
+use crate::unlock::{self, Unlocks};
+use crate::view::Group;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The port the server listens on when the config does not name one.
 pub const DEFAULT_PORT: u16 = 4477;
@@ -37,6 +43,8 @@ const MAX_TURNS: usize = 400;
 const MAX_HEAD_LINES: usize = 64;
 const MAX_LINE: u64 = 8 * 1024;
 const MAX_BODY: u64 = 64 * 1024;
+/// Shorter answers fit in one packet as they are.
+const MIN_GZIP: usize = 1024;
 
 /// A photo from a phone, as base64, before it is refused. Four megabytes of image, about.
 const MAX_IMAGE_BODY: u64 = 12 * 1024 * 1024;
@@ -66,12 +74,16 @@ pub struct Pr {
     /// What that state is called in Spanish, so the page does not translate it a second time.
     pub label: &'static str,
     pub url: String,
+    pub title: String,
+    pub checks: crate::pr::Checks,
+    /// A [`crate::pr::PrStatus::review`].
+    pub review: Option<String>,
 }
 
 /// One of his saved views, as a chip the phone can apply.
 ///
-/// Grouping and sorting are left behind: the phone has one flat list in one order. What travels
-/// is what decides whether a session is in the view or not.
+/// `groups` is the view as the window draws it, already filtered, ordered and grouped. The rest
+/// is what a phone app from before `groups` filters with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
     pub name: String,
@@ -85,6 +97,7 @@ pub struct View {
     pub hide_main: bool,
     /// Hide sessions whose worktree has no branch checked out.
     pub hide_detached: bool,
+    pub groups: Vec<Group>,
 }
 
 /// One entry of the notifications panel, as `Ctrl+Shift+I` lists it on the desktop.
@@ -147,6 +160,58 @@ pub struct Session {
     pub pr: Option<Pr>,
     /// Its ticket, pull request and repository links, as the hover card lists them.
     pub links: Vec<Link>,
+    pub about: About,
+}
+
+/// What the desktop's card and hover tell of a session beyond its state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct About {
+    /// The question the agent's last message ends with.
+    pub need: Option<String>,
+    /// The line the agent reports its progress in.
+    pub line: Option<String>,
+    pub model: Option<String>,
+    /// How full the context window is, 0 to 100.
+    pub context: Option<u8>,
+    /// The artifacts it made, by title.
+    pub artifacts: Vec<Link>,
+    /// An empty terminal, with no agent in it.
+    pub shell: bool,
+}
+
+/// A subagent of a session, or a background agent it started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Helper {
+    pub id: String,
+    /// What it was asked, or its type when nobody said.
+    pub name: String,
+    pub kind: Option<String>,
+    /// `running`, `finished`, `failed` or `stopped`.
+    pub state: &'static str,
+    /// Its newest step in one line.
+    pub doing: Option<String>,
+    pub tools: usize,
+    pub started_ms: u64,
+    /// When it last wrote anything.
+    pub last_ms: u64,
+    /// The subagent that started it, when it was not the session's own agent.
+    pub parent: Option<String>,
+    /// It waits for a subagent of its own.
+    pub waiting: bool,
+}
+
+/// A working subagent that wrote nothing for this long is counted as quiet: it may be on a long
+/// command, or stuck.
+const QUIET_MS: u64 = 15 * 60_000;
+
+impl Helper {
+    fn running(&self) -> bool {
+        self.state == "running"
+    }
+
+    fn quiet(&self, now_ms: u64) -> bool {
+        self.running() && !self.waiting && now_ms.saturating_sub(self.last_ms) >= QUIET_MS
+    }
 }
 
 /// One worktree the phone can start a session in, as the desktop's picker lists them.
@@ -196,12 +261,13 @@ pub enum Act {
     Unread { session: String, unread: bool },
     /// Put a session on hold or take it off hold, the same as `Ctrl+Shift+P` does.
     Pause { session: String, paused: bool },
-    /// Open a new session on a worktree, the same as `+ sesión` does.
-    Open { worktree: PathBuf },
+    /// Open a new session on a worktree, the same as `+ sesión` does. `prompt` is its first
+    /// message, here and in the next two; empty for none.
+    Open { worktree: PathBuf, prompt: String },
     /// Create a worktree on a new branch and open a session on it, as `+ worktree` does.
-    Branch { repo: PathBuf, branch: String },
+    Branch { repo: PathBuf, branch: String, prompt: String },
     /// Create a free chat called this and open its session, as "Nuevo chat libre" does.
-    NewChat { name: String },
+    NewChat { name: String, prompt: String },
     /// Open a session on an existing free chat, or show the one already open.
     OpenChat { path: PathBuf },
     /// Rename a session, as `Ctrl+Shift+R` does. An empty name goes back to the automatic one.
@@ -221,6 +287,38 @@ pub enum Act {
     Revoked { device: String },
     /// A device called the API at `at_ms`, written at most once a minute.
     Seen { device: String, at_ms: u64 },
+    /// A phone asked for the notices of a closed app, or changed which ones.
+    Push { record: PushRecord },
+    /// A phone turned them off, or its push service says the address is dead.
+    PushOff { endpoint: String },
+    /// "Probar": one notice now, to this phone only.
+    PushTest { endpoint: String },
+    /// "Bifurcar": the session `id`, going on from a copy of this one's conversation.
+    Fork { session: String, id: String },
+    /// A new conversation, the session `id`, in this one's folder on another Claude account.
+    WithAccount { session: String, id: String, account: String },
+    /// Ask that phone for Face ID from now on, or stop asking.
+    Lock { device: String, lock: Option<LockRecord> },
+    /// An empty terminal in `folder`, as the session `id`.
+    Terminal { id: String, folder: PathBuf },
+    /// Open "Mi computadora", an agent in the home folder, as the session `id`.
+    Computer { id: String, prompt: String },
+}
+
+/// The running terminals, for what cannot wait for the window's next tick. A session that
+/// sleeps has none.
+pub trait Terminals: Send + Sync {
+    /// Everything on its screen.
+    fn text(&self, session: &str) -> Option<String>;
+    /// Types these bytes. False when it is not running.
+    fn write(&self, session: &str, bytes: &[u8]) -> bool;
+    /// Its last `rows` rows, with their colors.
+    fn drawn(&self, session: &str, rows: usize) -> Option<Drawn>;
+    /// When it last wrote anything, in milliseconds since the epoch.
+    fn stamp(&self, session: &str) -> Option<u64>;
+    /// Gives an empty terminal nobody has open on the computer this size. False when it kept
+    /// its own.
+    fn fit(&self, session: &str, cols: u16, rows: u16) -> bool;
 }
 
 /// What the server thread shares with the window, and the only thing it does.
@@ -231,6 +329,16 @@ pub struct Shared {
     chats: Mutex<Vec<Chat>>,
     notices: Mutex<Vec<Notice>>,
     views: Mutex<Vec<View>>,
+    /// The list as the window's sidebar has it now: its filters, order, groups and pins.
+    desktop: Mutex<Vec<Group>>,
+    /// Counts the daemon's publishes, so a held request wakes at each one.
+    pulse: (Mutex<u64>, Condvar),
+    /// How many requests are held open, waiting for something to change.
+    holding: AtomicUsize,
+    /// Downloads being read or sent; see [`MAX_DOWNLOADS`].
+    downloading: Arc<AtomicUsize>,
+    /// When a test notice was last asked for.
+    push_tested_ms: AtomicU64,
     /// Which session's terminal the phone is reading, so the window only pays for that one.
     watch: Mutex<Option<Watching>>,
     /// The last terminal text the window published, and whose it is.
@@ -241,6 +349,8 @@ pub struct Shared {
     /// rest are instant. Only one is kept: a monorepo's index is not small, and following code
     /// happens inside one worktree at a time.
     index: Mutex<Option<(PathBuf, u64, Arc<crate::symbols::Index>)>>,
+    evidence: Mutex<Vec<Evidence>>,
+    downloads: Mutex<Option<Downloads>>,
     outbox: Mutex<VecDeque<Act>>,
     /// The paired phones, each with its token's hash, accepted beside `token`.
     devices: Mutex<Vec<DeviceRecord>>,
@@ -248,8 +358,22 @@ pub struct Shared {
     pairing: Mutex<Pairing>,
     /// Origins allowed to call the API from another page (`phone.dev_origins`).
     dev_origins: Mutex<Vec<String>>,
+    /// The phones that get notices with the app closed, and the public key they subscribe with.
+    push: Mutex<(String, Vec<PushRecord>)>,
+    /// The session of "Mi computadora", while it is on the list.
+    computer: Mutex<Option<String>>,
+    /// The subagents of each session that has any, by session.
+    helpers: Mutex<Vec<(String, Vec<Helper>)>>,
+    terminals: Mutex<Option<Arc<dyn Terminals>>>,
+    unlocks: Mutex<Unlocks>,
     /// The folder of the phone app's web build, served instead of the embedded page.
     web: Mutex<Option<PathBuf>>,
+    /// The dictation engine, from `voice`.
+    voice: Mutex<VoiceRecord>,
+    /// Held while an agent's mode is being changed.
+    pressing: Mutex<()>,
+    /// Held while a recording is turned into words: the engine takes most of the processor.
+    listening: Mutex<()>,
     /// Set by [`Shared::stop`]: the listener closes at its next connection.
     stopped: AtomicBool,
 }
@@ -260,6 +384,21 @@ const INDEX_FRESH_MS: u64 = 120_000;
 /// How long the window keeps reading a terminal after the phone last asked for it. A phone that
 /// walked away stops costing anything within a few ticks.
 const WATCH_FRESH_MS: u64 = 15_000;
+
+/// How many turns back a session's screenshots and videos are looked for.
+const EVIDENCE_TURNS: usize = 2_000;
+
+/// A session asked about, its transcript's time then, and the files it named.
+type Evidence = (String, Option<std::time::SystemTime>, Arc<Vec<crate::evidence::File>>);
+
+/// The same for the files its messages name by their whole path.
+type Downloads = (String, Option<std::time::SystemTime>, Arc<Vec<crate::evidence::Download>>);
+
+/// The most rows of a live terminal the phone may ask for.
+const MAX_LIVE_ROWS: usize = 600;
+
+/// How many sessions' files are kept, the last asked about at the end.
+const EVIDENCE_KEPT: usize = 8;
 
 /// The most terminal lines the phone can ask for at once.
 const MAX_SCREEN_ROWS: usize = 400;
@@ -295,13 +434,28 @@ impl Shared {
             chats: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
             views: Mutex::new(Vec::new()),
+            desktop: Mutex::new(Vec::new()),
+            pulse: (Mutex::new(0), Condvar::new()),
+            holding: AtomicUsize::new(0),
+            downloading: Arc::default(),
+            push_tested_ms: AtomicU64::new(0),
             watch: Mutex::new(None),
             screen: Mutex::new((String::new(), String::new())),
             index: Mutex::new(None),
+            evidence: Mutex::new(Vec::new()),
+            downloads: Mutex::new(None),
             outbox: Mutex::new(VecDeque::new()),
             devices: Mutex::new(Vec::new()),
             pairing: Mutex::new(Pairing::default()),
             dev_origins: Mutex::new(Vec::new()),
+            push: Mutex::default(),
+            computer: Mutex::default(),
+            helpers: Mutex::default(),
+            terminals: Mutex::new(None),
+            unlocks: Mutex::default(),
+            voice: Mutex::new(VoiceRecord::default()),
+            pressing: Mutex::new(()),
+            listening: Mutex::new(()),
             web: Mutex::new(None),
             stopped: AtomicBool::new(false),
         })
@@ -323,7 +477,15 @@ impl Shared {
     /// of it still waiting in the queue is dropped, so it cannot write the device back.
     pub fn revoke(&self, device: &str) -> bool {
         if let Ok(mut outbox) = self.outbox.lock() {
-            outbox.retain(|act| !matches!(act, Act::Paired { device: d } if d.id == device));
+            outbox.retain(|act| match act {
+                Act::Paired { device: d } => d.id != device,
+                Act::Lock { device: d, .. } => d != device,
+                Act::Push { record } => record.device != device,
+                _ => true,
+            });
+        }
+        if let Ok(mut held) = self.push.lock() {
+            held.1.retain(|record| record.device != device);
         }
         match self.devices.lock() {
             Ok(mut held) => {
@@ -335,9 +497,43 @@ impl Shared {
         }
     }
 
+    /// The key phones subscribe with, and the ones that already did.
+    pub fn set_push(&self, public_key: String, records: Vec<PushRecord>) {
+        if let Ok(mut held) = self.push.lock() {
+            *held = (public_key, records);
+        }
+    }
+
+    /// The phones that get notices with the app closed.
+    pub fn push_records(&self) -> Vec<PushRecord> {
+        self.push.lock().map(|held| held.1.clone()).unwrap_or_default()
+    }
+
+    /// Stops sending to an address, for good: the caller's config follows through the queue.
+    pub fn drop_push(&self, endpoint: &str) {
+        if let Ok(mut held) = self.push.lock() {
+            held.1.retain(|record| record.endpoint != endpoint);
+        }
+        self.enqueue(Act::PushOff { endpoint: endpoint.to_string() });
+    }
+
     /// Whether `device` may still call the API.
     pub fn has_device(&self, device: &str) -> bool {
         self.devices.lock().is_ok_and(|held| held.iter().any(|d| d.id == device))
+    }
+
+    fn lock_of(&self, device: &str) -> Option<LockRecord> {
+        let held = self.devices.lock().ok()?;
+        held.iter().find(|d| d.id == device)?.lock.clone()
+    }
+
+    fn set_lock(&self, device: &str, lock: Option<LockRecord>) {
+        if let Ok(mut held) = self.devices.lock()
+            && let Some(found) = held.iter_mut().find(|d| d.id == device)
+        {
+            found.lock = lock.clone();
+        }
+        self.enqueue(Act::Lock { device: device.to_string(), lock });
     }
 
     /// The origins that get CORS headers, from `phone.dev_origins`.
@@ -355,6 +551,17 @@ impl Shared {
         }
     }
 
+    /// The engine that turns a phone's recordings into words.
+    pub fn set_voice(&self, voice: VoiceRecord) {
+        if let Ok(mut held) = self.voice.lock() {
+            *held = voice;
+        }
+    }
+
+    fn voice(&self) -> VoiceRecord {
+        self.voice.lock().map(|held| held.clone()).unwrap_or_default()
+    }
+
     fn web(&self) -> Option<PathBuf> {
         self.web.lock().ok().and_then(|held| held.clone())
     }
@@ -367,6 +574,10 @@ impl Shared {
     /// The pairing codes still remembered, oldest first, with the device that used each.
     pub fn pairings(&self, now_ms: u64) -> Vec<pairing::Code> {
         self.pairing.lock().map(|mut held| held.codes(now_ms)).unwrap_or_default()
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 
     /// Closes the listener: no connection is answered after this one.
@@ -416,6 +627,62 @@ impl Shared {
     pub fn publish_views(&self, views: Vec<View>) {
         if let Ok(mut held) = self.views.lock() {
             *held = views;
+        }
+    }
+
+    /// Called with the list as the window's sidebar shows it.
+    pub fn publish_desktop(&self, groups: Vec<Group>) {
+        if let Ok(mut held) = self.desktop.lock() {
+            *held = groups;
+        }
+    }
+
+    /// Called with the session of "Mi computadora", or nothing while there is none.
+    pub fn publish_computer(&self, session: Option<String>) {
+        if let Ok(mut held) = self.computer.lock() {
+            *held = session;
+        }
+    }
+
+    pub fn publish_helpers(&self, helpers: Vec<(String, Vec<Helper>)>) {
+        if let Ok(mut held) = self.helpers.lock() {
+            *held = helpers;
+        }
+    }
+
+    fn helpers(&self) -> Vec<(String, Vec<Helper>)> {
+        self.helpers.lock().map(|held| held.clone()).unwrap_or_default()
+    }
+
+    /// That session, the one still waiting in the queue included, so a second tap opens it
+    /// instead of another.
+    fn computer(&self) -> Option<String> {
+        let open = self.computer.lock().ok().and_then(|held| held.clone());
+        open.or_else(|| {
+            let outbox = self.outbox.lock().ok()?;
+            outbox.iter().find_map(|act| match act {
+                Act::Computer { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+        })
+    }
+
+    fn desktop(&self) -> Vec<Group> {
+        self.desktop.lock().map(|held| held.clone()).unwrap_or_default()
+    }
+
+    /// Wakes every held request, once everything of one publish is in place.
+    pub fn published(&self) {
+        if let Ok(mut count) = self.pulse.0.lock() {
+            *count += 1;
+        }
+        self.pulse.1.notify_all();
+    }
+
+    /// Sleeps until the next publish, or `most`.
+    fn until_published(&self, most: Duration) {
+        if let Ok(count) = self.pulse.0.lock() {
+            let _ = self.pulse.1.wait_timeout(count, most);
         }
     }
 
@@ -502,6 +769,24 @@ impl Shared {
         }
     }
 
+    /// Gives the server the running terminals. Without them the phone changes no agent's mode.
+    pub fn set_terminals(&self, terminals: Arc<dyn Terminals>) {
+        if let Ok(mut held) = self.terminals.lock() {
+            *held = Some(terminals);
+        }
+    }
+
+    fn terminals(&self) -> Option<Arc<dyn Terminals>> {
+        self.terminals.lock().ok().and_then(|held| held.clone())
+    }
+
+    /// Whether a key for this session is still waiting to be typed.
+    fn typing(&self, id: &str) -> bool {
+        self.outbox.lock().is_ok_and(|outbox| {
+            outbox.iter().any(|act| matches!(act, Act::Keys { session, .. } if session == id))
+        })
+    }
+
     fn enqueue(&self, act: Act) -> bool {
         match self.outbox.lock() {
             Ok(mut outbox) => {
@@ -547,7 +832,13 @@ fn serve_one(shared: &Shared, mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let reply = match read_request(&stream) {
-        Ok(request) => answer(shared, &request),
+        Ok(request) => {
+            let mut reply = answer(shared, &request);
+            if request.gzip {
+                reply.compress();
+            }
+            reply
+        }
         Err(_) => Reply::text("400 Bad Request", "no pude leer el pedido"),
     };
     let _ = stream.write_all(&reply.wire());
@@ -566,8 +857,17 @@ pub struct Request {
     pub body: String,
     /// The token, from the `X-Hangar-Token` header or the `t` query parameter.
     pub token: Option<String>,
+    /// What an unlocked phone was given, from the `X-Hangar-Unlock` header or the `u` query
+    /// parameter, which a picture's address carries.
+    pub unlock: Option<String>,
     /// The `Origin` header, which decides the CORS headers for `phone.dev_origins`.
     pub origin: Option<String>,
+    /// The `Range` header, which a video player sends.
+    pub range: Option<String>,
+    /// The `If-None-Match` header: the copy the phone already has.
+    pub known: Option<String>,
+    /// The phone takes a compressed answer (`Accept-Encoding`).
+    pub gzip: bool,
 }
 
 #[cfg(test)]
@@ -637,11 +937,37 @@ pub struct Reply {
     pub cache: &'static str,
     /// Any other header, such as CORS or `Service-Worker-Allowed`.
     pub headers: Vec<(&'static str, String)>,
+    /// Kept until the answer was sent, for one of the few downloads allowed at once.
+    turn: Option<Turn>,
+}
+
+/// One place in a count, given back when dropped.
+struct Turn(Arc<AtomicUsize>);
+
+impl Turn {
+    fn take(count: &Arc<AtomicUsize>, most: usize) -> Option<Turn> {
+        let turn = Turn(count.clone());
+        (count.fetch_add(1, Ordering::AcqRel) < most).then_some(turn)
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Reply {
     fn new(status: &'static str, kind: &'static str, body: Vec<u8>) -> Reply {
-        Reply { status, kind, body, policy: None, cache: "no-store", headers: Vec::new() }
+        Reply {
+            status,
+            kind,
+            body,
+            policy: None,
+            cache: "no-store",
+            headers: Vec::new(),
+            turn: None,
+        }
     }
 
     /// The value of one of the extra headers.
@@ -674,6 +1000,25 @@ impl Reply {
 
     fn json(status: &'static str, body: &Value) -> Reply {
         Reply::new(status, "application/json; charset=utf-8", body.to_string().into_bytes())
+    }
+
+    /// Compresses the body when it is text long enough to be worth it. A picture or a video is
+    /// already compressed, and part of a file must stay the bytes that were asked for.
+    fn compress(&mut self) {
+        let text = ["text/", "application/json", "application/javascript", "application/manifest"]
+            .iter()
+            .any(|kind| self.kind.starts_with(kind))
+            || matches!(self.kind, "image/svg+xml" | "font/ttf");
+        if !text || self.body.len() < MIN_GZIP || !self.status.starts_with("200") {
+            return;
+        }
+        let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(5));
+        let Ok(body) = out.write_all(&self.body).and_then(|()| out.finish()) else { return };
+        if body.len() < self.body.len() {
+            self.body = body;
+            self.headers.push(("Content-Encoding", "gzip".into()));
+            self.headers.push(("Vary", "Accept-Encoding".into()));
+        }
     }
 
     #[cfg(test)]
@@ -720,7 +1065,8 @@ pub fn answer(shared: &Shared, request: &Request) -> Reply {
         let mut reply = Reply::new("204 No Content", "text/plain; charset=utf-8", Vec::new());
         reply.headers.extend(cors(origin));
         reply.headers.push(("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS".into()));
-        reply.headers.push(("Access-Control-Allow-Headers", "Content-Type, X-Hangar-Token".into()));
+        let taken = "Content-Type, X-Hangar-Token, X-Hangar-Unlock";
+        reply.headers.push(("Access-Control-Allow-Headers", taken.into()));
         reply.headers.push(("Access-Control-Max-Age", "600".into()));
         return reply;
     }
@@ -777,20 +1123,23 @@ fn route(shared: &Shared, request: &Request) -> Reply {
         return Reply::json("401 Unauthorized", &json!({"error": "token inválido"}));
     };
     let rest = &request.path["/api/".len()..];
+    if !unlocked(shared, &caller, request) && !open_to_locked(&caller, request, rest) {
+        return locked_reply();
+    }
     match (request.method.as_str(), rest) {
-        ("GET", "sessions") => Reply::json(
-            "200 OK",
-            &json!({
-                "sessions": sessions_json(shared),
-                // The bell's count rides along, so the page does not poll a second route for it.
-                "notices": shared.notices().iter().filter(|notice| !notice.read).count(),
-                // His saved views, which become chips beside the built-in filters.
-                "views": views_json(&shared.views()),
-            }),
+        ("GET", "lock") => lock_state_reply(shared, &caller, request),
+        ("POST", "lock") => lock_reply(shared, &caller, request),
+        ("POST", "terminals") => terminal_reply(shared, &caller, request),
+        ("GET", "sessions") => still_paired(
+            shared,
+            &caller,
+            request,
+            when_changed(shared, request, HOLD_STEP, || sessions_reply(shared, request)),
         ),
         ("GET", "worktrees") => {
             Reply::json("200 OK", &json!({"worktrees": worktrees_json(shared)}))
         }
+        ("GET", "agents") => helpers_reply(shared, request),
         ("GET", "notices") => notices_reply(shared),
         ("POST", "notices") => notices_act_reply(shared, request),
         ("POST", "sessions") => open_reply(shared, request),
@@ -798,16 +1147,59 @@ fn route(shared: &Shared, request: &Request) -> Reply {
         ("GET", "chats") => Reply::json("200 OK", &json!({"chats": chats_json(shared)})),
         ("POST", "chats") => new_chat_reply(shared, request),
         ("POST", "chats/open") => open_chat_reply(shared, request),
+        ("POST", "computer") => computer_reply(shared, request),
         ("GET", "info") => Reply::json(
             "200 OK",
-            &json!({"version": env!("CARGO_PKG_VERSION"), "api": 1, "host": host_name()}),
+            &json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "api": 1,
+                "host": host_name(),
+                "dictation": shared.voice().ready(),
+            }),
         ),
+        ("POST", "dictate") => dictate_reply(shared, request),
         ("GET", "devices") => devices_reply(shared, &caller),
+        ("GET", "push") => push_state_reply(shared, request),
+        ("POST", "push") => push_reply(shared, &caller, request),
         ("DELETE", rest) if rest.starts_with("devices/") => {
             revoke_reply(shared, &rest["devices/".len()..])
         }
         _ => match session_route(rest) {
-            Some((id, "chat")) if request.method == "GET" => chat_reply(shared, id, request),
+            // A shell runs whatever reaches it, so these are typing too when there is no agent.
+            Some((id, "say" | "image" | "upload" | "key" | "choose"))
+                if request.method == "POST"
+                    && shared.session(id).is_some_and(|session| session.about.shell)
+                    && !may_type(shared, &caller, request) =>
+            {
+                no_typing()
+            }
+            Some((id, "chat")) if request.method == "GET" => {
+                // Reading a transcript is what costs, so a held request reads it only when the
+                // file or the session moved.
+                let seen = std::cell::RefCell::new(None);
+                let look = || {
+                    let stamp = chat_stamp(shared, id);
+                    if stamp.is_some() && *seen.borrow() == stamp {
+                        return Fresh::Same(Reply::json("200 OK", &json!({"same": true})));
+                    }
+                    *seen.borrow_mut() = stamp;
+                    chat_reply(shared, id, request)
+                };
+                let reply = when_changed(shared, request, HOLD_STEP, look);
+                still_paired(shared, &caller, request, reply)
+            }
+            Some((id, "live")) if request.method == "GET" => {
+                let drawn = std::cell::Cell::new(None);
+                let look = || live_reply(shared, id, request, &drawn);
+                let reply = when_changed(shared, request, LIVE_STEP, look);
+                still_paired(shared, &caller, request, reply)
+            }
+            Some((id, "type")) if request.method == "POST" => {
+                type_reply(shared, &caller, id, request)
+            }
+            Some((id, "fit")) if request.method == "POST" => {
+                fit_reply(shared, &caller, id, request)
+            }
             Some((id, "say")) if request.method == "POST" => say_reply(shared, id, request),
             Some((id, "wake")) if request.method == "POST" => wake_reply(shared, id),
             Some((id, "unread")) if request.method == "POST" => unread_reply(shared, id, request),
@@ -819,6 +1211,16 @@ fn route(shared: &Shared, request: &Request) -> Reply {
             Some((id, "rename")) if request.method == "POST" => rename_reply(shared, id, request),
             Some((id, "close")) if request.method == "POST" => close_reply(shared, id),
             Some((id, "key")) if request.method == "POST" => key_reply(shared, id, request),
+            Some((id, "agent")) if request.method == "GET" => agent_reply(shared, id),
+            Some((id, "mode")) if request.method == "POST" => mode_reply(shared, id, request),
+            Some((id, "fork")) if request.method == "POST" => fork_reply(shared, id),
+            Some((id, "account")) if request.method == "POST" => account_reply(shared, id, request),
+            Some((id, "choose")) if request.method == "POST" => choose_reply(shared, id, request),
+            Some((id, "evidence")) if request.method == "GET" => evidence_reply(shared, id),
+            Some((id, "download")) if request.method == "GET" => {
+                download_reply(shared, id, request)
+            }
+            Some((id, "media")) if request.method == "GET" => media_reply(shared, id, request),
             Some((id, "tree")) if request.method == "GET" => tree_reply(shared, id, request),
             Some((id, "file")) if request.method == "GET" => file_reply(shared, id, request),
             Some((id, "picture")) if request.method == "GET" => picture_reply(shared, id, request),
@@ -878,6 +1280,7 @@ fn pair_reply(shared: &Shared, request: &Request) -> Reply {
                 token_sha256: pairing::token_hash(&token),
                 created: now,
                 last_seen: now,
+                lock: None,
             };
             if let Ok(mut held) = shared.devices.lock() {
                 held.push(device.clone());
@@ -915,6 +1318,87 @@ fn devices_reply(shared: &Shared, caller: &Caller) -> Reply {
         })
         .collect();
     Reply::json("200 OK", &Value::Array(list))
+}
+
+/// `GET /api/push?endpoint=`: the key to subscribe with, and what that address gets now.
+fn push_state_reply(shared: &Shared, request: &Request) -> Reply {
+    let endpoint = request.param("endpoint").unwrap_or_default();
+    let (key, records) = shared.push.lock().map(|held| held.clone()).unwrap_or_default();
+    let mine = records.iter().find(|record| record.endpoint == endpoint);
+    Reply::json(
+        "200 OK",
+        &json!({"key": key, "on": mine.is_some(), "all": mine.is_some_and(|record| record.all)}),
+    )
+}
+
+/// `POST /api/push`: `{"do": "on"}` with the browser's subscription, `off` or `test`.
+fn push_reply(shared: &Shared, caller: &Caller, request: &Request) -> Reply {
+    let body: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
+    let text = |name: &str| body[name].as_str().unwrap_or_default().to_string();
+    let endpoint = text("endpoint");
+    let known = shared.push_records().iter().any(|record| record.endpoint == endpoint);
+    match body["do"].as_str() {
+        Some("on") => {
+            let device = match caller {
+                Caller::Device(id) => id.clone(),
+                Caller::Owner => String::new(),
+            };
+            let record = PushRecord {
+                endpoint,
+                p256dh: text("p256dh"),
+                auth: text("auth"),
+                device,
+                origin: text("origin"),
+                all: body["all"].as_bool().unwrap_or(false),
+            };
+            if !crate::push::valid(&record) {
+                let error = json!({"error": "esa suscripción no es de un servicio de avisos"});
+                return Reply::json("400 Bad Request", &error);
+            }
+            if let Ok(mut held) = shared.push.lock() {
+                replace_push(&mut held.1, record.clone());
+            }
+            shared.enqueue(Act::Push { record });
+            Reply::json("200 OK", &json!({"on": true}))
+        }
+        Some("off") => {
+            shared.drop_push(&endpoint);
+            Reply::json("200 OK", &json!({"on": false}))
+        }
+        Some("test") if known => {
+            let now = now_ms();
+            let last = shared.push_tested_ms.swap(now, Ordering::AcqRel);
+            if now.saturating_sub(last) < PUSH_TEST_EVERY_MS {
+                let error = json!({"error": "ya va uno en camino, esperá unos segundos"});
+                return Reply::json("429 Too Many Requests", &error);
+            }
+            shared.enqueue(Act::PushTest { endpoint });
+            Reply::json("200 OK", &json!({"asked": true}))
+        }
+        Some("test") => {
+            let error = json!({"error": "este teléfono no tiene los avisos activados"});
+            Reply::json("409 Conflict", &error)
+        }
+        _ => Reply::json("400 Bad Request", &json!({"error": "pedí `on`, `off` o `test`"})),
+    }
+}
+
+/// Between two test notices: each one is a request to a push service on its own thread.
+const PUSH_TEST_EVERY_MS: u64 = 5_000;
+
+/// The most phones that get notices.
+const MAX_PUSH: usize = 20;
+
+/// Puts `record` in the place of the same address or the same device's last one: a browser that
+/// subscribes again leaves its old address behind.
+pub fn replace_push(records: &mut Vec<PushRecord>, record: PushRecord) {
+    records.retain(|held| {
+        held.endpoint != record.endpoint
+            && (record.device.is_empty() || held.device != record.device)
+    });
+    records.push(record);
+    let extra = records.len().saturating_sub(MAX_PUSH);
+    records.drain(..extra);
 }
 
 /// `DELETE /api/devices/:id`: any token may disconnect any device, its own included.
@@ -1072,7 +1556,316 @@ fn session_route(rest: &str) -> Option<(&str, &str)> {
     (!id.is_empty() && !action.contains('/')).then_some((id, action))
 }
 
+/// How long a request may be held, under the 30 s after which proxies give up on one.
+const MAX_WAIT_S: u64 = 20;
+
+/// The longest a held request sleeps between looks. A transcript grows without a publish.
+const HOLD_STEP: Duration = Duration::from_millis(300);
+
+/// The same for a terminal, where what he types must show at once.
+const LIVE_STEP: Duration = Duration::from_millis(50);
+
+/// Requests held at once; past this one is answered straight away, as without `?wait=`.
+const MAX_HOLDING: usize = 16;
+
+/// An answer that may be what the phone already has.
+enum Fresh {
+    Changed(Reply),
+    Same(Reply),
+}
+
+/// Answers at once when the phone's copy (`?known=`) is old. When it is current and the phone
+/// asked to `?wait=`, holds the request until something changes, so news reaches the phone when
+/// it happens and not at its next poll.
+fn when_changed(
+    shared: &Shared,
+    request: &Request,
+    step: Duration,
+    look: impl Fn() -> Fresh,
+) -> Reply {
+    let same = match look() {
+        Fresh::Changed(reply) => return reply,
+        Fresh::Same(reply) => reply,
+    };
+    let wait = request.param("wait").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    if wait == 0 {
+        return same;
+    }
+    if shared.holding.fetch_add(1, Ordering::AcqRel) >= MAX_HOLDING {
+        shared.holding.fetch_sub(1, Ordering::AcqRel);
+        return same;
+    }
+    let until = Instant::now() + Duration::from_secs(wait.min(MAX_WAIT_S));
+    let reply = loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || shared.stopped.load(Ordering::Acquire) {
+            break same;
+        }
+        shared.until_published(left.min(step));
+        if let Fresh::Changed(reply) = look() {
+            break reply;
+        }
+    };
+    shared.holding.fetch_sub(1, Ordering::AcqRel);
+    reply
+}
+
+/// `reply`, unless the phone that asked was disconnected or closed its lock while its request
+/// was held.
+fn still_paired(shared: &Shared, caller: &Caller, request: &Request, reply: Reply) -> Reply {
+    match caller {
+        Caller::Device(id) if !shared.has_device(id) => {
+            Reply::json("401 Unauthorized", &json!({"error": "token inválido"}))
+        }
+        _ if !unlocked(shared, caller, request) => locked_reply(),
+        _ => reply,
+    }
+}
+
+/// Whether this phone may go on: it asks for no Face ID, or it already gave it.
+fn unlocked(shared: &Shared, caller: &Caller, request: &Request) -> bool {
+    match caller {
+        Caller::Device(id) => shared.lock_of(id).is_none() || granted(shared, id, request),
+        Caller::Owner => true,
+    }
+}
+
+fn granted(shared: &Shared, device: &str, request: &Request) -> bool {
+    let offered = request.unlock.clone().or_else(|| request.param("u")).unwrap_or_default();
+    shared.unlocks.lock().is_ok_and(|held| held.is_open(device, &offered, now_ms()))
+}
+
+/// What a locked phone may still ask: to be unlocked, and to be forgotten.
+fn open_to_locked(caller: &Caller, request: &Request, rest: &str) -> bool {
+    let itself = |id: &String| request.method == "DELETE" && rest == format!("devices/{id}");
+    rest == "lock" || matches!(caller, Caller::Device(id) if itself(id))
+}
+
+fn locked_reply() -> Reply {
+    Reply::json("423 Locked", &json!({"error": "Hangar está bloqueado en este teléfono"}))
+}
+
+/// Whether this phone may type anything in a terminal, which is as much as sitting at the
+/// computer: only a paired one, with its lock on and open.
+fn may_type(shared: &Shared, caller: &Caller, request: &Request) -> bool {
+    matches!(caller, Caller::Device(id) if shared.lock_of(id).is_some() && granted(shared, id, request))
+}
+
+fn no_typing() -> Reply {
+    let why = "para escribir en la terminal activá Face ID en Ajustes";
+    Reply::json("403 Forbidden", &json!({"error": why}))
+}
+
+/// `GET /api/lock`: whether this phone asks for Face ID, and with which key.
+fn lock_state_reply(shared: &Shared, caller: &Caller, request: &Request) -> Reply {
+    let lock = match caller {
+        Caller::Device(id) => shared.lock_of(id),
+        Caller::Owner => None,
+    };
+    Reply::json(
+        "200 OK",
+        &json!({
+            "on": lock.is_some(),
+            "unlocked": unlocked(shared, caller, request),
+            "credential": lock.map(|lock| lock.credential),
+        }),
+    )
+}
+
+/// `POST /api/lock`: `challenge`, `on`, `open`, `close` and `off`; see [`crate::unlock`].
+fn lock_reply(shared: &Shared, caller: &Caller, request: &Request) -> Reply {
+    let Caller::Device(device) = caller else {
+        let why = "este teléfono entró con el enlace viejo: emparejalo de nuevo con un código";
+        return Reply::json("403 Forbidden", &json!({"error": why}));
+    };
+    let body: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
+    let text = |name: &str| body[name].as_str().unwrap_or_default();
+    let answer = unlock::Answer {
+        credential: text("credential"),
+        client_data: text("clientData"),
+        auth_data: text("authData"),
+        signature: text("signature"),
+    };
+    let now = now_ms();
+    let Ok(mut unlocks) = shared.unlocks.lock() else {
+        return Reply::json("500 Internal Server Error", &json!({"error": "error"}));
+    };
+    let refused = || {
+        let why = "no pude comprobar que sos vos, probá de nuevo";
+        Reply::json("403 Forbidden", &json!({"error": why}))
+    };
+    let lock = shared.lock_of(device);
+    let offered = request.unlock.clone().unwrap_or_default();
+    let open = lock.is_none() || unlocks.is_open(device, &offered, now);
+    match (text("do"), lock) {
+        ("challenge", _) => match unlocks.challenge(device, now) {
+            Some(word) => Reply::json("200 OK", &json!({"challenge": word, "device": device})),
+            None => {
+                let why = "el sistema no dio aleatoriedad para la pregunta";
+                Reply::json("503 Service Unavailable", &json!({"error": why}))
+            }
+        },
+        // Changing the key or taking it away needs the one there is.
+        ("on" | "off", _) if !open => locked_reply(),
+        ("on", _) => {
+            let page = request.origin.as_deref().unwrap_or_default();
+            match unlock::made(&answer, page) {
+                Some((record, challenge)) if unlocks.answered(device, &challenge, now) => {
+                    unlocks.close(device);
+                    shared.set_lock(device, Some(record));
+                    Reply::json("200 OK", &json!({"grant": unlocks.grant(device, now)}))
+                }
+                _ => refused(),
+            }
+        }
+        ("open", Some(lock)) => match unlock::signed(&lock, &answer) {
+            Some(challenge) if unlocks.answered(device, &challenge, now) => {
+                Reply::json("200 OK", &json!({"grant": unlocks.grant(device, now)}))
+            }
+            _ => refused(),
+        },
+        ("close", _) => {
+            unlocks.close(device);
+            Reply::json("200 OK", &json!({"unlocked": false}))
+        }
+        ("off", _) => {
+            unlocks.close(device);
+            shared.set_lock(device, None);
+            Reply::json("200 OK", &json!({"on": false}))
+        }
+        _ => Reply::json("400 Bad Request", &json!({"error": "pedido desconocido"})),
+    }
+}
+
+/// Output this recent may still be followed by more in the same millisecond, so it is read
+/// again.
+const SETTLED_MS: u64 = 200;
+
+/// The session's terminal as it is drawn. `drawn` keeps the moment of the last look, so a held
+/// request reads the grid again only after the program wrote something.
+fn live_reply(
+    shared: &Shared,
+    id: &str,
+    request: &Request,
+    drawn: &std::cell::Cell<Option<u64>>,
+) -> Fresh {
+    let Some(session) = shared.session(id) else {
+        let error = json!({"error": "no hay una sesión con ese id"});
+        return Fresh::Changed(Reply::json("404 Not Found", &error));
+    };
+    let same = || Fresh::Same(Reply::json("200 OK", &json!({"same": true})));
+    let terminals = shared.terminals();
+    let stamp = terminals.as_ref().and_then(|terminals| terminals.stamp(&session.id));
+    if let Some(wrote) = stamp
+        && drawn.get() == stamp
+        && now_ms().saturating_sub(wrote) > SETTLED_MS
+    {
+        return same();
+    }
+    drawn.set(stamp);
+    let rows = request.param("n").and_then(|n| n.parse::<usize>().ok()).unwrap_or(200);
+    let rows = rows.clamp(20, MAX_LIVE_ROWS);
+    let screen = terminals.and_then(|terminals| terminals.drawn(&session.id, rows));
+    let mut body = screen.as_ref().map_or_else(|| json!({"lines": []}), Drawn::json);
+    body["asleep"] = Value::Bool(screen.is_none());
+    body["shell"] = Value::Bool(session.about.shell);
+    let version = fingerprint(&body);
+    if request.param("known").as_deref() == Some(version.as_str()) {
+        return same();
+    }
+    body["version"] = Value::String(version);
+    Fresh::Changed(Reply::json("200 OK", &body))
+}
+
+/// `POST /api/sessions/:id/type`: the text as it is, with Enter where a line ends.
+fn type_reply(shared: &Shared, caller: &Caller, id: &str, request: &Request) -> Reply {
+    if !may_type(shared, caller, request) {
+        return no_typing();
+    }
+    let Some(session) = shared.session(id) else {
+        return Reply::json("404 Not Found", &json!({"error": "no hay una sesión con ese id"}));
+    };
+    let body: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
+    let text = body["text"].as_str().unwrap_or_default().replace("\r\n", "\r").replace('\n', "\r");
+    if text.is_empty() {
+        return Reply::json("400 Bad Request", &json!({"error": "no hay nada que escribir"}));
+    }
+    let typed = shared.terminals().is_some_and(|t| t.write(&session.id, text.as_bytes()));
+    if !typed {
+        return Reply::json("409 Conflict", &json!({"error": "la terminal no está corriendo"}));
+    }
+    Reply::json("200 OK", &json!({"typed": true}))
+}
+
+/// `POST /api/sessions/:id/fit`: an empty terminal at the size of the phone's screen.
+fn fit_reply(shared: &Shared, caller: &Caller, id: &str, request: &Request) -> Reply {
+    if !may_type(shared, caller, request) {
+        return no_typing();
+    }
+    let Some(session) = shared.session(id) else {
+        return Reply::json("404 Not Found", &json!({"error": "no hay una sesión con ese id"}));
+    };
+    let body: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
+    let size = |name: &str, most: u64| body[name].as_u64().filter(|n| (10..=most).contains(n));
+    let (Some(cols), Some(rows)) = (size("cols", 400), size("rows", 200)) else {
+        return Reply::json("400 Bad Request", &json!({"error": "medida inválida"}));
+    };
+    let fitted = session.about.shell
+        && shared.terminals().is_some_and(|t| t.fit(&session.id, cols as u16, rows as u16));
+    Reply::json("200 OK", &json!({"fitted": fitted}))
+}
+
+/// `POST /api/terminals`: an empty terminal in a session's folder, or in the home folder.
+fn terminal_reply(shared: &Shared, caller: &Caller, request: &Request) -> Reply {
+    if !may_type(shared, caller, request) {
+        return no_typing();
+    }
+    let body: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
+    let folder = match body["session"].as_str() {
+        Some(id) => match shared.session(id) {
+            Some(session) => session.cwd,
+            None => {
+                let error = json!({"error": "no hay una sesión con ese id"});
+                return Reply::json("404 Not Found", &error);
+            }
+        },
+        None => crate::config::home(),
+    };
+    let made = crate::ids::new_id();
+    shared.enqueue(Act::Terminal { id: made.clone(), folder });
+    Reply::json("200 OK", &json!({"session": made}))
+}
+
+/// The list, its views and the bell's count. The version leaves out what moves on its own, the
+/// idle times and each terminal's tail, or every look would be a change.
+fn sessions_reply(shared: &Shared, request: &Request) -> Fresh {
+    let mut body = json!({
+        "sessions": sessions_json(shared),
+        "notices": shared.notices().iter().filter(|notice| !notice.read).count(),
+        "views": views_json(&shared.views()),
+        "desktop": groups_json(&shared.desktop()),
+        "computer": shared.computer(),
+    });
+    let mut steady = body.clone();
+    for session in steady["sessions"].as_array_mut().into_iter().flatten() {
+        for moving in ["idleMs", "quietMs", "screen"] {
+            session[moving] = Value::Null;
+        }
+    }
+    let version = fingerprint(&steady);
+    if request.param("known").as_deref() == Some(version.as_str()) {
+        return Fresh::Same(Reply::json("200 OK", &json!({"same": true, "version": version})));
+    }
+    body["version"] = Value::String(version);
+    Fresh::Changed(Reply::json("200 OK", &body))
+}
+
+fn groups_json(groups: &[Group]) -> Vec<Value> {
+    groups.iter().map(|group| json!({"title": group.title, "ids": group.ids})).collect()
+}
+
 fn sessions_json(shared: &Shared) -> Vec<Value> {
+    let (helpers, now) = (shared.helpers(), now_ms());
     shared
         .sessions()
         .iter()
@@ -1087,6 +1880,7 @@ fn sessions_json(shared: &Shared) -> Vec<Value> {
                 "asleep": session.asleep,
                 "idleMs": session.idle_ms,
                 "hasChat": session.claude_session.is_some(),
+                "shell": session.about.shell,
                 "cwd": session.cwd.to_string_lossy(),
                 "screen": session.screen,
                 "account": session.account,
@@ -1095,18 +1889,91 @@ fn sessions_json(shared: &Shared) -> Vec<Value> {
                 "waitingRank": session.waiting_rank,
                 "inHand": session.in_hand,
                 "quietMs": session.quiet_ms,
-                "pr": session.pr.as_ref().map(|pr| {
-                    json!({
-                        "number": pr.number,
-                        "state": pr.state,
-                        "label": pr.label,
-                        "url": pr.url,
-                    })
-                }),
+                "pr": session.pr.as_ref().map(pr_json),
                 "links": links_json(&session.links),
+                "question": question_json(session),
+                "need": session.about.need,
+                "line": session.about.line,
+                "model": session.about.model,
+                "context": session.about.context,
+                "agents": helpers_at_work(&helpers, &session.id, now),
             })
         })
         .collect()
+}
+
+/// How many subagents of a session work, since when, and how many of them are quiet. Nothing
+/// when none does. What moves all the time is left out: this is in every version of the list.
+fn helpers_at_work(helpers: &[(String, Vec<Helper>)], session: &str, now_ms: u64) -> Option<Value> {
+    let (_, mine) = helpers.iter().find(|(id, _)| id == session)?;
+    let working: Vec<&Helper> = mine.iter().filter(|h| h.running()).collect();
+    let since = working.iter().map(|h| h.started_ms).min()?;
+    let quiet = working.iter().filter(|h| h.quiet(now_ms)).count();
+    Some(json!({"running": working.len(), "sinceMs": since, "quiet": quiet}))
+}
+
+/// `GET /api/agents`: the subagents at work and the last ones to end, of every session or of
+/// the one in `?session=`. `nowMs` is this computer's clock, which the ages are counted from.
+fn helpers_reply(shared: &Shared, request: &Request) -> Reply {
+    let only = request.param("session");
+    let now = now_ms();
+    let agents: Vec<Value> = shared
+        .helpers()
+        .iter()
+        .filter(|(session, _)| only.as_ref().is_none_or(|only| only == session))
+        .flat_map(|(session, mine)| mine.iter().map(move |helper| (session, helper)))
+        .map(|(session, helper)| {
+            json!({
+                "session": session,
+                "id": helper.id,
+                "name": helper.name,
+                "kind": helper.kind,
+                "state": helper.state,
+                "doing": helper.doing,
+                "tools": helper.tools,
+                "startedMs": helper.started_ms,
+                "lastMs": helper.last_ms,
+                "parent": helper.parent,
+                "waiting": helper.waiting,
+                "quiet": helper.quiet(now),
+            })
+        })
+        .collect();
+    Reply::json("200 OK", &json!({"nowMs": now, "agents": agents}))
+}
+
+fn pr_json(pr: &Pr) -> Value {
+    json!({
+        "number": pr.number,
+        "state": pr.state,
+        "label": pr.label,
+        "url": pr.url,
+        "title": pr.title,
+        "review": pr.review,
+        "checks": {
+            "passing": pr.checks.passing,
+            "failing": pr.checks.failing,
+            "running": pr.checks.running,
+            "failed": pr.checks.failed,
+        },
+    })
+}
+
+/// The numbered question on its terminal. The account question has its own answers.
+fn question_of(session: &Session) -> Option<crate::choices::Question> {
+    let asks = session.state == "needs-you" && !session.account && !session.asleep;
+    asks.then(|| crate::choices::question(&session.screen)).flatten()
+}
+
+fn question_json(session: &Session) -> Option<Value> {
+    question_of(session).map(|asked| {
+        let options: Vec<Value> = asked
+            .options
+            .iter()
+            .map(|option| json!({"digit": option.digit, "label": option.label}))
+            .collect();
+        json!({"text": asked.text, "options": options})
+    })
 }
 
 fn views_json(views: &[View]) -> Vec<Value> {
@@ -1120,6 +1987,7 @@ fn views_json(views: &[View]) -> Vec<Value> {
                 "project": view.project,
                 "hideMain": view.hide_main,
                 "hideDetached": view.hide_detached,
+                "groups": groups_json(&view.groups),
             })
         })
         .collect()
@@ -1177,10 +2045,21 @@ fn new_chat_reply(shared: &Shared, request: &Request) -> Reply {
     if shared.chats().iter().any(|chat| chat.name == folder) {
         return Reply::json("409 Conflict", &json!({"error": "ya existe un chat con ese nombre"}));
     }
-    if !shared.enqueue(Act::NewChat { name: name.clone() }) {
+    if !shared.enqueue(Act::NewChat { name: name.clone(), prompt: first_message(request) }) {
         return Reply::json("500 Internal Server Error", &json!({"error": "la cola está trabada"}));
     }
-    Reply::json("200 OK", &json!({"creating": name}))
+    Reply::json("200 OK", &json!({"creating": name, "asked": asked_for(request)}))
+}
+
+/// What the new session is asked to do, sent once its agent can read it.
+fn first_message(request: &Request) -> String {
+    let body: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
+    body["prompt"].as_str().unwrap_or_default().trim().to_string()
+}
+
+/// Tells the phone its first message is on its way, which a Hangar from before it cannot say.
+fn asked_for(request: &Request) -> bool {
+    !first_message(request).is_empty()
 }
 
 /// Opens an existing free chat. Like a worktree, it has to be one the window published.
@@ -1211,10 +2090,37 @@ fn open_reply(shared: &Shared, request: &Request) -> Reply {
     else {
         return Reply::json("404 Not Found", &json!({"error": "ese worktree no está en la lista"}));
     };
-    if !shared.enqueue(Act::Open { worktree: tree.path.clone() }) {
+    if !shared.enqueue(Act::Open { worktree: tree.path.clone(), prompt: first_message(request) }) {
         return Reply::json("500 Internal Server Error", &json!({"error": "la cola está trabada"}));
     }
-    Reply::json("200 OK", &json!({"opening": tree.path.to_string_lossy()}))
+    Reply::json(
+        "200 OK",
+        &json!({"opening": tree.path.to_string_lossy(), "asked": asked_for(request)}),
+    )
+}
+
+/// What the agent of the home folder is told about files, with his first message.
+const COMPUTER_FILES: &str = "(Te escribo desde el teléfono. Cuando te pida un archivo, \
+escribí su ruta completa en la respuesta: Hangar me lo ofrece para descargar.)";
+
+/// `POST /api/computer`: "Mi computadora", the one session in the home folder. Answers with its
+/// id, whether it was open or this opens it, and the message goes to it either way.
+fn computer_reply(shared: &Shared, request: &Request) -> Reply {
+    let prompt = first_message(request);
+    let asked = !prompt.is_empty();
+    if let Some(id) = shared.computer() {
+        if asked {
+            let say = Say { session: id.clone(), text: prompt, not_before_ms: 0 };
+            shared.enqueue(Act::Say(say));
+        }
+        return Reply::json("200 OK", &json!({"session": id, "asked": asked}));
+    }
+    let id = crate::ids::new_id();
+    let prompt = if asked { format!("{prompt}\n\n{COMPUTER_FILES}") } else { prompt };
+    if !shared.enqueue(Act::Computer { id: id.clone(), prompt }) {
+        return Reply::json("500 Internal Server Error", &json!({"error": "la cola está trabada"}));
+    }
+    Reply::json("200 OK", &json!({"session": id, "asked": asked}))
 }
 
 /// Creates a worktree on a new branch and opens a session on it, as `+ worktree` does.
@@ -1238,10 +2144,17 @@ fn branch_reply(shared: &Shared, request: &Request) -> Reply {
     else {
         return Reply::json("404 Not Found", &json!({"error": "ese repo no está en la lista"}));
     };
-    if !shared.enqueue(Act::Branch { repo: tree.repo_path.clone(), branch: branch.clone() }) {
+    if !shared.enqueue(Act::Branch {
+        repo: tree.repo_path.clone(),
+        branch: branch.clone(),
+        prompt: first_message(request),
+    }) {
         return Reply::json("500 Internal Server Error", &json!({"error": "la cola está trabada"}));
     }
-    Reply::json("200 OK", &json!({"creating": branch, "repo": tree.repo}))
+    Reply::json(
+        "200 OK",
+        &json!({"creating": branch, "repo": tree.repo, "asked": asked_for(request)}),
+    )
 }
 
 /// The notifications panel: the same fifty lines the desktop keeps, newest first.
@@ -1287,16 +2200,21 @@ fn notices_act_reply(shared: &Shared, request: &Request) -> Reply {
     Reply::json("200 OK", &json!({"asked": body["do"]}))
 }
 
-fn chat_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
-    let Some(session) = shared.session(id) else {
-        return Reply::json("404 Not Found", &json!({"error": "no hay una sesión con ese id"}));
-    };
-    let keep = request
-        .param("n")
-        .and_then(|n| n.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_TURNS)
-        .clamp(1, MAX_TURNS);
-    let head = json!({
+/// What a conversation's answer is made from: the session, and its transcript's size and time.
+fn chat_stamp(shared: &Shared, id: &str) -> Option<(String, Option<(u64, SystemTime)>)> {
+    let session = shared.session(id)?;
+    let file = session
+        .claude_session
+        .as_deref()
+        .and_then(|claude| chat::transcript(claude, &session.cwd))
+        .and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|file| Some((file.len(), file.modified().ok()?)));
+    Some((chat_head(&session).to_string(), file))
+}
+
+/// What a conversation's answer says of its session, before the turns.
+fn chat_head(session: &Session) -> Value {
+    json!({
         "id": session.id,
         "title": session.title,
         "project": session.project,
@@ -1308,10 +2226,22 @@ fn chat_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
         "screen": session.screen,
         "account": session.account,
         "links": links_json(&session.links),
-        "pr": session.pr.as_ref().map(|pr| {
-            json!({"number": pr.number, "state": pr.state, "label": pr.label, "url": pr.url})
-        }),
-    });
+        "pr": session.pr.as_ref().map(pr_json),
+        "question": question_json(session),
+    })
+}
+
+fn chat_reply(shared: &Shared, id: &str, request: &Request) -> Fresh {
+    let Some(session) = shared.session(id) else {
+        let error = json!({"error": "no hay una sesión con ese id"});
+        return Fresh::Changed(Reply::json("404 Not Found", &error));
+    };
+    let keep = request
+        .param("n")
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_TURNS)
+        .clamp(1, MAX_TURNS);
+    let head = chat_head(&session);
     let Some(claude) = session.claude_session.as_deref() else {
         return unchanged_or(
             with_turns(&head, Vec::new(), "esta sesión todavía no reportó su id de Claude Code"),
@@ -1326,7 +2256,7 @@ fn chat_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
             request.param("known").as_deref(),
         );
     };
-    let body = match chat::read(&path, keep) {
+    let body = match chat::read_with_ends(&path, keep) {
         Ok(turns) => with_turns(&head, turns_json(&turns), ""),
         Err(e) => with_turns(&head, Vec::new(), &format!("no pude leer la transcripción: {e}")),
     };
@@ -1338,18 +2268,22 @@ fn chat_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
 /// The phone asks every two seconds while an agent works, and most answers are the same 60
 /// turns again. Sending the fingerprint back instead saves the transfer over mobile data and
 /// the parse on the phone.
-fn unchanged_or(mut body: Value, known: Option<&str>) -> Reply {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    body.to_string().hash(&mut hasher);
-    let version = format!("{:016x}", hasher.finish());
+fn unchanged_or(mut body: Value, known: Option<&str>) -> Fresh {
+    let version = fingerprint(&body);
     if known == Some(version.as_str()) {
-        return Reply::json("200 OK", &json!({"same": true, "version": version}));
+        return Fresh::Same(Reply::json("200 OK", &json!({"same": true, "version": version})));
     }
     if let Some(map) = body.as_object_mut() {
         map.insert("version".into(), Value::String(version));
     }
-    Reply::json("200 OK", &body)
+    Fresh::Changed(Reply::json("200 OK", &body))
+}
+
+fn fingerprint(body: &Value) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body.to_string().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 fn with_turns(head: &Value, turns: Vec<Value>, note: &str) -> Value {
@@ -1361,16 +2295,20 @@ fn with_turns(head: &Value, turns: Vec<Value>, note: &str) -> Value {
     body
 }
 
-fn turns_json(turns: &[chat::Turn]) -> Vec<Value> {
+fn turns_json(turns: &[(chat::Turn, Option<chat::Ended>)]) -> Vec<Value> {
     turns
         .iter()
-        .map(|turn| {
-            json!({
+        .map(|(turn, ended)| {
+            let mut said = json!({
                 "who": match turn.speaker { Speaker::User => "user", Speaker::Agent => "agent" },
                 "at": turn.at,
                 "text": turn.text,
                 "steps": turn.steps.iter().map(step_json).collect::<Vec<Value>>(),
-            })
+            });
+            if let Some(ended) = ended {
+                said["notice"] = json!({"title": ended.title, "failed": ended.failed});
+            }
+            said
         })
         .collect()
 }
@@ -1426,16 +2364,70 @@ pub(crate) fn is_secret(name: &str) -> bool {
     if lower == ".env" || lower.starts_with(".env.") {
         return !lower.ends_with(".example") && !lower.ends_with(".sample");
     }
-    lower.ends_with(".pem")
+    lower.ends_with(".env")
+        || lower.ends_with(".pem")
         || lower.ends_with(".key")
         || lower.ends_with(".p12")
         || lower.ends_with(".keystore")
         || lower.starts_with("id_rsa")
         || lower.starts_with("id_ed25519")
-        || lower == ".netrc"
-        || lower == ".npmrc"
-        || lower == "credentials"
+        || lower.starts_with("id_ecdsa")
+        || lower.starts_with("id_dsa")
+        || [".pfx", ".jks", ".ppk", ".kdbx"].iter().any(|end| lower.ends_with(end))
+        || SECRET_NAMES.contains(&lower.as_str())
 }
+
+/// Names that say secret by themselves. The last ones are where a browser keeps passwords and
+/// open sessions.
+const SECRET_NAMES: &[&str] = &[
+    ".netrc",
+    "_netrc",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
+    ".git-credentials",
+    "credentials",
+    "credentials.json",
+    ".credentials.json",
+    ".claude.json",
+    ".envrc",
+    "auth.json",
+    "credentials.toml",
+    "credentials.db",
+    "access_tokens.db",
+    "application_default_credentials.json",
+    "login data",
+    "cookies",
+    "logins.json",
+    "key4.db",
+    "cookies.sqlite",
+];
+
+/// Folders whose files are all kept back, whatever their names.
+const SECRET_FOLDERS: &[&str] = &[".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker"];
+
+/// [`is_secret`] for a whole path: also everything in the folders that hold keys, and Hangar's
+/// own settings, which hold the token of this server.
+pub(crate) fn holds_secrets(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let parts: Vec<String> = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let github = parts.windows(2).any(|pair| pair[0] == ".config" && pair[1] == "gh")
+        || parts.iter().any(|part| part == "github cli");
+    let kept = github || parts.iter().any(|part| SECRET_FOLDERS.contains(&part.as_str()));
+    let hangar = crate::platform::canonicalize(crate::config::config_dir());
+    kept || is_secret(&name) || hangar.is_ok_and(|dir| path.starts_with(dir))
+}
+
+/// Whether a session works in the whole home folder, where searching every file would take
+/// minutes and his agent does it better.
+fn is_home(root: &Path) -> bool {
+    crate::platform::canonicalize(crate::config::home()).is_ok_and(|home| home == root)
+}
+
+const NO_HOME_SEARCH: &str = "en la carpeta personal no se busca desde acá: pedíselo al agente";
 
 /// Where a request points inside the session's worktree, or nothing when it points outside it.
 ///
@@ -1475,7 +2467,7 @@ fn tree_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
                 "dir": entry.is_dir,
                 "path": web_path(entry.path.strip_prefix(&root).unwrap_or(&entry.path)),
                 "change": change.map(|c| c.mark()).unwrap_or(""),
-                "secret": !entry.is_dir && is_secret(&entry.name),
+                "secret": !entry.is_dir && holds_secrets(&entry.path),
             })
         })
         .collect();
@@ -1514,8 +2506,8 @@ fn file_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
     let Some(file) = inside(&session.cwd, &asked) else {
         return Reply::json("404 Not Found", &json!({"error": "esa ruta no está en el worktree"}));
     };
-    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if is_secret(&name) {
+    let name = file_name(&file);
+    if holds_secrets(&file) {
         return Reply::json("403 Forbidden", &json!({"error": "ese archivo guarda secretos"}));
     }
     match crate::files::readable(&file) {
@@ -1558,8 +2550,7 @@ fn save_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
     let Some(file) = inside(&session.cwd, asked) else {
         return Reply::json("404 Not Found", &json!({"error": "esa ruta no está en el worktree"}));
     };
-    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if is_secret(&name) {
+    if holds_secrets(&file) {
         return Reply::json("403 Forbidden", &json!({"error": "ese archivo guarda secretos"}));
     }
     if !file.is_file() {
@@ -1636,13 +2627,14 @@ fn define_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
         return Reply::json("200 OK", &json!({"name": "", "definitions": []}));
     }
     let root = crate::platform::canonicalize(&session.cwd).unwrap_or_else(|_| session.cwd.clone());
+    if is_home(&root) {
+        return Reply::json("200 OK", &json!({"name": name, "definitions": []}));
+    }
     let index = shared.symbols(&root);
     let found: Vec<Value> = index
         .lookup(name)
         .iter()
-        .filter(|def| {
-            !def.path.file_name().map(|n| is_secret(&n.to_string_lossy())).unwrap_or(false)
-        })
+        .filter(|def| !holds_secrets(&def.path))
         .map(|def| {
             json!({
                 "path": web_path(def.path.strip_prefix(&root).unwrap_or(&def.path)),
@@ -1675,15 +2667,17 @@ fn grep_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
         return Reply::json("200 OK", &json!({"hits": [], "truncated": false}));
     }
     let root = crate::platform::canonicalize(&session.cwd).unwrap_or_else(|_| session.cwd.clone());
+    if is_home(&root) {
+        let body = json!({"hits": [], "truncated": false, "error": NO_HOME_SEARCH});
+        return Reply::json("200 OK", &body);
+    }
     let query = crate::search::Query { needle, ..crate::search::Query::default() };
     match crate::search::run(&root, &query, MAX_HITS) {
         Ok(results) => {
             let hits: Vec<Value> = results
                 .hits
                 .iter()
-                .filter(|hit| {
-                    !hit.path.file_name().map(|n| is_secret(&n.to_string_lossy())).unwrap_or(false)
-                })
+                .filter(|hit| !holds_secrets(&hit.path))
                 .map(|hit| {
                     json!({
                         "path": web_path(hit.path.strip_prefix(&root).unwrap_or(&hit.path)),
@@ -1708,12 +2702,15 @@ fn branch_base(root: &Path) -> Option<String> {
     crate::vcs::merge_base(root, &base)
 }
 
+/// The changed files the phone may see, which leaves the secrets out.
+fn shown_changes(
+    changes: &[crate::vcs::FileChange],
+) -> impl Iterator<Item = &crate::vcs::FileChange> {
+    changes.iter().filter(|change| !holds_secrets(&change.path))
+}
+
 fn changes_json(changes: &[crate::vcs::FileChange], root: &Path) -> Vec<Value> {
-    changes
-        .iter()
-        .filter(|change| {
-            !change.path.file_name().map(|name| is_secret(&name.to_string_lossy())).unwrap_or(false)
-        })
+    shown_changes(changes)
         .map(|change| {
             json!({
                 "path": web_path(change.path.strip_prefix(root).unwrap_or(&change.path)),
@@ -1734,11 +2731,24 @@ fn changes_reply(shared: &Shared, id: &str) -> Reply {
         return Reply::json("200 OK", &json!({"files": [], "note": "no encontré la rama base"}));
     };
     let files = crate::vcs::branch_files(&root, &base);
+    let counts = crate::vcs::branch_counts(&root, &base);
+    let mut listed = changes_json(&files, &root);
+    for (file, change) in listed.iter_mut().zip(shown_changes(&files)) {
+        let count = counts.get(&change.path).copied().or_else(|| {
+            let new = change.status == crate::files::Change::Untracked;
+            let text = new.then(|| crate::files::readable(&change.path).ok()).flatten()?;
+            Some((text.lines().count(), 0))
+        });
+        if let (Some((added, removed)), Some(file)) = (count, file.as_object_mut()) {
+            file.insert("added".into(), added.into());
+            file.insert("removed".into(), removed.into());
+        }
+    }
     Reply::json(
         "200 OK",
         &json!({
             "branch": crate::vcs::head_branch(&root),
-            "files": changes_json(&files, &root),
+            "files": listed,
         }),
     )
 }
@@ -1785,8 +2795,7 @@ fn patch_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
     };
     let root = crate::platform::canonicalize(&session.cwd).unwrap_or_else(|_| session.cwd.clone());
     let asked = request.param("path").unwrap_or_default();
-    let name = Path::new(&asked).file_name().map(|n| n.to_string_lossy().into_owned());
-    if name.as_deref().map(is_secret).unwrap_or(false) {
+    if holds_secrets(Path::new(&asked)) {
         return Reply::json("403 Forbidden", &json!({"error": "ese archivo guarda secretos"}));
     }
     let file = (!asked.is_empty()).then(|| PathBuf::from(&asked));
@@ -1853,6 +2862,53 @@ fn image_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
         "200 OK",
         &json!({"sent": !waking, "waking": waking, "path": path.display().to_string()}),
     )
+}
+
+/// `POST /api/dictate`: a WAV the phone recorded, as words. For the phones whose browser cannot
+/// listen by itself, such as an iPhone with the app on its home screen. Nothing is kept.
+fn dictate_reply(shared: &Shared, request: &Request) -> Reply {
+    let voice = shared.voice();
+    if !voice.ready() {
+        let error = json!({"error": "el motor de dictado no está instalado en la computadora"});
+        return Reply::json("503 Service Unavailable", &error);
+    }
+    let body = serde_json::from_str::<Value>(&request.body).unwrap_or_default();
+    let recorded = body["data"].as_str().and_then(from_base64);
+    let Some(wav) = recorded.filter(|bytes| bytes.starts_with(b"RIFF")) else {
+        return Reply::json("400 Bad Request", &json!({"error": "no pude leer la grabación"}));
+    };
+    let _one = shared.listening.lock();
+    let failed = |e: String| {
+        eprintln!("hangar: phone dictation: {e}");
+        let error = json!({"error": "no pude pasar la grabación a texto"});
+        Reply::json("500 Internal Server Error", &error)
+    };
+    let path = match save_upload(&wav, "dictado.wav") {
+        Ok(path) => path,
+        Err(e) => return failed(e.to_string()),
+    };
+    let language = voice.language();
+    let engine = Whisper { dictation: voice };
+    let heard = engine.transcribe(&path, &language, &Stop::default());
+    let _ = std::fs::remove_file(&path);
+    match heard {
+        Ok(text) => Reply::json("200 OK", &json!({"text": spoken(&text)})),
+        Err(e) => failed(format!("{e:#}")),
+    }
+}
+
+/// What was said, without the engine's own notes such as `[BLANK_AUDIO]` or `(música)`.
+fn spoken(heard: &str) -> String {
+    let mut out = String::new();
+    let mut rest = heard;
+    while let Some(at) = rest.find(['[', '(']) {
+        let close = if rest[at..].starts_with('[') { ']' } else { ')' };
+        let Some(end) = rest[at..].find(close) else { break };
+        out.push_str(&rest[..at]);
+        rest = &rest[at + end + 1..];
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Any other file from the phone: a log, a CSV, a PDF, a recording.
@@ -1975,6 +3031,350 @@ fn key_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
     Reply::json("200 OK", &json!({"sent": asked}))
 }
 
+/// The modes the app offers. `dontAsk` is for scripts: it is shown when on, never offered.
+const MODES: &[&str] = &["default", "acceptEdits", "plan", "auto", "bypassPermissions"];
+
+/// Between two looks at the terminal while its mode changes.
+const MODE_STEP: Duration = Duration::from_millis(60);
+
+/// The other accounts of `~/.claude-accounts.json`; empty with only one.
+fn account_names() -> Vec<String> {
+    let home = crate::config::home();
+    crate::accounts::Rules::load(&home).chat_choices(&home)
+}
+
+/// What a session's agent runs with, for the sheet that changes it.
+fn agent_reply(shared: &Shared, id: &str) -> Reply {
+    let Some(session) = shared.session(id) else {
+        return Reply::json("404 Not Found", &json!({"error": "no hay una sesión con ese id"}));
+    };
+    let screen = shared.terminals().and_then(|terminals| terminals.text(&session.id));
+    Reply::json(
+        "200 OK",
+        &json!({
+            "asleep": session.asleep,
+            "model": session.about.model,
+            "mode": screen.as_deref().and_then(permission_mode::read),
+            "modes": MODES,
+            "accounts": account_names(),
+            "fork": session.claude_session.is_some(),
+        }),
+    )
+}
+
+/// Changes the permission mode by pressing Shift+Tab until the terminal says it.
+fn mode_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
+    let Some(session) = shared.session(id) else {
+        return Reply::json("404 Not Found", &json!({"error": "no hay una sesión con ese id"}));
+    };
+    let body: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
+    let Some(wanted) = MODES.iter().find(|mode| body["mode"].as_str() == Some(mode)) else {
+        return Reply::json("400 Bad Request", &json!({"error": "no conozco ese modo"}));
+    };
+    let refused = |why: &str| Reply::json("409 Conflict", &json!({"error": why}));
+    let Some(terminals) = shared.terminals().filter(|_| !session.asleep) else {
+        return refused("la sesión está dormida");
+    };
+    let key = key_bytes("shift-tab").unwrap_or_default();
+    // Two phones pressing at once would go past each other's mode.
+    let Ok(_turn) = shared.pressing.lock() else {
+        return refused("no pude cambiar el modo");
+    };
+    let changed = permission_mode::switch(
+        wanted,
+        || terminals.text(&session.id),
+        || {
+            terminals.write(&session.id, key);
+        },
+        || std::thread::sleep(MODE_STEP),
+    );
+    match changed {
+        Ok(()) => Reply::json("200 OK", &json!({"mode": wanted})),
+        Err(Stuck::Hidden) => refused("primero respondé lo que pregunta en su terminal"),
+        Err(Stuck::NotOffered) => refused("este agente no ofrece ese modo"),
+        Err(Stuck::Deaf) => refused("la terminal no respondió, probá de nuevo"),
+    }
+}
+
+fn fork_reply(shared: &Shared, id: &str) -> Reply {
+    let Some(session) = shared.session(id) else {
+        return Reply::json("404 Not Found", &json!({"error": "no hay una sesión con ese id"}));
+    };
+    if session.claude_session.is_none() {
+        let why = "esta sesión todavía no tiene conversación para bifurcar";
+        return Reply::json("409 Conflict", &json!({"error": why}));
+    }
+    let made = crate::ids::new_id();
+    shared.enqueue(Act::Fork { session: session.id, id: made.clone() });
+    Reply::json("200 OK", &json!({"session": made}))
+}
+
+/// Claude Code does not resume a conversation of another account, so this starts a new one.
+fn account_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
+    let Some(session) = shared.session(id) else {
+        return Reply::json("404 Not Found", &json!({"error": "no hay una sesión con ese id"}));
+    };
+    let body: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
+    let asked = body["account"].as_str().unwrap_or_default();
+    let Some(account) = account_names().into_iter().find(|name| name == asked) else {
+        return Reply::json("400 Bad Request", &json!({"error": "no conozco esa cuenta"}));
+    };
+    let made = crate::ids::new_id();
+    shared.enqueue(Act::WithAccount { session: session.id, id: made.clone(), account });
+    Reply::json("200 OK", &json!({"session": made}))
+}
+
+/// One of the answers of the numbered question on its terminal, by its digit.
+///
+/// The label travels too: a question that changed since the phone drew it must not get the
+/// answer meant for the last one.
+fn choose_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
+    let Some(session) = shared.session(id) else {
+        return Reply::json("404 Not Found", &json!({"error": "no hay una sesión con ese id"}));
+    };
+    let body: Value = serde_json::from_str(&request.body).unwrap_or(Value::Null);
+    let chosen = question_of(&session).and_then(|asked| {
+        asked.options.into_iter().find(|option| {
+            body["digit"].as_u64() == Some(u64::from(option.digit))
+                && body["label"].as_str() == Some(option.label.as_str())
+        })
+    });
+    let Some(chosen) = chosen.filter(|_| !shared.typing(&session.id)) else {
+        let error = json!({"error": "la pregunta cambió, mirala de nuevo"});
+        return Reply::json("409 Conflict", &error);
+    };
+    shared.enqueue(Act::Keys { session: session.id, bytes: vec![b'0' + chosen.digit] });
+    Reply::json("200 OK", &json!({"sent": chosen.label}))
+}
+
+/// The files its conversation names, read again only when the transcript grew.
+fn evidence_of(shared: &Shared, session: &Session) -> Arc<Vec<crate::evidence::File>> {
+    let transcript =
+        session.claude_session.as_deref().and_then(|claude| chat::transcript(claude, &session.cwd));
+    let Some(path) = transcript else { return Arc::default() };
+    let grown = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if let Ok(held) = shared.evidence.lock()
+        && let Some((_, _, files)) =
+            held.iter().find(|(id, at, _)| *id == session.id && *at == grown)
+    {
+        return files.clone();
+    }
+    let turns = chat::read(&path, EVIDENCE_TURNS).unwrap_or_default();
+    let files = Arc::new(crate::evidence::files(&turns, &session.cwd));
+    if let Ok(mut held) = shared.evidence.lock() {
+        held.retain(|(id, _, _)| *id != session.id);
+        held.push((session.id.clone(), grown, files.clone()));
+        if held.len() > EVIDENCE_KEPT {
+            held.remove(0);
+        }
+    }
+    files
+}
+
+/// The files its messages name by their whole path, read again only when the transcript grew.
+fn downloads_of(shared: &Shared, session: &Session) -> Arc<Vec<crate::evidence::Download>> {
+    let transcript =
+        session.claude_session.as_deref().and_then(|claude| chat::transcript(claude, &session.cwd));
+    let Some(path) = transcript else { return Arc::default() };
+    let grown = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if let Ok(held) = shared.downloads.lock()
+        && let Some((id, at, files)) = held.as_ref()
+        && *id == session.id
+        && *at == grown
+    {
+        return files.clone();
+    }
+    let turns = chat::read(&path, EVIDENCE_TURNS).unwrap_or_default();
+    let files = Arc::new(crate::evidence::downloads(&turns));
+    if let Ok(mut held) = shared.downloads.lock() {
+        *held = Some((session.id.clone(), grown, files.clone()));
+    }
+    files
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn at_ms(time: SystemTime) -> u64 {
+    let since = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    u64::try_from(since.as_millis()).unwrap_or(0)
+}
+
+/// `GET .../evidence`: the screenshots, videos and PDFs the session produced, the files its
+/// messages name, and its artifacts.
+fn evidence_reply(shared: &Shared, id: &str) -> Reply {
+    let Some(session) = shared.session(id) else {
+        return Reply::json("404 Not Found", &json!({"error": "no hay una sesión con ese id"}));
+    };
+    let files: Vec<Value> = evidence_of(shared, &session)
+        .iter()
+        .map(|file| {
+            json!({
+                "path": web_path(&file.path),
+                "name": file_name(&file.path),
+                "kind": file.kind,
+                "atMs": at_ms(file.modified),
+            })
+        })
+        .collect();
+    let downloads: Vec<Value> = downloads_of(shared, &session)
+        .iter()
+        .map(|file| {
+            json!({
+                "path": web_path(&file.path),
+                "name": file_name(&file.path),
+                "bytes": file.bytes,
+                "atMs": at_ms(file.modified),
+            })
+        })
+        .collect();
+    let artifacts = links_json(&session.about.artifacts);
+    Reply::json("200 OK", &json!({"files": files, "downloads": downloads, "artifacts": artifacts}))
+}
+
+/// The biggest file handed over, since the phone holds all of it in memory.
+const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;
+
+/// Downloads at once, since each one is whole in memory until it was sent.
+const MAX_DOWNLOADS: usize = 2;
+
+/// `GET .../download?path=`: a file the conversation names, for him to keep or send on. Only
+/// one of the listed ones, so no request reaches the rest of the disk.
+fn download_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
+    let Some(session) = shared.session(id) else {
+        return Reply::json("404 Not Found", &json!({"error": "no hay una sesión con ese id"}));
+    };
+    let asked = request.param("path").unwrap_or_default();
+    let (named, media) = (downloads_of(shared, &session), evidence_of(shared, &session));
+    let mut paths = named.iter().map(|f| &f.path).chain(media.iter().map(|f| &f.path));
+    let Some(path) = paths.find(|path| web_path(path) == asked) else {
+        let error = json!({"error": "ese archivo no es de esta sesión"});
+        return Reply::json("404 Not Found", &error);
+    };
+    let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    if bytes > MAX_DOWNLOAD {
+        let error = json!({"error": "pesa más de 100 MB, es mucho para mandarlo al teléfono"});
+        return Reply::json("413 Payload Too Large", &error);
+    }
+    let Some(turn) = Turn::take(&shared.downloading, MAX_DOWNLOADS) else {
+        let error = json!({"error": "ya hay dos descargas en curso, esperá a que terminen"});
+        return Reply::json("429 Too Many Requests", &error);
+    };
+    // What was a file when the list was made may be a link to a key by now.
+    let same = crate::platform::canonicalize(path).is_ok_and(|real| real == *path);
+    let read = (same && !holds_secrets(path)).then(|| std::fs::read(path).ok()).flatten();
+    let Some(bytes) = read else {
+        return Reply::json("404 Not Found", &json!({"error": "no pude leerlo"}));
+    };
+    let mut reply = Reply::new("200 OK", "application/octet-stream", bytes);
+    let name = escaped(&file_name(path));
+    reply.headers.push(("Content-Disposition", format!("attachment; filename*=UTF-8''{name}")));
+    reply.turn = Some(turn);
+    reply
+}
+
+/// Percent-encodes a file name for a header (RFC 5987).
+fn escaped(name: &str) -> String {
+    name.bytes()
+        .map(|byte| match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'-' | b'_' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+/// `GET .../media?path=`: one of those files. A player asks for a video in ranges, and Safari
+/// plays nothing from a server that ignores them.
+fn media_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
+    let Some(session) = shared.session(id) else {
+        return Reply::json("404 Not Found", &json!({"error": "no hay una sesión con ese id"}));
+    };
+    let asked = request.param("path").unwrap_or_default();
+    // A file already listed is served from that list: a working agent's transcript grows all the
+    // time, and reading it again for each picture of a list is what made them slow.
+    let listed = |files: &[crate::evidence::File]| {
+        files.iter().find(|file| web_path(&file.path) == asked).map(|file| file.path.clone())
+    };
+    let held = shared.evidence.lock().ok().and_then(|held| {
+        held.iter().find(|(id, _, _)| *id == session.id).and_then(|(_, _, files)| listed(files))
+    });
+    let Some(path) = held.or_else(|| listed(&evidence_of(shared, &session))) else {
+        let error = json!({"error": "ese archivo no es de esta sesión"});
+        return Reply::json("404 Not Found", &error);
+    };
+    let copy = PhoneCopy::of(&path, request);
+    if let Some(reply) = copy.already_there(request) {
+        return reply;
+    }
+    if let Some((bytes, mime)) = copy.width.and_then(|width| crate::thumbs::smaller(&path, width)) {
+        return copy.keep(Reply::new("200 OK", mime, bytes));
+    }
+    let range = request.range.as_deref();
+    let Some(part) = crate::evidence::part(&path, range) else {
+        return Reply::json("416 Range Not Satisfiable", &json!({"error": "no pude leerlo"}));
+    };
+    let status = if range.is_some() { "206 Partial Content" } else { "200 OK" };
+    let last = (part.from + part.bytes.len() as u64).saturating_sub(1);
+    let mut reply = Reply::new(status, part.mime, part.bytes);
+    reply.headers.push(("Accept-Ranges", "bytes".into()));
+    if range.is_some() {
+        let place = format!("bytes {}-{last}/{}", part.from, part.whole);
+        reply.headers.push(("Content-Range", place));
+    }
+    copy.keep(reply)
+}
+
+/// How long the phone may use its own copy of a picture, a video or a PDF without asking.
+const KEEP_COPY: &str = "private, max-age=2592000, immutable";
+/// The phone keeps a copy and asks whether it is still the same one.
+const ASK_FIRST: &str = "private, no-cache";
+
+/// What a file of a session needs so the phone never downloads it twice, nor bigger than the
+/// `w` pixels it draws.
+struct PhoneCopy {
+    width: Option<u32>,
+    tag: String,
+    cache: &'static str,
+}
+
+impl PhoneCopy {
+    fn of(path: &Path, request: &Request) -> PhoneCopy {
+        let meta = std::fs::metadata(path).ok();
+        let at = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |at| at.as_millis());
+        let size = meta.map_or(0, |m| m.len());
+        let width = request.param("w").and_then(|w| w.parse().ok());
+        // `v` is the file's time as the phone was told it, so that address never changes.
+        let named = at > 0 && request.param("v").is_some_and(|v| v == at.to_string());
+        PhoneCopy {
+            width,
+            tag: format!("\"{at:x}-{size:x}-{}\"", width.unwrap_or(0)),
+            cache: if named { KEEP_COPY } else { ASK_FIRST },
+        }
+    }
+
+    /// The answer to a phone whose copy is still good.
+    fn already_there(&self, request: &Request) -> Option<Reply> {
+        let known = request.known.as_deref()?;
+        // A proxy marks a tag as weak when it changes how the answer is packed.
+        let same = known.split(',').any(|one| one.trim().trim_start_matches("W/") == self.tag);
+        same.then(|| self.keep(Reply::text("304 Not Modified", "")))
+    }
+
+    fn keep(&self, mut reply: Reply) -> Reply {
+        if reply.status.starts_with(['2', '3']) {
+            reply.cache = self.cache;
+            reply.headers.push(("ETag", self.tag.clone()));
+        }
+        reply
+    }
+}
+
 /// One picture the conversation names, as bytes the page can draw.
 ///
 /// A photo from the phone, a screenshot pasted into the box and a picture an agent took all
@@ -1992,6 +3392,13 @@ fn picture_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
     else {
         return Reply::json("404 Not Found", &json!({"error": "esa imagen no está donde debería"}));
     };
+    let copy = PhoneCopy::of(&file, request);
+    if let Some(reply) = copy.already_there(request) {
+        return reply;
+    }
+    if let Some((bytes, mime)) = copy.width.and_then(|width| crate::thumbs::smaller(&file, width)) {
+        return copy.keep(Reply::new("200 OK", mime, bytes));
+    }
     let Ok(bytes) = std::fs::read(&file) else {
         return Reply::json("404 Not Found", &json!({"error": "no pude leerla"}));
     };
@@ -2009,7 +3416,7 @@ fn picture_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
         "heic" => "image/heic",
         _ => "application/octet-stream",
     };
-    Reply::new("200 OK", mime, bytes)
+    copy.keep(Reply::new("200 OK", mime, bytes))
 }
 
 /// A file by name, the way `F1` finds one on the desktop: fuzzy, over the whole worktree.
@@ -2022,13 +3429,16 @@ fn find_reply(shared: &Shared, id: &str, request: &Request) -> Reply {
         return Reply::json("200 OK", &json!({"files": []}));
     }
     let root = crate::platform::canonicalize(&session.cwd).unwrap_or_else(|_| session.cwd.clone());
+    if is_home(&root) {
+        return Reply::json("200 OK", &json!({"files": [], "error": NO_HOME_SEARCH}));
+    }
     let candidates: Vec<crate::files::Candidate> = crate::files::walk(&root, 20_000)
         .into_iter()
         .map(|path| crate::files::Candidate::new(path, &root))
         .collect();
     let files: Vec<Value> = crate::files::rank_prepared(&candidates, &needle, 40)
         .iter()
-        .filter(|candidate| !is_secret(candidate.shown.rsplit('/').next().unwrap_or("")))
+        .filter(|candidate| !holds_secrets(Path::new(&candidate.shown)))
         .map(|candidate| json!({"path": candidate.shown}))
         .collect();
     Reply::json("200 OK", &json!({"files": files}))
@@ -2098,8 +3508,7 @@ pub fn commands(cwd: &Path) -> Vec<Command> {
             whose: "Claude Code",
         })
         .collect();
-    let homes = [crate::config::home().join(".claude"), crate::config::home().join(".claude-work")];
-    for home in &homes {
+    for home in crate::accounts::config_dirs() {
         collect_commands(home, "tuyos", &mut found);
     }
     collect_commands(&cwd.join(".claude"), "del proyecto", &mut found);
@@ -2311,7 +3720,7 @@ fn read_request(stream: &TcpStream) -> std::io::Result<Request> {
     // Everything here is a tap or a typed line and fits in a few kilobytes; a photo is the one
     // thing that does not, so only its own route is allowed to be large.
     let ceiling =
-        if path.ends_with("/image") || path.ends_with("/upload") || path.ends_with("/save") {
+        if ["/image", "/upload", "/save", "/dictate"].iter().any(|big| path.ends_with(big)) {
             MAX_IMAGE_BODY
         } else {
             MAX_BODY
@@ -2321,8 +3730,21 @@ fn read_request(stream: &TcpStream) -> std::io::Result<Request> {
         reader.take(length.min(ceiling)).read_to_string(&mut body)?;
     }
     let token = header("x-hangar-token");
+    let unlock = header("x-hangar-unlock");
     let origin = header("origin");
-    Ok(Request { method, path, query, body, token, origin })
+    let range = header("range");
+    let known = header("if-none-match");
+    let gzip = header("accept-encoding").is_some_and(|said| takes_gzip(&said));
+    Ok(Request { method, path, query, body, token, unlock, origin, range, known, gzip })
+}
+
+/// Whether an `Accept-Encoding` header takes gzip, which `gzip;q=0` does not.
+fn takes_gzip(said: &str) -> bool {
+    said.split(',').any(|one| {
+        let (name, weight) = one.split_once(';').unwrap_or((one, ""));
+        let refused = weight.trim().strip_prefix("q=").and_then(|q| q.trim().parse::<f32>().ok());
+        name.trim().eq_ignore_ascii_case("gzip") && refused != Some(0.0)
+    })
 }
 
 /// A new token: 32 bytes of randomness as hex, or empty when the system's random source cannot
@@ -2389,6 +3811,7 @@ mod tests {
                 quiet_ms: None,
                 pr: None,
                 links: Vec::new(),
+                about: About::default(),
             },
             Session {
                 id: "b2".into(),
@@ -2410,6 +3833,7 @@ mod tests {
                 quiet_ms: None,
                 pr: None,
                 links: Vec::new(),
+                about: About::default(),
             },
         ]);
         shared
@@ -2478,6 +3902,84 @@ mod tests {
     }
 
     #[test]
+    fn a_list_the_phone_already_holds_ignores_the_clock() {
+        let shared = shared();
+        let first = answer(&shared, &Request::get("/api/sessions?t=secreto")).as_json().unwrap();
+        let path = format!("/api/sessions?t=secreto&known={}", first["version"].as_str().unwrap());
+        let mut later = shared.sessions();
+        later[0].idle_ms += 60_000;
+        shared.publish(later.clone());
+        let same = answer(&shared, &Request::get(&path)).as_json().unwrap();
+        assert_eq!(same["same"], true, "only the time moved");
+        later[0].state = "working";
+        shared.publish(later);
+        let changed = answer(&shared, &Request::get(&path)).as_json().unwrap();
+        assert_eq!(changed["sessions"][0]["state"], "working");
+    }
+
+    #[test]
+    fn a_held_request_answers_when_something_changes() {
+        for route in ["/api/sessions?t=secreto", "/api/sessions/b2/chat?t=secreto"] {
+            let shared = shared();
+            let first = answer(&shared, &Request::get(route)).as_json().unwrap();
+            let path = format!("{route}&wait=20&known={}", first["version"].as_str().unwrap());
+            let asking = shared.clone();
+            let held = std::thread::spawn(move || {
+                let started = Instant::now();
+                (answer(&asking, &Request::get(&path)).as_json().unwrap(), started.elapsed())
+            });
+            while shared.holding.load(Ordering::Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            let mut later = shared.sessions();
+            later[1].title = "otro nombre".into();
+            shared.publish(later);
+            shared.published();
+            let (body, took) = held.join().unwrap();
+            assert!(body.to_string().contains("otro nombre"), "{route}: {body}");
+            assert!(took < Duration::from_secs(10), "{route} waited {took:?}");
+            assert_eq!(shared.holding.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn a_held_request_ends_when_the_server_stops_or_is_full() {
+        let shared = shared();
+        let first = answer(&shared, &Request::get("/api/sessions?t=secreto")).as_json().unwrap();
+        let version = first["version"].as_str().unwrap();
+        let path = format!("/api/sessions?t=secreto&wait=20&known={version}");
+        let started = Instant::now();
+        shared.holding.store(MAX_HOLDING, Ordering::Release);
+        assert_eq!(answer(&shared, &Request::get(&path)).as_json().unwrap()["same"], true);
+        shared.holding.store(0, Ordering::Release);
+        shared.stopped.store(true, Ordering::Release);
+        assert_eq!(answer(&shared, &Request::get(&path)).as_json().unwrap()["same"], true);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_list_carries_the_windows_order_and_each_views() {
+        let shared = shared();
+        let group = |title: Option<&str>, id: &str| Group {
+            title: title.map(String::from),
+            ids: vec![id.into()],
+        };
+        shared.publish_desktop(vec![group(None, "b2")]);
+        shared.publish_views(vec![View {
+            name: "work".into(),
+            states: Vec::new(),
+            unread: false,
+            project: None,
+            hide_main: false,
+            hide_detached: false,
+            groups: vec![group(Some("Listas"), "b2")],
+        }]);
+        let body = answer(&shared, &Request::get("/api/sessions?t=secreto")).as_json().unwrap();
+        assert_eq!(body["desktop"], json!([{"title": null, "ids": ["b2"]}]));
+        assert_eq!(body["views"][0]["groups"], json!([{"title": "Listas", "ids": ["b2"]}]));
+    }
+
+    #[test]
     fn a_session_without_a_transcript_answers_with_a_note_instead_of_an_error() {
         let shared = shared();
         let reply = answer(&shared, &Request::get("/api/sessions/b2/chat").with_token("secreto"));
@@ -2528,7 +4030,10 @@ mod tests {
         with_chats(&shared);
         let reply = answer(&shared, &post("/api/chats", r#"{"name":"Demos con audio"}"#));
         assert_eq!(reply.status, "200 OK");
-        assert_eq!(shared.take_acts(), vec![Act::NewChat { name: "Demos con audio".into() }]);
+        assert_eq!(
+            shared.take_acts(),
+            vec![Act::NewChat { name: "Demos con audio".into(), prompt: String::new() }]
+        );
     }
 
     #[test]
@@ -2728,6 +4233,7 @@ mod tests {
         assert!(is_secret(".env"));
         assert!(is_secret(".env.production"));
         assert!(!is_secret(".env.example"), "the example is the one he is told to read");
+        assert!(is_secret("prod.env") && is_secret(".envrc") && is_secret("auth.json"));
         assert!(is_secret("server.pem") && is_secret("id_rsa") && is_secret(".npmrc"));
         assert!(!is_secret("main.rs") && !is_secret("README.md"));
     }
@@ -2762,6 +4268,7 @@ mod tests {
             quiet_ms: None,
             pr: None,
             links: Vec::new(),
+            about: About::default(),
         }]);
 
         let tree = answer(&shared, &Request::get("/api/sessions/t1/tree").with_token("secreto"));
@@ -2808,14 +4315,16 @@ mod tests {
                 project: None,
                 hide_main: true,
                 hide_detached: false,
+                groups: Vec::new(),
             },
             View {
-                name: "ave".into(),
+                name: "work".into(),
                 states: Vec::new(),
                 unread: false,
                 project: Some("web-backoffice".into()),
                 hide_main: false,
                 hide_detached: true,
+                groups: Vec::new(),
             },
         ]);
 
@@ -2830,6 +4339,126 @@ mod tests {
         assert_eq!(views[1]["project"], "web-backoffice");
         assert_eq!(views[1]["hideDetached"], true);
         assert_eq!(body["sessions"][0]["main"], false, "a card says which worktree it sits on");
+    }
+
+    #[test]
+    fn the_subagents_at_work_are_on_the_card_and_listed_with_the_ones_that_ended() {
+        let shared = shared();
+        let get = |path: &str| answer(&shared, &Request::get(path).with_token("secreto"));
+        let listed = get("/api/sessions").as_json().unwrap();
+        assert!(listed["sessions"][0]["agents"].is_null(), "none, and nothing is said");
+
+        let now = now_ms();
+        let helper = |id: &str, state: &'static str, ago_min: u64, waiting: bool| Helper {
+            id: id.into(),
+            name: format!("Lane {id}"),
+            kind: Some("general-purpose".into()),
+            state,
+            doing: Some("Bash · cargo test".into()),
+            tools: 3,
+            started_ms: now - 3 * 60 * 60_000,
+            last_ms: now - ago_min * 60_000,
+            parent: None,
+            waiting,
+        };
+        let mine = vec![
+            helper("x1", "running", 0, false),
+            helper("x2", "running", 40, false),
+            helper("x3", "running", 40, true),
+            helper("x4", "stopped", 40, false),
+        ];
+        shared.publish_helpers(vec![("a1".into(), mine), ("zz".into(), Vec::new())]);
+        let listed = get("/api/sessions").as_json().unwrap();
+        let card = &listed["sessions"][0]["agents"];
+        assert_eq!(card["running"], 3);
+        assert_eq!(card["quiet"], 1, "one that waits for its own is not stuck");
+        assert_eq!(card["sinceMs"], now - 3 * 60 * 60_000);
+
+        let all = get("/api/agents").as_json().unwrap();
+        assert_eq!(all["agents"].as_array().unwrap().len(), 4);
+        assert_eq!(all["agents"][1]["quiet"], true);
+        assert_eq!(all["agents"][3]["quiet"], false, "one that ended is not quiet");
+        assert_eq!(all["agents"][0]["session"], "a1");
+        let other = get("/api/agents?session=zz").as_json().unwrap();
+        assert_eq!(other["agents"].as_array().unwrap().len(), 0);
+        assert_eq!(answer(&shared, &Request::get("/api/agents")).status, "401 Unauthorized");
+    }
+
+    #[test]
+    fn a_paired_phone_asks_for_notices_and_loses_them_with_its_access() {
+        let shared = shared();
+        shared.set_push("publica".into(), Vec::new());
+        shared.set_devices(vec![DeviceRecord {
+            id: "d1".into(),
+            token_sha256: pairing::token_hash("t1"),
+            last_seen: now_ms(),
+            ..DeviceRecord::default()
+        }]);
+        let endpoint = "https://web.push.apple.com/abc";
+        let body = |all: bool| {
+            json!({
+                "do": "on",
+                "endpoint": endpoint,
+                "p256dh": "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+                "auth": "BTBZMqHH6r4Tts7J_aSIgg",
+                "origin": "https://pc.tail.ts.net",
+                "all": all,
+            })
+            .to_string()
+        };
+        let ask = |body: &str| answer(&shared, &post("/api/push", body).with_token("t1")).status;
+        let test = json!({"do": "test", "endpoint": endpoint}).to_string();
+        assert_eq!(ask(&test), "409 Conflict", "nothing to try yet");
+        assert_eq!(ask(&body(false)), "200 OK");
+        assert_eq!(ask(&body(true)), "200 OK");
+        assert_eq!(ask(&test), "200 OK");
+        let records = shared.push_records();
+        assert_eq!(records.len(), 1, "asking again replaces the last one");
+        assert_eq!((records[0].device.as_str(), records[0].all), ("d1", true));
+        let state = Request::get(&format!("/api/push?endpoint={endpoint}")).with_token("t1");
+        let state = answer(&shared, &state).as_json().unwrap();
+        assert_eq!((&state["key"], &state["on"]), (&json!("publica"), &json!(true)));
+
+        let evil = body(true).replace("web.push.apple.com", "10.0.0.1");
+        assert_eq!(ask(&evil), "400 Bad Request");
+
+        assert!(shared.revoke("d1"));
+        assert!(shared.push_records().is_empty());
+        let left = shared.take_acts();
+        assert!(!left.iter().any(|act| matches!(act, Act::Push { .. })), "{left:?}");
+    }
+
+    #[test]
+    fn my_computer_opens_once_and_then_takes_messages() {
+        let shared = shared();
+        let ask = |prompt: &str| {
+            let body = json!({"prompt": prompt}).to_string();
+            answer(&shared, &post("/api/computer", &body)).as_json().unwrap()
+        };
+        let first = ask("buscame el CV");
+        let id = first["session"].as_str().unwrap().to_string();
+        assert_eq!(first["asked"], true);
+        assert_eq!(ask("")["session"], id.as_str(), "a second tap waits for the same one");
+        let acts = shared.take_acts();
+        let [Act::Computer { id: opened, prompt }] = acts.as_slice() else { panic!("{acts:?}") };
+        assert_eq!(*opened, id);
+        assert!(prompt.starts_with("buscame el CV\n\n") && prompt.contains("ruta completa"));
+        shared.publish_computer(Some(id.clone()));
+        let list = answer(&shared, &Request::get("/api/sessions").with_token("secreto")).as_json();
+        assert_eq!(list.unwrap()["computer"], id.as_str());
+        assert_eq!(ask("y mandamelo")["session"], id.as_str());
+        let acts = shared.take_acts();
+        assert!(matches!(&acts[..], [Act::Say(say)] if say.text == "y mandamelo"), "{acts:?}");
+    }
+
+    #[test]
+    fn whole_folders_and_known_files_are_kept_back() {
+        for path in ["/home/a/.ssh/config", "/home/a/.aws/x.txt", "/a/.claude/.credentials.json"] {
+            assert!(holds_secrets(Path::new(path)), "{path}");
+        }
+        assert!(holds_secrets(Path::new("/a/clave.KDBX")) && holds_secrets(Path::new("/a/.env")));
+        assert!(!holds_secrets(Path::new("/home/a/CV.pdf")));
+        assert_eq!(escaped("CV añ (1).pdf"), "CV%20a%C3%B1%20%281%29.pdf");
     }
 
     #[test]
@@ -2904,6 +4533,7 @@ mod tests {
             quiet_ms: None,
             pr: None,
             links: Vec::new(),
+            about: About::default(),
         }]);
 
         let found = answer(
@@ -3008,11 +4638,15 @@ mod tests {
                 state: "pr-open",
                 label: "abierto",
                 url: "https://github.com/k/hangar/pull/12".into(),
+                title: "Pagos".into(),
+                checks: crate::pr::Checks { passing: 3, failing: 1, ..Default::default() },
+                review: None,
             }),
             links: vec![
                 Link { label: "FS-107".into(), url: "https://jira/FS-107".into() },
                 Link { label: "PR #12".into(), url: "https://github.com/k/hangar/pull/12".into() },
             ],
+            about: About::default(),
         }]);
 
         let list = answer(&shared, &Request::get("/api/sessions").with_token("secreto"));
@@ -3058,6 +4692,7 @@ mod tests {
             quiet_ms: None,
             pr: None,
             links: vec![],
+            about: About::default(),
         }]);
 
         let ask = |path: &str| {
@@ -3077,7 +4712,94 @@ mod tests {
             "404 Not Found",
             "nothing outside the worktree or the state folder"
         );
+        assert_eq!(served.cache, "private, no-cache", "the phone keeps it, and asks if it changed");
+        let tag = served.header("ETag").unwrap().to_string();
+        let again = |path: &str| {
+            let target = format!("/api/sessions/p1/picture?path={path}");
+            let request = Request { known: Some(tag.clone()), ..Request::get(&target) };
+            answer(&shared, &request.with_token("secreto"))
+        };
+        let same = again("docs/captura.png");
+        assert_eq!(same.status, "304 Not Modified");
+        assert!(same.body.is_empty());
+        assert_eq!(again("../../etc/hosts").status, "404 Not Found", "a tag opens nothing");
+        let picture = image::RgbImage::from_fn(1200, 600, |x, y| {
+            image::Rgb([((x * 7919) ^ (y * 4729)) as u8; 3])
+        });
+        picture.save(root.join("docs/grande.png")).unwrap();
+        assert_eq!(again("docs/grande.png").status, "200 OK", "another file, another tag");
+        let small = ask("docs/grande.png&w=480");
+        assert_eq!(small.kind, "image/jpeg");
+        assert_eq!(image::load_from_memory(&small.body).unwrap().width(), 480);
+        assert_eq!(ask("docs/notas.md&w=480").status, "415 Unsupported Media Type");
+        let at = std::fs::metadata(root.join("docs/grande.png")).unwrap().modified().unwrap();
+        let at = at.duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        assert!(ask(&format!("docs/grande.png&w=480&v={at}")).cache.contains("immutable"));
+        assert_eq!(ask("docs/grande.png&w=480&v=1").cache, "private, no-cache");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_long_answer_is_compressed_only_for_who_takes_it() {
+        assert!(takes_gzip("gzip, deflate, br"));
+        assert!(takes_gzip("br;q=1.0, GZIP;q=0.8"));
+        assert!(!takes_gzip("gzip;q=0, br"));
+        assert!(!takes_gzip("identity"));
+
+        let said = "la misma línea otra vez\n".repeat(200);
+        let mut reply = Reply::json("200 OK", &json!({"text": said}));
+        let whole = reply.body.clone();
+        reply.compress();
+        assert_eq!(reply.header("Content-Encoding"), Some("gzip"));
+        assert!(reply.body.len() * 5 < whole.len());
+        let mut back = Vec::new();
+        flate2::read::GzDecoder::new(reply.body.as_slice()).read_to_end(&mut back).unwrap();
+        assert_eq!(back, whole, "it opens to the same bytes");
+
+        let mut short = Reply::json("200 OK", &json!({"same": true}));
+        let mut picture = Reply::new("200 OK", "image/png", vec![0; 9000]);
+        let mut part = Reply::new("206 Partial Content", "text/plain", vec![b'a'; 9000]);
+        for reply in [&mut short, &mut picture, &mut part] {
+            reply.compress();
+            assert_eq!(reply.header("Content-Encoding"), None);
+        }
+    }
+
+    #[test]
+    fn dictation_says_whether_the_engine_is_there_and_drops_its_notes() {
+        let shared = Shared::new("secreto".into());
+        shared.set_voice(VoiceRecord {
+            binary: Some("/no/such/engine".into()),
+            ..VoiceRecord::default()
+        });
+        let info = answer(&shared, &Request::get("/api/info").with_token("secreto"));
+        assert_eq!(info.as_json().unwrap()["dictation"], false);
+        let mut ask = Request::get("/api/dictate").with_token("secreto");
+        ask.method = "POST".into();
+        assert_eq!(answer(&shared, &ask).status, "503 Service Unavailable");
+        ask.token = None;
+        assert_eq!(answer(&shared, &ask).status, "401 Unauthorized");
+
+        assert_eq!(spoken("[BLANK_AUDIO]"), "");
+        assert_eq!(spoken("(música) Subí el límite  a diez"), "Subí el límite a diez");
+        assert_eq!(spoken("el caso (sin cerrar"), "el caso (sin cerrar");
+    }
+
+    /// `HANGAR_WAV=<a WAV in base64> cargo test -p hangar-core dictation_real -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "runs the installed dictation engine on the WAV HANGAR_WAV names"]
+    fn dictation_real_engine_hears_a_recording() {
+        let Ok(wav) = std::env::var("HANGAR_WAV") else { return };
+        let shared = Shared::new("secreto".into());
+        let mut ask = Request::get("/api/dictate").with_token("secreto");
+        ask.method = "POST".into();
+        ask.body = json!({"data": std::fs::read_to_string(wav).unwrap().trim()}).to_string();
+        let started = std::time::Instant::now();
+        let reply = answer(&shared, &ask);
+        assert_eq!(reply.status, "200 OK");
+        let text = reply.as_json().unwrap()["text"].as_str().unwrap().to_string();
+        println!("{:?}: {text}", started.elapsed());
+        assert!(!text.is_empty());
     }
 
     #[test]
@@ -3098,7 +4820,8 @@ mod tests {
                 }),
             ],
         };
-        let json = turns_json(&[turn]);
+        let again = turn.clone();
+        let json = turns_json(&[(turn, None)]);
         let steps = json[0]["steps"].as_array().unwrap();
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0]["kind"], "thinking");
@@ -3108,6 +4831,11 @@ mod tests {
         assert_eq!(steps[1]["result"], "193 passed");
         assert_eq!(steps[1]["failed"], false);
         assert!(steps[1].get("id").is_none(), "the join key is not the page's business");
+        assert!(json[0].get("notice").is_none());
+
+        let ended = chat::Ended { title: "cargo test".into(), failed: true };
+        let json = turns_json(&[(again, Some(ended))]);
+        assert_eq!(json[0]["notice"], json!({"title": "cargo test", "failed": true}));
     }
 
     #[test]
@@ -3139,6 +4867,7 @@ mod tests {
             quiet_ms: None,
             pr: None,
             links: Vec::new(),
+            about: About::default(),
         }]);
 
         let read = answer(
@@ -3212,7 +4941,10 @@ mod tests {
         assert_eq!(answer(&shared, &open).status, "200 OK");
         assert_eq!(
             shared.take_acts(),
-            vec![Act::Open { worktree: PathBuf::from("/home/k/code/hangar") }]
+            vec![Act::Open {
+                worktree: PathBuf::from("/home/k/code/hangar"),
+                prompt: String::new()
+            }]
         );
     }
 
@@ -3239,13 +4971,16 @@ mod tests {
         make.body = r#"{"repo":"/home/k/code/hangar","branch":"../escape"}"#.into();
         assert_eq!(answer(&shared, &make).status, "400 Bad Request", "no path tricks");
 
-        make.body = r#"{"repo":"/home/k/code/hangar","branch":"alex/phone"}"#.into();
+        make.body =
+            r#"{"repo":"/home/k/code/hangar","branch":"alex/phone","prompt":" Arreglá el total "}"#
+                .into();
         assert_eq!(answer(&shared, &make).status, "200 OK");
         assert_eq!(
             shared.take_acts(),
             vec![Act::Branch {
                 repo: PathBuf::from("/home/k/code/hangar"),
-                branch: "alex/phone".into()
+                branch: "alex/phone".into(),
+                prompt: "Arreglá el total".into(),
             }]
         );
     }
@@ -3553,6 +5288,7 @@ mod tests {
             token_sha256: pairing::token_hash("t1"),
             created: 1,
             last_seen: 1,
+            lock: None,
         }]);
         assert_eq!(device_calling(&shared, "t1", now).as_deref(), Some("d1"));
         assert_eq!(device_calling(&shared, "t1", now + 1_000).as_deref(), Some("d1"));
@@ -3667,5 +5403,333 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         let reached = TcpStream::connect(SocketAddr::from(([127, 0, 0, 1], port)));
         assert!(reached.is_err(), "the port is closed");
+    }
+
+    #[test]
+    fn a_numbered_question_is_answered_once_and_only_while_it_is_asked() {
+        let shared = shared();
+        let mut sessions = shared.sessions();
+        sessions[0].screen = "¿Sigo?\n❯ 1. Sí\n  2. No".into();
+        shared.publish(sessions.clone());
+        let list = answer(&shared, &Request::get("/api/sessions").with_token("secreto"));
+        let one = &list.as_json().unwrap()["sessions"][0];
+        assert_eq!(one["question"]["text"], "¿Sigo?");
+        assert_eq!(one["question"]["options"][1], json!({"digit": 2, "label": "No"}));
+
+        let choose = |body: &str| {
+            answer(&shared, &post("/api/sessions/a1/choose", body).with_token("secreto")).status
+        };
+        assert_eq!(choose(r#"{"digit": 1, "label": "Borrar todo"}"#), "409 Conflict");
+        assert_eq!(choose(r#"{"digit": 2, "label": "No"}"#), "200 OK");
+        assert_eq!(choose(r#"{"digit": 2, "label": "No"}"#), "409 Conflict", "a double tap");
+        let acts = shared.take_acts();
+        assert_eq!(acts, [Act::Keys { session: "a1".into(), bytes: b"2".to_vec() }]);
+
+        sessions[0].state = "working";
+        shared.publish(sessions);
+        assert_eq!(choose(r#"{"digit": 2, "label": "No"}"#), "409 Conflict");
+    }
+
+    /// A terminal whose Shift+Tab goes round three modes, or that shows a question.
+    struct FakeTerminal {
+        asks: bool,
+        pressed: AtomicUsize,
+    }
+
+    impl Terminals for FakeTerminal {
+        fn text(&self, session: &str) -> Option<String> {
+            let modes = ["⏸ manual mode on", "⏵⏵ accept edits on", "⏸ plan mode on"];
+            let mode = modes[self.pressed.load(Ordering::Relaxed) % modes.len()];
+            (session == "a1").then(|| if self.asks { "1. Yes".into() } else { mode.into() })
+        }
+
+        fn write(&self, _: &str, bytes: &[u8]) -> bool {
+            assert_eq!(bytes, b"\x1b[Z");
+            self.pressed.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+
+        fn drawn(&self, _: &str, _: usize) -> Option<Drawn> {
+            None
+        }
+
+        fn stamp(&self, _: &str) -> Option<u64> {
+            None
+        }
+
+        fn fit(&self, _: &str, _: u16, _: u16) -> bool {
+            false
+        }
+    }
+
+    /// An empty terminal that shows what was typed into it.
+    #[derive(Default)]
+    struct Echo {
+        typed: Mutex<String>,
+        looks: AtomicUsize,
+    }
+
+    impl Terminals for Echo {
+        fn text(&self, _: &str) -> Option<String> {
+            None
+        }
+
+        fn write(&self, session: &str, bytes: &[u8]) -> bool {
+            self.typed.lock().unwrap().push_str(std::str::from_utf8(bytes).unwrap());
+            session == "a1"
+        }
+
+        fn drawn(&self, session: &str, _: usize) -> Option<Drawn> {
+            self.looks.fetch_add(1, Ordering::Relaxed);
+            let run = crate::terminal::drawn::Run {
+                text: self.typed.lock().unwrap().clone(),
+                ..Default::default()
+            };
+            let found = Drawn { cols: 80, lines: vec![vec![run]], cursor: Some((0, 2)) };
+            (session == "a1").then_some(found)
+        }
+
+        fn stamp(&self, _: &str) -> Option<u64> {
+            Some(self.typed.lock().unwrap().len() as u64)
+        }
+
+        fn fit(&self, _: &str, _: u16, _: u16) -> bool {
+            true
+        }
+    }
+
+    /// A paired phone, the token `t1`, and what it sends once unlocked.
+    fn with_phone(lock: bool) -> (Arc<Shared>, unlock::phone::Phone, String) {
+        let shared = shared();
+        shared.set_devices(vec![DeviceRecord {
+            id: "d1".into(),
+            token_sha256: pairing::token_hash("t1"),
+            last_seen: now_ms(),
+            ..DeviceRecord::default()
+        }]);
+        let phone = unlock::phone::Phone::default();
+        let mut grant = String::new();
+        if lock {
+            let made = phone.make(&challenge(&shared));
+            grant = lock_call(&shared, &made, "").as_json().unwrap()["grant"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            shared.take_acts();
+        }
+        (shared, phone, grant)
+    }
+
+    fn lock_call(shared: &Shared, body: &Value, grant: &str) -> Reply {
+        let mut ask = post("/api/lock", &body.to_string()).with_token("t1");
+        ask.origin = Some(unlock::phone::ORIGIN.into());
+        ask.unlock = Some(grant.into());
+        answer(shared, &ask)
+    }
+
+    fn challenge(shared: &Shared) -> String {
+        let reply = lock_call(shared, &json!({"do": "challenge"}), "").as_json().unwrap();
+        reply["challenge"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_phone_with_its_lock_on_gets_nothing_until_it_opens() {
+        let (shared, phone, grant) = with_phone(true);
+        let get = |path: &str, grant: &str| {
+            let mut ask = Request::get(path).with_token("t1");
+            ask.unlock = (!grant.is_empty()).then(|| grant.to_string());
+            answer(&shared, &ask)
+        };
+        for path in ["/api/sessions", "/api/sessions/a1/chat", "/api/devices", "/api/info"] {
+            assert_eq!(get(path, "").status, "423 Locked", "{path}");
+            assert_eq!(get(path, "other").status, "423 Locked", "{path}");
+            assert_eq!(get(path, &grant).status, "200 OK", "{path}");
+        }
+        assert_eq!(get(&format!("/api/devices?u={grant}"), "").status, "200 OK");
+        let state = get("/api/lock", "").as_json().unwrap();
+        assert_eq!(state, json!({"on": true, "unlocked": false, "credential": "Y3JlZA"}));
+        // His own link is not a phone's, and has no lock.
+        let owner = Request::get("/api/devices").with_token("secreto");
+        assert_eq!(answer(&shared, &owner).status, "200 OK");
+
+        assert_eq!(lock_call(&shared, &json!({"do": "close"}), "").status, "200 OK");
+        assert_eq!(get("/api/devices", &grant).status, "423 Locked");
+        let body = phone.sign(&challenge(&shared));
+        let again = lock_call(&shared, &body, "").as_json().unwrap();
+        assert_eq!(get("/api/devices", again["grant"].as_str().unwrap()).status, "200 OK");
+        assert_eq!(lock_call(&shared, &body, "").status, "403 Forbidden", "it serves once");
+    }
+
+    #[test]
+    fn a_lock_is_only_changed_from_inside() {
+        let (shared, phone, grant) = with_phone(true);
+        for body in [json!({"do": "off"}), phone.make(&challenge(&shared))] {
+            assert_eq!(lock_call(&shared, &body, "").status, "423 Locked");
+        }
+        assert!(shared.take_acts().is_empty());
+        assert_eq!(lock_call(&shared, &json!({"do": "off"}), &grant).status, "200 OK");
+        assert_eq!(shared.take_acts(), [Act::Lock { device: "d1".into(), lock: None }]);
+        assert_eq!(
+            answer(&shared, &Request::get("/api/devices").with_token("t1")).status,
+            "200 OK"
+        );
+        let mut owner = post("/api/lock", r#"{"do": "challenge"}"#).with_token("secreto");
+        owner.origin = Some(unlock::phone::ORIGIN.into());
+        assert_eq!(answer(&shared, &owner).status, "403 Forbidden");
+    }
+
+    #[test]
+    fn a_locked_phone_may_only_be_forgotten() {
+        let (shared, ..) = with_phone(true);
+        let mut ask = Request::get("/api/devices/other").with_token("t1");
+        ask.method = "DELETE".into();
+        assert_eq!(answer(&shared, &ask).status, "423 Locked");
+        ask.path = "/api/devices/d1".into();
+        assert_eq!(answer(&shared, &ask).status, "200 OK");
+    }
+
+    #[test]
+    fn typing_in_a_terminal_needs_the_lock_on_and_open() {
+        let send = |shared: &Shared, path: &str, body: &str, token: &str, grant: &str| {
+            let mut ask = post(path, body).with_token(token);
+            ask.unlock = Some(grant.into());
+            answer(shared, &ask).status
+        };
+        let asks = [
+            ("/api/sessions/a1/type", r#"{"text": "ls\n"}"#),
+            ("/api/sessions/a1/fit", r#"{"cols": 40, "rows": 30}"#),
+            ("/api/terminals", "{}"),
+        ];
+        let (bare, ..) = with_phone(false);
+        for (path, body) in asks {
+            assert_eq!(send(&bare, path, body, "t1", ""), "403 Forbidden", "{path}");
+            assert_eq!(send(&bare, path, body, "secreto", ""), "403 Forbidden", "{path}");
+        }
+        assert!(bare.take_acts().is_empty());
+
+        let (shared, _, grant) = with_phone(true);
+        let echo = Arc::new(Echo::default());
+        shared.set_terminals(echo.clone());
+        for (path, body) in asks {
+            assert_eq!(send(&shared, path, body, "t1", ""), "423 Locked", "{path}");
+            assert_eq!(send(&shared, path, body, "t1", &grant), "200 OK", "{path}");
+        }
+        assert_eq!(*echo.typed.lock().unwrap(), "ls\r");
+        let acts = shared.take_acts();
+        assert!(
+            matches!(&acts[..], [Act::Terminal { folder, .. }] if *folder == crate::config::home())
+        );
+    }
+
+    #[test]
+    fn a_turn_is_given_back_when_its_answer_is_gone() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let held = (Turn::take(&count, 2), Turn::take(&count, 2));
+        assert!(held.0.is_some() && held.1.is_some());
+        assert!(Turn::take(&count, 2).is_none());
+        drop(held);
+        assert!(Turn::take(&count, 2).is_some());
+        assert_eq!(count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_message_to_an_empty_terminal_is_typing_too() {
+        for (lock, expected) in [(false, "403 Forbidden"), (true, "200 OK")] {
+            let (shared, _, grant) = with_phone(lock);
+            let mut sessions = shared.sessions();
+            for session in &mut sessions {
+                session.about.shell = true;
+                session.asleep = false;
+            }
+            let id = sessions[0].id.clone();
+            shared.publish(sessions);
+            for (what, body) in [("say", r#"{"text": "ls"}"#), ("key", r#"{"key": "enter"}"#)] {
+                let mut ask = post(&format!("/api/sessions/{id}/{what}"), body).with_token("t1");
+                ask.unlock = Some(grant.clone());
+                assert_eq!(answer(&shared, &ask).status, expected, "{what}");
+            }
+            assert_eq!(shared.take_acts().is_empty(), !lock);
+        }
+    }
+
+    #[test]
+    fn a_held_terminal_is_read_again_only_after_it_writes() {
+        let shared = shared();
+        let echo = Arc::new(Echo::default());
+        shared.set_terminals(echo.clone());
+        let ask = |query: &str| {
+            let path = format!("/api/sessions/a1/live{query}");
+            answer(&shared, &Request::get(&path).with_token("secreto")).as_json().unwrap()
+        };
+        echo.write("a1", b"$ ");
+        let first = ask("");
+        assert_eq!(first["lines"], json!([["$ "]]));
+        assert_eq!((&first["asleep"], &first["cursor"]), (&json!(false), &json!([0, 2])));
+        let version = first["version"].as_str().unwrap();
+        echo.looks.store(0, Ordering::Relaxed);
+        assert_eq!(ask(&format!("?known={version}&wait=1"))["same"], true);
+        assert_eq!(echo.looks.load(Ordering::Relaxed), 1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                echo.write("a1", b"ls");
+            });
+            assert_eq!(ask(&format!("?known={version}&wait=5"))["lines"], json!([["$ ls"]]));
+        });
+    }
+
+    #[test]
+    fn the_phone_reads_and_changes_an_agents_mode() {
+        let shared = shared();
+        let fake = Arc::new(FakeTerminal { asks: false, pressed: AtomicUsize::new(0) });
+        shared.set_terminals(fake.clone());
+        let mode = || {
+            let ask = Request::get("/api/sessions/a1/agent").with_token("secreto");
+            answer(&shared, &ask).as_json().unwrap()["mode"].clone()
+        };
+        let change = |id: &str, body: &str| {
+            let path = format!("/api/sessions/{id}/mode");
+            answer(&shared, &post(&path, body).with_token("secreto")).status
+        };
+        assert_eq!(mode(), "default");
+        assert_eq!(change("a1", r#"{"mode": "plan"}"#), "200 OK");
+        assert_eq!((mode(), fake.pressed.load(Ordering::Relaxed)), (json!("plan"), 2));
+        assert_eq!(change("a1", r#"{"mode": "auto"}"#), "409 Conflict");
+        assert_eq!(change("a1", r#"{"mode": "rm"}"#), "400 Bad Request");
+        assert_eq!(change("b2", r#"{"mode": "plan"}"#), "409 Conflict");
+    }
+
+    #[test]
+    fn a_question_on_the_terminal_is_never_answered_by_a_mode() {
+        let shared = shared();
+        let fake = Arc::new(FakeTerminal { asks: true, pressed: AtomicUsize::new(0) });
+        shared.set_terminals(fake.clone());
+        let ask = post("/api/sessions/a1/mode", r#"{"mode": "plan"}"#).with_token("secreto");
+        assert_eq!(answer(&shared, &ask).status, "409 Conflict");
+        assert_eq!(fake.pressed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_fork_says_which_session_it_will_be() {
+        let shared = shared();
+        let fork = |id: &str| {
+            answer(&shared, &post(&format!("/api/sessions/{id}/fork"), "").with_token("secreto"))
+        };
+        let made = fork("a1").as_json().unwrap()["session"].as_str().unwrap().to_string();
+        assert_eq!(shared.take_acts(), [Act::Fork { session: "a1".into(), id: made }]);
+        assert_eq!(fork("b2").status, "409 Conflict");
+        let account = post("/api/sessions/a1/account", r#"{"account": "ninguna"}"#);
+        assert_eq!(answer(&shared, &account.with_token("secreto")).status, "400 Bad Request");
+        assert!(shared.take_acts().is_empty());
+    }
+
+    #[test]
+    fn a_file_the_session_never_named_is_not_served() {
+        let shared = shared();
+        let ask = Request::get("/api/sessions/a1/media?path=C:/x.png").with_token("secreto");
+        assert_eq!(answer(&shared, &ask).status, "404 Not Found");
+        let list = Request::get("/api/sessions/a1/evidence").with_token("secreto");
+        let body = answer(&shared, &list).as_json().unwrap();
+        assert_eq!(body, json!({"files": [], "downloads": [], "artifacts": []}));
     }
 }

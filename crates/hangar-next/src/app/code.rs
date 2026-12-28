@@ -94,8 +94,7 @@ impl App {
         };
         let theme = hangar_editor::Theme::bundled(&self.tokens.default_theme);
         if self.ides.state.is_none() {
-            let state = hangar_core::config::roots(self.profile.as_deref()).state;
-            self.ides.state = Some(state.join("hangar-next"));
+            self.ides.state = Some(crate::instance::dir(self.profile.as_deref()));
         }
         let ide = self.ides.show(id, &folder, ask, theme);
         // The minimap only pays for itself in a wide window.
